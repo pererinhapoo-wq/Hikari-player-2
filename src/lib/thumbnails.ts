@@ -336,17 +336,13 @@ export async function handleThumbnailUploadRequest(
     );
   }
 
-  const token = (deps.blobToken ?? process.env.BLOB_READ_WRITE_TOKEN ?? '').trim();
-  if (!token) {
-    return Response.json(
-      {
-        ok: false,
-        error:
-          'BLOB_READ_WRITE_TOKEN não configurado no servidor para salvar a thumbnail escolhida.',
-      },
-      { status: 503, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
+  return Response.json(
+    {
+      ok: false,
+      error: 'O Vercel Blob foi removido do projeto por completo. Upload de thumbnails via Blob desativado.',
+    },
+    { status: 410, headers: { 'Cache-Control': 'no-store' } }
+  );
 
   let formData: FormData;
   try {

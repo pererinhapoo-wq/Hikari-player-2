@@ -155,7 +155,6 @@ function resolveUpstreamRefererMatch(
   const rules = new Map<string, string>([
     ['maximaimg.online', maximaimgReferer?.trim() || DEFAULT_ANITUBE_BIZ_REFERER],
     ['mywallpaper-4k-image.net', DEFAULT_ANITUBE_BIZ_REFERER],
-    ['public.blob.vercel-storage.com', ''],
     ['anitube22.vip', DEFAULT_COEMPREGOS_REFERER],
     ['anitube.biz', DEFAULT_COEMPREGOS_REFERER],
     ['anitube.zip', DEFAULT_COEMPREGOS_REFERER],

@@ -91,6 +91,7 @@ function RootLayout() {
         <div className="relative z-10 min-h-screen">
           <PageTransitionShell />
         </div>
+        <script src="/assets/img-fallback.js" defer />
         <Scripts />
       </body>
     </html>

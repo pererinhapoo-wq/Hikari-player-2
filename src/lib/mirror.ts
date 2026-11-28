@@ -873,22 +873,10 @@ export async function handleMirrorRequest(
     );
   }
 
-  let body: Record<string, unknown>;
-  try {
-    const parsed = await request.json();
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return Response.json(
-        { ok: false, error: 'Corpo JSON inválido.' },
-        { status: 400, headers: { 'Cache-Control': 'no-store' } }
-      );
-    }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return Response.json(
-      { ok: false, error: 'Corpo JSON inválido.' },
-      { status: 400, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
+  return Response.json(
+    { ok: false, error: 'O Vercel Blob foi removido do projeto por completo. Espelhamento desativado.' },
+    { status: 410, headers: { 'Cache-Control': 'no-store' } }
+  );
 
   const episodeId = String(body.episodeId ?? body.id ?? '');
   const sourceUrl = String(body.sourceUrl ?? body.url ?? '');

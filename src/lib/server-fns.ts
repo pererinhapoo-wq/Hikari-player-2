@@ -46,7 +46,7 @@ import {
   sanitizeDiagnosticError,
   updateEpisode,
 } from '@/lib/db';
-import { IMAGE_WIDTH_LIMITS, resizeImageUrlForWidth } from '@/lib/image-optimization';
+import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import {
   buildSignedProxyPath,
   createProxyExpirableSignature,
@@ -91,7 +91,6 @@ import {
   isDirectMediaUrl,
   isGoogleVideoUrl,
   isR2StorageUrl,
-  isVercelBlobUrl,
   sanitizePlayableSourceForPublic,
 } from '@/lib/video-sources';
 
@@ -290,7 +289,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
   const normalizedSources = collectEpisodeSources(episode);
   const sources: PublicPlayableSource[] = normalizedSources.map((src) => {
     const isMirrorSource = Boolean(
-      src.isMirror || isDirectMediaUrl(src.resolvedUrl) || isVercelBlobUrl(src.resolvedUrl)
+      src.isMirror || isDirectMediaUrl(src.resolvedUrl)
     );
     const shouldProxy =
       src.kind !== 'iframe' &&
@@ -349,7 +348,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         episode_number: cleanEpisodeNumber,
         title: cleanEpisodeTitle,
       }),
-      poster_url: resizeImageUrlForWidth(episode.poster_url, IMAGE_WIDTH_LIMITS.banner),
+      poster_url: resolvePlayerPosterUrl(episode.poster_url),
       opening_start_seconds: episode.opening_start_seconds,
       opening_end_seconds: episode.opening_end_seconds,
       sources,

@@ -27,13 +27,13 @@ import {
   type PlaybackDiagnosticEvent,
 } from '@/lib/playback-diagnostics';
 import { isOpeningSkipVisible } from '@/lib/opening-skip';
+import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import type { PlayableSource } from '@/lib/types';
 import {
   buildIframeSrcWithFreshTime,
   getIframeElementProps,
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
-  isVercelBlobUrl,
 } from '@/lib/video-sources';
 
 interface EpisodePlayerProps {
@@ -87,7 +87,6 @@ export function EpisodePlayer({
   const [hasStarted, setHasStarted] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [failedSlots, setFailedSlots] = useState<Set<number>>(() => new Set());
-  const [posterError, setPosterError] = useState(false);
 
   // Resolved runtime mode for the active source (especially Bunny Stream -> HLS or iframe fallback)
   const [resolvedRuntime, setResolvedRuntime] = useState<{
@@ -469,10 +468,7 @@ export function EpisodePlayer({
       const isBlobDirect =
         Boolean(source.resolvedUrl && isDirectMediaUrl(source.resolvedUrl)) ||
         Boolean(source.rawUrl && isDirectMediaUrl(source.rawUrl)) ||
-        Boolean(source.resolvedUrl && isVercelBlobUrl(source.resolvedUrl)) ||
-        Boolean(source.rawUrl && isVercelBlobUrl(source.rawUrl)) ||
-        isDirectMediaUrl(source.playUrl) ||
-        isVercelBlobUrl(source.playUrl);
+        isDirectMediaUrl(source.playUrl);
       if (isBlobDirect) {
         clearIframeLoadTimer();
         if (!cancelled) {
@@ -1505,19 +1501,23 @@ export function EpisodePlayer({
         {/* INITIAL GATE: Static cover + Play button (no video/iframe/hls mounted before click) */}
         {!hasStarted && (
           <div className="absolute inset-0">
-            {!posterError && posterUrl ? (
-              <img
-                src={posterUrl}
-                alt={`Capa de ${title}`}
-                referrerPolicy="no-referrer"
-                onError={() => setPosterError(true)}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#141926] via-[#0D1018] to-[#090B10] flex items-center justify-center">
-                <Film className="w-16 h-16 text-slate-600" />
-              </div>
-            )}
+            {(() => {
+              const resolvedPoster = resolvePlayerPosterUrl(posterUrl);
+              return (
+                <img
+                  src={resolvedPoster}
+                  data-fallback="/img/placeholder.svg"
+                  width={1280}
+                  height={720}
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                  alt={`Capa de ${title}`}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              );
+            })()}
 
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/35 to-black/30" />
 

@@ -17,8 +17,8 @@ import { planEpisodeSlotInsertion } from '@/lib/batch-import';
 import {
   deriveKindFromExtension,
   type ExplicitSourceKind,
+  isBlockedBlobUrl,
   isDirectMediaUrl,
-  isVercelBlobUrl,
   MAX_VIDEO_SOURCE_URL_LENGTH,
   normalizeExplicitSourceKind,
   validateHttpUrl,
@@ -217,7 +217,7 @@ export function sanitizeEpisodeInput(
     url: string | null | undefined,
     rawKind: ExplicitSourceKind | '' | null | undefined
   ): ExplicitSourceKind | null | undefined => {
-    if (url && (isDirectMediaUrl(url) || isVercelBlobUrl(url))) {
+    if (url && (isDirectMediaUrl(url) || isBlockedBlobUrl(url))) {
       return deriveKindFromExtension(url);
     }
     return rawKind === undefined ? undefined : normalizeExplicitSourceKind(rawKind);
@@ -227,7 +227,7 @@ export function sanitizeEpisodeInput(
     url: string | null | undefined,
     rawForceProxy: boolean | null | undefined
   ): boolean | undefined => {
-    if (url && (isDirectMediaUrl(url) || isVercelBlobUrl(url))) {
+    if (url && (isDirectMediaUrl(url) || isBlockedBlobUrl(url))) {
       return false;
     }
     return rawForceProxy === undefined
@@ -241,7 +241,7 @@ export function sanitizeEpisodeInput(
     url: string | null | undefined,
     rawReferer: string | null | undefined
   ): string | null | undefined => {
-    if (url && (isDirectMediaUrl(url) || isVercelBlobUrl(url))) {
+    if (url && (isDirectMediaUrl(url) || isBlockedBlobUrl(url))) {
       return null;
     }
     if (rawReferer === undefined) return undefined;
@@ -1503,8 +1503,8 @@ export function findEpisodeMirrorSlot(episode: Pick<
   ];
 
   for (const item of slots) {
-    if (!item.url?.trim()) continue;
-    if (item.flag === true || isVercelBlobUrl(item.url)) {
+    if (!item.url?.trim() || isBlockedBlobUrl(item.url)) continue;
+    if (item.flag === true) {
       return item.slot;
     }
   }

@@ -2,6 +2,8 @@ import { validateHttpUrl } from '@/lib/video-sources';
 
 export type ImageUsage = 'capa' | 'miniatura' | 'banner';
 
+export const PLACEHOLDER_IMAGE_PATH = '/img/placeholder.svg';
+
 export const IMAGE_WIDTH_LIMITS: Record<ImageUsage, number> = {
   capa: 230,
   miniatura: 120,
@@ -37,22 +39,31 @@ function hasSignedQueryParams(url: URL): boolean {
   return false;
 }
 
-function mapTmdbWidth(targetWidth: number): string {
-  if (targetWidth <= 154) return 'w154';
-  if (targetWidth <= 185) return 'w185';
-  if (targetWidth <= 300) return 'w300';
-  if (targetWidth <= 500) return 'w500';
-  if (targetWidth <= 780) return 'w780';
-  return 'w1280';
+function mapTmdbWidth(targetWidth: number, usage: ImageUsage): string {
+  // Rule 9: Never upscale list images (capa, miniatura) to w500 or w1280
+  const maxAllowed = usage === 'banner' ? 1280 : 300;
+  const clamped = Math.min(targetWidth, maxAllowed);
+  if (clamped <= 154) return 'w154';
+  if (clamped <= 185) return 'w185';
+  return 'w300';
 }
 
-export function resizeImageUrlForWidth(rawUrl: string, targetWidth: number): string {
+export function resizeImageUrlForWidth(
+  rawUrl: string,
+  targetWidth: number,
+  usage: ImageUsage = 'capa'
+): string {
   const check = validateHttpUrl(rawUrl);
   if (!check.valid || !check.normalizedUrl) {
-    return rawUrl;
+    return PLACEHOLDER_IMAGE_PATH;
   }
 
-  const clampedWidth = Math.max(1, Math.min(1280, Math.round(targetWidth)));
+  if (check.normalizedUrl.toLowerCase().includes('blob.vercel-storage.com')) {
+    return PLACEHOLDER_IMAGE_PATH;
+  }
+
+  const maxLimit = usage === 'banner' ? 1280 : 300;
+  const clampedWidth = Math.max(1, Math.min(maxLimit, Math.round(targetWidth)));
 
   try {
     const parsed = new URL(check.normalizedUrl);
@@ -66,7 +77,7 @@ export function resizeImageUrlForWidth(rawUrl: string, targetWidth: number): str
     if (host === 'image.tmdb.org' && /^\/t\/p\/(original|w\d+)\//i.test(parsed.pathname)) {
       parsed.pathname = parsed.pathname.replace(
         /^\/t\/p\/(original|w\d+)\//i,
-        `/t/p/${mapTmdbWidth(clampedWidth)}/`
+        `/t/p/${mapTmdbWidth(clampedWidth, usage)}/`
       );
       return parsed.toString();
     }
@@ -104,8 +115,19 @@ export function resizeImageUrlForWidth(rawUrl: string, targetWidth: number): str
 
     return check.normalizedUrl;
   } catch {
-    return check.normalizedUrl;
+    return PLACEHOLDER_IMAGE_PATH;
   }
+}
+
+export function resolvePlayerPosterUrl(rawUrl: string | null | undefined): string {
+  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return PLACEHOLDER_IMAGE_PATH;
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.toLowerCase().includes('blob.vercel-storage.com')) {
+    return PLACEHOLDER_IMAGE_PATH;
+  }
+  return resizeImageUrlForWidth(trimmed, 780, 'banner');
 }
 
 export interface OptimizedImageProps {
@@ -117,6 +139,7 @@ export interface OptimizedImageProps {
   decoding: 'async';
   draggable: false;
   fetchPriority?: 'high';
+  'data-fallback': string;
 }
 
 export function getOptimizedImageProps(
@@ -125,20 +148,21 @@ export function getOptimizedImageProps(
   options: { isLcp?: boolean } = {}
 ): OptimizedImageProps {
   const width1x = IMAGE_WIDTH_LIMITS[usage];
-  const width2x = Math.min(width1x * 2, IMAGE_WIDTH_LIMITS.banner);
-  const src1x = resizeImageUrlForWidth(rawUrl, width1x);
-  const src2x = resizeImageUrlForWidth(rawUrl, width2x);
+  const width2x = usage === 'banner' ? 1280 : width1x;
+  const src1x = resizeImageUrlForWidth(rawUrl, width1x, usage);
+  const src2x = resizeImageUrlForWidth(rawUrl, width2x, usage);
   const dims = IMAGE_DIMENSIONS[usage];
   const isLcp = options.isLcp === true;
 
   return {
     src: src1x,
-    srcSet: `${src1x} 1x, ${src2x} 2x`,
+    srcSet: usage === 'banner' ? `${src1x} 1x, ${src2x} 2x` : `${src1x} 1x`,
     width: dims.width,
     height: dims.height,
     loading: isLcp ? 'eager' : 'lazy',
     decoding: 'async',
     draggable: false,
+    'data-fallback': PLACEHOLDER_IMAGE_PATH,
     ...(isLcp ? { fetchPriority: 'high' as const } : {}),
   };
 }

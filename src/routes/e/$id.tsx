@@ -1,7 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { AlertTriangle, Film } from 'lucide-react';
 import { EpisodePlayer } from '@/components/EpisodePlayer';
-import { getOptimizedImageProps } from '@/lib/image-optimization';
+import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { getPublicEpisodeFn } from '@/lib/server-fns';
 
 export const Route = createFileRoute('/e/$id')({
@@ -17,27 +17,18 @@ export const Route = createFileRoute('/e/$id')({
       loaderData?.status === 'ok'
         ? `${loaderData.episode.title} · Player`
         : 'Episódio não encontrado · Player';
-    const lcpImage =
+    const posterUrl =
       loaderData?.status === 'ok' && loaderData.episode.poster_url
-        ? getOptimizedImageProps(loaderData.episode.poster_url, 'banner', { isLcp: true })
+        ? resolvePlayerPosterUrl(loaderData.episode.poster_url)
         : null;
+    const ogImage = posterUrl && !posterUrl.endsWith('placeholder.svg') ? posterUrl : null;
     return {
       meta: [
         { title },
         { property: 'og:title', content: title },
-        ...(lcpImage ? [{ property: 'og:image', content: lcpImage.src }] : []),
+        ...(ogImage ? [{ property: 'og:image', content: ogImage }] : []),
       ],
-      links: lcpImage
-        ? [
-            {
-              rel: 'preload',
-              as: 'image',
-              href: lcpImage.src,
-              imageSrcSet: lcpImage.srcSet,
-              fetchPriority: lcpImage.fetchPriority,
-            },
-          ]
-        : [],
+      links: [],
     };
   },
   component: PublicEpisodePage,

@@ -101,9 +101,9 @@ describe('ALTO-03 — Sanitização de URLs originais no SSR público (/e/$id)',
     expect('rawUrl' in sanitized).toBe(false);
     expect('resolvedUrl' in sanitized).toBe(false);
     expect('fallbackIframeUrl' in sanitized).toBe(false);
-    expect(sanitized.rawUrl).toBeUndefined();
-    expect(sanitized.resolvedUrl).toBeUndefined();
-    expect(sanitized.fallbackIframeUrl).toBeUndefined();
+    expect((sanitized as any).rawUrl).toBeUndefined();
+    expect((sanitized as any).resolvedUrl).toBeUndefined();
+    expect((sanitized as any).fallbackIframeUrl).toBeUndefined();
   });
 
   it('4. impede que URLs originais protegidas ou metadados extras apareçam em propriedades aninhadas do payload', () => {

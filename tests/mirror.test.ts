@@ -367,7 +367,7 @@ describe('Espelhamento no Vercel Blob (/api/mirror)', () => {
   it('7. bloqueia redirecionamento em safeFetchMirrorStream para host fora da allowlist', async () => {
     await expect(
       safeFetchMirrorStream('https://bucket123.r2.cloudflarestorage.com/video.mp4', {
-        assertSafeUrl: async (raw) => new URL(raw),
+        assertSafeUrl: (raw) => new URL(raw),
         fetchImpl: async () =>
           new Response(null, {
             status: 302,
