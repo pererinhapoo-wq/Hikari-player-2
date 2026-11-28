@@ -200,6 +200,61 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
       });
       expect(isSameOriginPostRequest(evilPreviewReq)).toBe(false);
     });
+
+    it('aceita origem canônica https://hikariplayer.cc.cd mesmo sem PLAYER_PUBLIC_BASE_URL ou quando configurada com host Vercel padrão', () => {
+      delete process.env.PLAYER_PUBLIC_BASE_URL;
+      delete process.env.APP_URL;
+      process.env.VERCEL_ENV = 'production';
+      process.env.VERCEL_PROJECT_PRODUCTION_URL = 'hikari-player-2.vercel.app';
+
+      const canonicalReq = new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://hikariplayer.cc.cd',
+          Referer: 'https://hikariplayer.cc.cd/admin',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      });
+      expect(isSameOriginPostRequest(canonicalReq)).toBe(true);
+
+      // Mesmo com PLAYER_PUBLIC_BASE_URL apontando para outro host Vercel, o domínio canônico segue aceito
+      process.env.PLAYER_PUBLIC_BASE_URL = 'https://hikari-player-2.vercel.app';
+      expect(isSameOriginPostRequest(canonicalReq)).toBe(true);
+
+      // Origem externa continua rejeitada mesmo com Host/X-Forwarded-Host falsificados
+      const forgedExternalReq = new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+        method: 'POST',
+        headers: {
+          Host: 'hikariplayer.cc.cd',
+          'X-Forwarded-Host': 'hikariplayer.cc.cd',
+          Origin: 'https://evil.example',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      });
+      expect(isSameOriginPostRequest(forgedExternalReq)).toBe(false);
+    });
+
+    it('rejeita requisição com cabeçalhos inconsistentes entre Origin e Referer', () => {
+      const mismatchedReq = new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://hikariplayer.cc.cd',
+          Referer: 'https://evil.example/csrf.html',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      });
+      expect(isSameOriginPostRequest(mismatchedReq)).toBe(false);
+
+      const invalidRefererReq = new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://hikariplayer.cc.cd',
+          Referer: 'javascript:alert(1)',
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      });
+      expect(isSameOriginPostRequest(invalidRefererReq)).toBe(false);
+    });
   });
 
   describe('/api/mirror', () => {
@@ -372,6 +427,47 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
 
       expect(res.status).toBe(200);
       expect(putBlob).toHaveBeenCalledTimes(1);
+    });
+
+    it('aceita origem canônica https://hikariplayer.cc.cd em /api/thumbnails mesmo sem PLAYER_PUBLIC_BASE_URL e rejeita cabeçalhos inconsistentes', async () => {
+      delete process.env.PLAYER_PUBLIC_BASE_URL;
+      delete process.env.APP_URL;
+      process.env.VERCEL_ENV = 'production';
+      process.env.VERCEL_PROJECT_PRODUCTION_URL = 'hikari-player-2.vercel.app';
+
+      const token = createSessionToken();
+      const form = new FormData();
+      form.append('file', new Blob([makeFakeJpegBytes(1024)], { type: 'image/jpeg' }), 'thumb.jpg');
+
+      const canonicalRes = await handleThumbnailUploadRequest(
+        new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://hikariplayer.cc.cd',
+            Referer: 'https://hikariplayer.cc.cd/admin',
+            'Sec-Fetch-Site': 'same-origin',
+            Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}`,
+          },
+          body: form,
+        })
+      );
+      // Passa validação CSRF (403) e autenticação (401)
+      expect(canonicalRes.status).not.toBe(403);
+      expect(canonicalRes.status).not.toBe(401);
+
+      const inconsistentRes = await handleThumbnailUploadRequest(
+        new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://hikariplayer.cc.cd',
+            Referer: 'https://evil.example/attack',
+            'Sec-Fetch-Site': 'same-origin',
+            Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}`,
+          },
+          body: form,
+        })
+      );
+      expect(inconsistentRes.status).toBe(403);
     });
   });
 

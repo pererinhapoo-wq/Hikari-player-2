@@ -216,6 +216,8 @@ function normalizeVercelHostOrigin(rawHost: string | null | undefined): string |
   return parseNormalizedHttpOrigin(`https://${trimmed}`);
 }
 
+export const CANONICAL_PUBLIC_ORIGIN = 'https://hikariplayer.cc.cd';
+
 export function getCanonicalAllowedOrigins(): string[] {
   const origins = new Set<string>();
 
@@ -229,32 +231,37 @@ export function getCanonicalAllowedOrigins(): string[] {
     origins.add(configuredAppOrigin);
   }
 
+  // O domínio canônico de produção deve permanecer permitido mesmo quando
+  // PLAYER_PUBLIC_BASE_URL não está definido ou aponta para o domínio padrão da Vercel.
+  origins.add(CANONICAL_PUBLIC_ORIGIN);
+
   const vercelEnv = process.env.VERCEL_ENV?.trim().toLowerCase();
-  const hasExplicitConfiguredOrigin = origins.size > 0;
+  const hasExplicitConfiguredOrigin = Boolean(configuredPublicOrigin || configuredAppOrigin);
 
   if (vercelEnv === 'preview') {
     const previewOrigin = normalizeVercelHostOrigin(process.env.VERCEL_URL);
     if (previewOrigin) origins.add(previewOrigin);
     const branchOrigin = normalizeVercelHostOrigin(process.env.VERCEL_BRANCH_URL);
     if (branchOrigin) origins.add(branchOrigin);
-  } else if (!hasExplicitConfiguredOrigin) {
+  } else {
     const prodVercelOrigin = normalizeVercelHostOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL);
     if (prodVercelOrigin) origins.add(prodVercelOrigin);
-    const branchOrigin = normalizeVercelHostOrigin(process.env.VERCEL_BRANCH_URL);
-    if (branchOrigin) origins.add(branchOrigin);
-    const vercelOrigin = normalizeVercelHostOrigin(process.env.VERCEL_URL);
-    if (vercelOrigin) origins.add(vercelOrigin);
+
+    if (!hasExplicitConfiguredOrigin) {
+      const branchOrigin = normalizeVercelHostOrigin(process.env.VERCEL_BRANCH_URL);
+      if (branchOrigin) origins.add(branchOrigin);
+      const vercelOrigin = normalizeVercelHostOrigin(process.env.VERCEL_URL);
+      if (vercelOrigin) origins.add(vercelOrigin);
+    }
   }
 
-  if (origins.size === 0) {
+  if (process.env.NODE_ENV !== 'production') {
     const fallbackOrigin = parseNormalizedHttpOrigin(getPublicBaseUrl());
     if (fallbackOrigin) {
       origins.add(fallbackOrigin);
     }
-    if (process.env.NODE_ENV !== 'production') {
-      origins.add('http://localhost:3000');
-      origins.add('http://127.0.0.1:3000');
-    }
+    origins.add('http://localhost:3000');
+    origins.add('http://127.0.0.1:3000');
   }
 
   return Array.from(origins);
@@ -318,15 +325,22 @@ export function isSameOriginPostRequest(request: Request): boolean {
   }
 
   const originHeader = request.headers.get('origin');
+  const refererHeader = request.headers.get('referer');
+
   if (originHeader !== null) {
     const parsedOrigin = parseStrictOriginHeader(originHeader);
-    if (!parsedOrigin) {
+    if (!parsedOrigin || !allowedOrigins.has(parsedOrigin)) {
       return false;
     }
-    return allowedOrigins.has(parsedOrigin);
+    if (refererHeader !== null && refererHeader.trim() !== '') {
+      const refererOrigin = parseRefererOrigin(refererHeader);
+      if (!refererOrigin || refererOrigin !== parsedOrigin) {
+        return false;
+      }
+    }
+    return true;
   }
 
-  const refererHeader = request.headers.get('referer');
   if (!refererHeader) {
     return false;
   }
