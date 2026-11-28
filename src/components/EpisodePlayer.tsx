@@ -105,6 +105,7 @@ export function EpisodePlayer({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [fatalErrorKind, setFatalErrorKind] = useState<'iframe' | 'media' | null>(null);
+  const [posterError, setPosterError] = useState(false);
 
   // Video element state
   const [isPlaying, setIsPlaying] = useState(false);
