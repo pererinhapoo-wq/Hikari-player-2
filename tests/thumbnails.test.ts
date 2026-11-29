@@ -4,9 +4,22 @@ import {
   AuthenticationError,
 } from '@imagekit/nodejs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildDubbedEpisodeInput, type PlayerEpisode } from '@/lib/db';
+import { executeAdminEpisodeSave } from '@/lib/admin-episode-save';
+import {
+  buildDubbedEpisodeInput,
+  createEpisode,
+  duplicateEpisodeToDubbed,
+  EpisodeConflictError,
+  type PlayerEpisode,
+} from '@/lib/db';
+import {
+  createEpisodeIdReservationToken,
+  reserveEpisodeId,
+  verifyEpisodeIdReservationToken,
+} from '@/lib/episode-reservation';
 import { PLACEHOLDER_IMAGE_PATH, resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { buildSignedProxyPath, rewriteM3u8Playlist } from '@/lib/proxy-signing';
+import { executeReservedEpisodeCreation } from '@/lib/server-fns';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import {
   buildThumbnailTimestamps,
@@ -21,10 +34,12 @@ import {
 import {
   buildImageKitThumbnailTarget,
   buildThumbnailBlobPathname,
+  defaultUploadToImageKit,
   detectImageMagicMime,
   handleThumbnailUploadRequest,
   normalizeAndValidateImageKitUrl,
   resetThumbnailUploadGuards,
+  resolveImageKitUploadMaxRetries,
   resolveThumbnailSourceForAdmin,
 } from '@/lib/thumbnails';
 
@@ -472,17 +487,22 @@ describe('handleThumbnailUploadRequest (ImageKit)', () => {
     expect(webpBody.ok).toBe(true);
     expect(webpBody.success).toBe(true);
     expect(webpBody.fileId).toBe('ik_file_123');
-    expect(webpBody.url).toBe(
-      `${TEST_ENDPOINT}/thumbnails/jujutsu-kaisen/episode-ep-123.webp?v=ver_abc_1`
+    expect(webpBody.url).toMatch(
+      new RegExp(
+        `^${TEST_ENDPOINT}/thumbnails/jujutsu-kaisen/episode-ep-123-[A-Za-z0-9_-]+\\.webp\\?v=ver_abc_1$`
+      )
     );
     expect(uploadToImageKit).toHaveBeenCalledTimes(1);
     expect(uploadToImageKit.mock.calls[0]?.[0]).toMatchObject({
       folder: '/thumbnails/jujutsu-kaisen',
-      fileName: 'episode-ep-123.webp',
       useUniqueFileName: false,
       overwriteFile: true,
+      maxRetries: 1,
       mimeType: 'image/webp',
     });
+    expect(uploadToImageKit.mock.calls[0]?.[0]?.fileName).toMatch(
+      /^episode-ep-123-[A-Za-z0-9_-]+\.webp$/
+    );
 
     // PNG + new episode without episodeId uses unique filename
     const pngForm = new FormData();
@@ -516,6 +536,7 @@ describe('handleThumbnailUploadRequest (ImageKit)', () => {
       fileName: 'episode-novo.png',
       useUniqueFileName: true,
       overwriteFile: false,
+      maxRetries: 0,
       mimeType: 'image/png',
     });
   });
@@ -676,18 +697,589 @@ describe('handleThumbnailUploadRequest (ImageKit)', () => {
       )
     ).toBe(`${TEST_ENDPOINT}/thumbnails/a/episode-1.webp?v=v2`);
 
-    // Target path builder & dubbed episode duplication reuse poster_url without reupload
-    expect(buildImageKitThumbnailTarget('Frieren: Beyond', 'ep_09', 'webp')).toEqual({
+    // Target path builder (versioned) & dubbed episode duplication reuse poster_url without reupload
+    expect(buildImageKitThumbnailTarget('Frieren: Beyond', 'ep_09', 'webp', 'v2026-1')).toEqual({
       folder: '/thumbnails/frieren-beyond',
-      fileName: 'episode-ep_09.webp',
+      fileName: 'episode-ep_09-v2026-1.webp',
       useUniqueFileName: false,
       overwriteFile: true,
-      fullPath: '/thumbnails/frieren-beyond/episode-ep_09.webp',
+      fullPath: '/thumbnails/frieren-beyond/episode-ep_09-v2026-1.webp',
     });
 
     const originalEp = makeEpisode({ poster_url: pending.url });
     const dubbedInput = buildDubbedEpisodeInput(originalEp);
     expect(dubbedInput.poster_url).toBe(pending.url);
+  });
+
+  it('14. generates strictly distinct fallback cache-buster versions on rapid consecutive uploads without versionInfo.id', async () => {
+    const formA = new FormData();
+    formA.append('file', new Blob([makeFakeWebpBytes(1200)], { type: 'image/webp' }), 'a.webp');
+    formA.append('animeName', 'Rapid Anime');
+    formA.append('episodeId', 'ep-rapid');
+
+    const formB = new FormData();
+    const otherBytes = makeFakeWebpBytes(1200);
+    otherBytes[20] = 0x77;
+    formB.append('file', new Blob([otherBytes], { type: 'image/webp' }), 'b.webp');
+    formB.append('animeName', 'Rapid Anime');
+    formB.append('episodeId', 'ep-rapid');
+
+    const uploadNoVersionInfo = vi.fn(async (input) => ({
+      url: `${TEST_ENDPOINT}${input.folder}/${input.fileName}`,
+      fileId: `id_${input.fileName}`,
+      filePath: `${input.folder}/${input.fileName}`,
+      versionInfo: null,
+    }));
+
+    const resA = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: formA }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: uploadNoVersionInfo,
+      }
+    );
+    const resB = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: formB }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: uploadNoVersionInfo,
+      }
+    );
+
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    const bodyA = (await resA.json()) as { url: string };
+    const bodyB = (await resB.json()) as { url: string };
+    const urlA = new URL(bodyA.url);
+    const urlB = new URL(bodyB.url);
+    expect(urlA.pathname).not.toBe(urlB.pathname);
+    expect(urlA.searchParams.get('v')).toBeTruthy();
+    expect(urlB.searchParams.get('v')).toBeTruthy();
+    expect(urlA.searchParams.get('v')).not.toBe(urlB.searchParams.get('v'));
+  });
+
+  it('7-10. enforces SDK retry policy (maxRetries=0 for unique filenames, maxRetries=1 for versioned deterministic filenames) and tests real SDK timeout behavior', async () => {
+    expect(
+      resolveImageKitUploadMaxRetries({ useUniqueFileName: true, overwriteFile: false })
+    ).toBe(0);
+    expect(
+      resolveImageKitUploadMaxRetries({ useUniqueFileName: false, overwriteFile: true })
+    ).toBe(1);
+
+    // Simula timeout no fetch para upload com useUniqueFileName: true -> NÃO deve haver retry (1 tentativa de upload)
+    const uniqueFetchSpy = Object.assign(
+      vi.fn(async () => {
+        throw new DOMException('Timed out', 'AbortError');
+      }),
+      { Response }
+    );
+    await expect(
+      defaultUploadToImageKit(
+        {
+          bytes: makeFakeWebpBytes(512),
+          mimeType: 'image/webp',
+          folder: '/thumbnails/teste',
+          fileName: 'episode-novo.webp',
+          useUniqueFileName: true,
+          overwriteFile: false,
+          privateKey: TEST_PRIVATE_KEY,
+          urlEndpoint: TEST_ENDPOINT,
+        },
+        { fetch: uniqueFetchSpy as unknown as typeof fetch }
+      )
+    ).rejects.toThrow();
+    expect(uniqueFetchSpy).toHaveBeenCalledTimes(1);
+
+    // Simula erro 503 transitório seguido de sucesso em upload versionado determinístico -> 1 retry seguro no mesmo caminho
+    let versionedAttempt = 0;
+    const versionedFetchSpy = Object.assign(
+      vi.fn(async () => {
+        versionedAttempt += 1;
+        if (versionedAttempt === 1) {
+          return new Response(JSON.stringify({ message: 'Upstream busy' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            url: `${TEST_ENDPOINT}/thumbnails/teste/episode-ep1-v1.webp`,
+            fileId: 'ik_ok_after_retry',
+            filePath: '/thumbnails/teste/episode-ep1-v1.webp',
+            versionInfo: { id: 'ver_retry_ok', name: 'v1' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }),
+      { Response }
+    );
+
+    const retriedResult = await defaultUploadToImageKit(
+      {
+        bytes: makeFakeWebpBytes(512),
+        mimeType: 'image/webp',
+        folder: '/thumbnails/teste',
+        fileName: 'episode-ep1-v1.webp',
+        useUniqueFileName: false,
+        overwriteFile: true,
+        privateKey: TEST_PRIVATE_KEY,
+        urlEndpoint: TEST_ENDPOINT,
+      },
+      { fetch: versionedFetchSpy as unknown as typeof fetch }
+    );
+    expect(versionedFetchSpy).toHaveBeenCalledTimes(2);
+    expect(retriedResult.fileId).toBe('ik_ok_after_retry');
+  });
+});
+
+describe('Reserva de ID no servidor, criação idempotente no Neon e fluxo de salvamento na UI', () => {
+  const TEST_ENDPOINT = 'https://ik.imagekit.io/s5zfprrzl';
+  const TEST_PRIVATE_KEY = 'private_unit_test_secret_never_exposed';
+
+  beforeEach(() => {
+    process.env.PLAYER_SESSION_SECRET = '0123456789abcdef0123456789abcdef';
+    resetThumbnailUploadGuards();
+  });
+
+  function createFakeNeonSql(initialRows: PlayerEpisode[] = []) {
+    const store = new Map<string, Record<string, unknown>>();
+    for (const row of initialRows) {
+      store.set(row.id, { ...row });
+    }
+    let insertCalls = 0;
+
+    const sql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = strings.join(' ').replace(/\s+/g, ' ').trim();
+      if (/^SELECT\s+/i.test(query) && /WHERE id =/i.test(query)) {
+        const id = String(values[0]);
+        const found = store.get(id);
+        return found ? [found] : [];
+      }
+      if (/^INSERT INTO public\.player_episodes/i.test(query)) {
+        insertCalls += 1;
+        const id = String(values[0]);
+        if (store.has(id)) {
+          const dupErr = new Error('duplicate key value violates unique constraint') as Error & {
+            code?: string;
+          };
+          dupErr.code = '23505';
+          throw dupErr;
+        }
+        const row: Record<string, unknown> = {
+          id,
+          anime_name: values[1] ?? null,
+          episode_number: values[2] ?? null,
+          opening_start_seconds: values[3] ?? null,
+          opening_end_seconds: values[4] ?? null,
+          title: values[5],
+          poster_url: values[6],
+          video_url: values[7],
+          video_url_2: values[8] ?? null,
+          video_url_3: values[9] ?? null,
+          video_url_4: values[10] ?? null,
+          video_url_5: values[11] ?? null,
+          source_kind: values[12] ?? null,
+          source_kind_2: values[13] ?? null,
+          source_kind_3: values[14] ?? null,
+          source_kind_4: values[15] ?? null,
+          source_kind_5: values[16] ?? null,
+          force_proxy: values[17] ?? true,
+          force_proxy_2: values[18] ?? true,
+          force_proxy_3: values[19] ?? true,
+          force_proxy_4: values[20] ?? true,
+          force_proxy_5: values[21] ?? true,
+          source_referer: values[22] ?? null,
+          source_referer_2: values[23] ?? null,
+          source_referer_3: values[24] ?? null,
+          source_referer_4: values[25] ?? null,
+          source_referer_5: values[26] ?? null,
+          created_at: '2026-11-28T00:00:00.000Z',
+          updated_at: '2026-11-28T00:00:00.000Z',
+        };
+        store.set(id, row);
+        return [row];
+      }
+      throw new Error(`Query não suportada no mock SQL: ${query}`);
+    }) as unknown as Parameters<typeof createEpisode>[1] & { getInsertCalls: () => number; size: () => number };
+
+    (sql as unknown as { getInsertCalls: () => number }).getInsertCalls = () => insertCalls;
+    (sql as unknown as { size: () => number }).size = () => store.size;
+    return sql;
+  }
+
+  it('1-6. reserva ID no servidor, cria com ID reservado, garante idempotência em retry, rejeita conflito incompatível e preserva duplicação dublada independente', async () => {
+    // 1. Reserva ID único validando contra DB mockado (pula ID já ocupado)
+    const occupiedEp = makeEpisode({ id: 'occupied_id_01' });
+    const fakeSql = createFakeNeonSql([occupiedEp]);
+
+    const candidates = ['occupied_id_01', 'reserved_ep_77'];
+    let idx = 0;
+    const reserved = await reserveEpisodeId({
+      generateId: () => candidates[idx++] ?? 'fallback_id',
+      isDbConfigured: () => true,
+      getById: async (id) => (id === 'occupied_id_01' ? occupiedEp : null),
+    });
+
+    expect(reserved.episodeId).toBe('reserved_ep_77');
+    expect(verifyEpisodeIdReservationToken(reserved.episodeId, reserved.reservationToken)).toBe(true);
+    expect(verifyEpisodeIdReservationToken('arbitrary_client_id', reserved.reservationToken)).toBe(false);
+    expect(
+      verifyEpisodeIdReservationToken(
+        reserved.episodeId,
+        createEpisodeIdReservationToken(reserved.episodeId, 100).reservationToken,
+        999999
+      )
+    ).toBe(false);
+
+    // Rejeita token ausente/inválido em executeReservedEpisodeCreation
+    const rejectedNoToken = await executeReservedEpisodeCreation({
+      reserved_id: 'arbitrary_id',
+      reservation_token: 'fake.sig',
+      title: 'Ep 1',
+      poster_url: `${TEST_ENDPOINT}/thumbnails/a/episode-arbitrary_id-v1.webp`,
+      video_url: 'https://cdn.example.com/ep1.mp4',
+    });
+    expect(rejectedNoToken.ok).toBe(false);
+    if (!rejectedNoToken.ok) expect(rejectedNoToken.status).toBe(400);
+
+    // 2. Criação usando ID reservado
+    const createPayload = {
+      anime_name: 'Frieren',
+      episode_number: '01',
+      title: 'Episódio 01',
+      poster_url: `${TEST_ENDPOINT}/thumbnails/frieren/episode-reserved_ep_77-v1.webp?v=ver1`,
+      video_url: 'https://cdn.example.com/ep1.mp4',
+    };
+    const created = await createEpisode(createPayload, fakeSql, { reservedId: reserved.episodeId });
+    expect(created.id).toBe('reserved_ep_77');
+    expect(fakeSql.getInsertCalls()).toBe(1);
+
+    // 3 e 5. Retry com o mesmo ID e mesmos dados -> reutiliza episódio sem executar 2º INSERT nem duplicar
+    const retried = await createEpisode(createPayload, fakeSql, { reservedId: reserved.episodeId });
+    expect(retried.id).toBe('reserved_ep_77');
+    expect(fakeSql.getInsertCalls()).toBe(1);
+    expect(fakeSql.size()).toBe(2); // occupied_id_01 + reserved_ep_77 apenas
+
+    // 4. Tentativa de reutilizar o mesmo ID com dados incompatíveis -> conflito seguro (sem sobrescrever)
+    await expect(
+      createEpisode(
+        {
+          ...createPayload,
+          title: 'Outro Título Incompatível',
+        },
+        fakeSql,
+        { reservedId: reserved.episodeId }
+      )
+    ).rejects.toBeInstanceOf(EpisodeConflictError);
+
+    const conflictServerRes = await executeReservedEpisodeCreation(
+      {
+        reserved_id: reserved.episodeId,
+        reservation_token: reserved.reservationToken,
+        ...createPayload,
+        title: 'Conflito Via ServerFn',
+      },
+      {
+        createEp: async (raw, _sql, opts) => createEpisode(raw, fakeSql, opts),
+      }
+    );
+    expect(conflictServerRes.ok).toBe(false);
+    if (!conflictServerRes.ok) expect(conflictServerRes.status).toBe(409);
+
+    // 6. Duplicação para dublado continua gerando novo ID independente preservando poster_url
+    const dubbed = await duplicateEpisodeToDubbed(reserved.episodeId, fakeSql);
+    expect(dubbed.id).not.toBe(reserved.episodeId);
+    expect(dubbed.poster_url).toBe(created.poster_url);
+    expect(dubbed.title).toContain('Dublado');
+  });
+
+  it('7-20. simula criação com upload inicial com ID definitivo, falha do Neon e todos os cenários de retry na UI administrativa', async () => {
+    const thumbA = {
+      id: 'thumb-a',
+      timestampSeconds: 120,
+      timestampLabel: '02:00',
+      blob: new Blob([makeFakeWebpBytes(1024)], { type: 'image/webp' }),
+      previewUrl: 'blob:thumb-a',
+      width: 640,
+      height: 360,
+    };
+    const thumbBBytes = makeFakeWebpBytes(1024);
+    thumbBBytes[25] = 0x99;
+    const thumbB = {
+      id: 'thumb-b',
+      timestampSeconds: 300,
+      timestampLabel: '05:00',
+      blob: new Blob([thumbBBytes], { type: 'image/webp' }),
+      previewUrl: 'blob:thumb-b',
+      width: 640,
+      height: 360,
+    };
+
+    const uploadedFiles: Array<{ fileName: string; episodeId: string; url: string }> = [];
+    const reserveMock = vi.fn(async () => {
+      const { reservationToken } = createEpisodeIdReservationToken('ep_reserved_ui_1');
+      return {
+        ok: true as const,
+        episodeId: 'ep_reserved_ui_1',
+        reservationToken,
+      };
+    });
+
+    const uploadViaHandler = vi.fn(
+      async ({
+        file,
+        filename,
+        animeName,
+        episodeId,
+        reservationToken,
+      }: {
+        file: Blob;
+        filename: string;
+        animeName: string;
+        episodeId: string;
+        reservationToken: string | null;
+      }) => {
+        const fd = new FormData();
+        fd.append('file', file, filename);
+        fd.append('animeName', animeName);
+        fd.append('episodeId', episodeId);
+        if (reservationToken) fd.append('reservationToken', reservationToken);
+
+        const res = await handleThumbnailUploadRequest(
+          new Request('https://example.com/api/thumbnails', { method: 'POST', body: fd }),
+          {
+            verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+            imagekitPrivateKey: TEST_PRIVATE_KEY,
+            imagekitUrlEndpoint: TEST_ENDPOINT,
+            enableDedupe: false,
+            uploadToImageKit: async (input) => {
+              const url = `${TEST_ENDPOINT}${input.folder}/${input.fileName}`;
+              uploadedFiles.push({ fileName: input.fileName, episodeId, url });
+              return {
+                url,
+                fileId: `ik_${uploadedFiles.length}`,
+                filePath: `${input.folder}/${input.fileName}`,
+                versionInfo: { id: `ver_${uploadedFiles.length}`, name: 'v1' },
+              };
+            },
+          }
+        );
+        const body = (await res.json()) as { ok: boolean; url?: string; error?: string };
+        return body.ok && body.url
+          ? { ok: true as const, url: body.url }
+          : { ok: false as const, error: body.error ?? 'Erro' };
+      }
+    );
+
+    const baseForm = {
+      anime_name: 'Solo Leveling',
+      episode_number: '01',
+      title: 'Episódio 1',
+      opening_start: '',
+      opening_end: '',
+      poster_url: '',
+      video_url: 'https://cdn.example.com/ep1.mp4',
+      source_kind: '' as const,
+      source_referer: '',
+      force_proxy: false,
+    };
+
+    // 7, 8 e 15. Criação inicial reserva ID, faz upload com episode-<id>-<versao>.webp e Neon falha
+    const createFailOnce = vi.fn(async () => ({
+      ok: false as const,
+      error: 'Timeout ao conectar no Neon.',
+    }));
+    const updateUnused = vi.fn(async () => ({ ok: false as const, error: 'unused' }));
+
+    const firstAttempt = await executeAdminEpisodeSave(
+      {
+        editingId: null,
+        form: baseForm,
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbA,
+        pendingUploadedThumb: null,
+        reservedCreateEpisode: null,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createFailOnce,
+        updateEpisode: updateUnused,
+      }
+    );
+
+    expect(firstAttempt.ok).toBe(false);
+    expect(reserveMock).toHaveBeenCalledTimes(1);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(1);
+    expect(uploadedFiles[0]?.fileName).toMatch(/^episode-ep_reserved_ui_1-[A-Za-z0-9_-]+\.webp$/);
+    expect(firstAttempt.reservedCreateEpisode?.episodeId).toBe('ep_reserved_ui_1');
+    expect(firstAttempt.pendingUploadedThumb?.thumbId).toBe('thumb-a');
+    // poster_url no objeto form NÃO foi mutado prematuramente antes do Neon confirmar
+    expect(baseForm.poster_url).toBe('');
+
+    // 11 e 16. Retry sem alterar campos -> 0 novo upload, reutiliza pendingUploadedThumb e mesmo reserved_id
+    const createSuccess = vi.fn(async (payload) => ({
+      ok: true as const,
+      episode: {
+        ...makeEpisode({
+          id: payload.reserved_id ?? 'ep_reserved_ui_1',
+          title: payload.title,
+          poster_url: payload.poster_url,
+          video_url: payload.video_url,
+        }),
+        public_url: `https://hikariplayer.cc.cd/e/${payload.reserved_id}`,
+      },
+    }));
+
+    const retrySameFields = await executeAdminEpisodeSave(
+      {
+        editingId: null,
+        form: baseForm,
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbA,
+        pendingUploadedThumb: firstAttempt.pendingUploadedThumb,
+        reservedCreateEpisode: firstAttempt.reservedCreateEpisode,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateUnused,
+      }
+    );
+
+    expect(retrySameFields.ok).toBe(true);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(1); // zero upload adicional!
+    expect(createSuccess.mock.calls[0]?.[0]?.reserved_id).toBe('ep_reserved_ui_1');
+    expect(createSuccess.mock.calls[0]?.[0]?.poster_url).toBe(firstAttempt.pendingUploadedThumb?.url);
+
+    // 17. Alterar outros campos antes do retry -> continua reutilizando pendingUploadedThumb e mesmo reserved_id
+    const retryEditedFields = await executeAdminEpisodeSave(
+      {
+        editingId: null,
+        form: { ...baseForm, title: 'Episódio 1 Ajustado', episode_number: '02' },
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbA,
+        pendingUploadedThumb: firstAttempt.pendingUploadedThumb,
+        reservedCreateEpisode: firstAttempt.reservedCreateEpisode,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateUnused,
+      }
+    );
+    expect(retryEditedFields.ok).toBe(true);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(1);
+    expect(createSuccess.mock.calls[1]?.[0]?.title).toBe('Episódio 1 Ajustado');
+    expect(createSuccess.mock.calls[1]?.[0]?.poster_url).toBe(firstAttempt.pendingUploadedThumb?.url);
+
+    // 9, 12, 13 e 18. Edição: 1º upload versão 1 + Neon falha (URL antiga preservada), troca frame -> versão 2 + Neon confirma
+    const existingPosterUrl = `${TEST_ENDPOINT}/thumbnails/solo-leveling/episode-ep-edit-1-oldv.webp?v=old1`;
+    const editForm = { ...baseForm, poster_url: existingPosterUrl };
+    const updateFail = vi.fn(async () => ({ ok: false as const, error: 'Erro no Neon' }));
+
+    const editAttempt1 = await executeAdminEpisodeSave(
+      {
+        editingId: 'ep-edit-1',
+        form: editForm,
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbA,
+        pendingUploadedThumb: null,
+        reservedCreateEpisode: null,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateFail,
+      }
+    );
+    expect(editAttempt1.ok).toBe(false);
+    expect(editForm.poster_url).toBe(existingPosterUrl); // 12. URL anterior preservada!
+
+    // Usuário troca para frame B (no UI, onClick limpa pendingUploadedThumb -> null)
+    const updateOk = vi.fn(async (payload) => ({
+      ok: true as const,
+      episode: {
+        ...makeEpisode({ id: payload.id, poster_url: payload.poster_url }),
+        public_url: `https://hikariplayer.cc.cd/e/${payload.id}`,
+      },
+    }));
+
+    const editAttempt2 = await executeAdminEpisodeSave(
+      {
+        editingId: 'ep-edit-1',
+        form: editForm,
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbB,
+        pendingUploadedThumb: null, // limpo ao selecionar outro frame
+        reservedCreateEpisode: null,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateOk,
+      }
+    );
+    expect(editAttempt2.ok).toBe(true);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(3); // 2 novos uploads para thumbA e thumbB na edição
+    expect(uploadedFiles[1]?.fileName).not.toBe(uploadedFiles[2]?.fileName);
+    expect(updateOk.mock.calls[0]?.[0]?.poster_url).not.toBe(existingPosterUrl);
+
+    // 19. Edição manual de poster_url -> prevalece sem upload
+    const manualSave = await executeAdminEpisodeSave(
+      {
+        editingId: 'ep-edit-1',
+        form: { ...editForm, poster_url: 'https://cdn.example.com/capa-manual.jpg' },
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: null,
+        pendingUploadedThumb: null,
+        reservedCreateEpisode: null,
+      },
+      {
+        reserveEpisodeId: reserveMock,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateOk,
+      }
+    );
+    expect(manualSave.ok).toBe(true);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(3); // nenhum upload novo
+    expect(updateOk.mock.calls[1]?.[0]?.poster_url).toBe('https://cdn.example.com/capa-manual.jpg');
+
+    // 20. Perda de estado após reload -> sem estado em memória, reserva novo ID e realiza novo upload
+    const afterReloadReserve = vi.fn(async () => ({
+      ok: true as const,
+      episodeId: 'ep_after_reload_2',
+      reservationToken: createEpisodeIdReservationToken('ep_after_reload_2').reservationToken,
+    }));
+    const reloadSave = await executeAdminEpisodeSave(
+      {
+        editingId: null,
+        form: baseForm,
+        openingRange: { opening_start_seconds: null, opening_end_seconds: null },
+        selectedThumbnail: thumbA,
+        pendingUploadedThumb: null,
+        reservedCreateEpisode: null,
+      },
+      {
+        reserveEpisodeId: afterReloadReserve,
+        uploadThumbnail: uploadViaHandler,
+        createEpisode: createSuccess,
+        updateEpisode: updateOk,
+      }
+    );
+    expect(reloadSave.ok).toBe(true);
+    expect(afterReloadReserve).toHaveBeenCalledTimes(1);
+    expect(uploadViaHandler).toHaveBeenCalledTimes(4);
+    expect(createSuccess.mock.calls[2]?.[0]?.reserved_id).toBe('ep_after_reload_2');
   });
 });
 

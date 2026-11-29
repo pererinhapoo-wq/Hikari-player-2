@@ -39,6 +39,7 @@ import {
   deleteEpisode,
   diagnoseDatabaseConnection,
   duplicateEpisodeToDubbed,
+  EpisodeConflictError,
   getEpisodeById,
   isDatabaseConfigured,
   listEpisodes,
@@ -46,6 +47,11 @@ import {
   sanitizeDiagnosticError,
   updateEpisode,
 } from '@/lib/db';
+import {
+  type ReservedEpisodeIdentity,
+  reserveEpisodeId,
+  verifyEpisodeIdReservationToken,
+} from '@/lib/episode-reservation';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import {
   buildSignedProxyPath,
@@ -508,13 +514,77 @@ export const adminLogoutFn = createServerFn({ method: 'POST' }).handler(
   }
 );
 
+export const adminReserveEpisodeIdFn = createServerFn({ method: 'POST' }).handler(
+  async (): Promise<({ ok: true } & ReservedEpisodeIdentity) | { ok: false; error: string }> => {
+    try {
+      requireAdminSession();
+      const reserved = await reserveEpisodeId();
+      return { ok: true, ...reserved };
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error:
+          err instanceof Error ? err.message : 'Falha ao reservar ID para o novo episódio.',
+      };
+    }
+  }
+);
+
+export async function executeReservedEpisodeCreation(
+  data: EpisodeFormPayload,
+  deps: {
+    verifyReservation?: typeof verifyEpisodeIdReservationToken;
+    createEp?: typeof createEpisode;
+  } = {}
+): Promise<{ ok: true; episode: EpisodeDto } | { ok: false; status: number; error: string }> {
+  const reservedId = typeof data.reserved_id === 'string' ? data.reserved_id.trim() : '';
+  const reservationToken =
+    typeof data.reservation_token === 'string' ? data.reservation_token.trim() : '';
+
+  const verifyToken = deps.verifyReservation ?? verifyEpisodeIdReservationToken;
+  if (!reservedId || !reservationToken || !verifyToken(reservedId, reservationToken)) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'Reserva de ID do episódio ausente, inválida ou expirada. Recarregue o formulário para reservar um novo ID.',
+    };
+  }
+
+  const runCreate = deps.createEp ?? createEpisode;
+  try {
+    const created = await runCreate(data, undefined, { reservedId });
+    return { ok: true, episode: toEpisodeDto(created) };
+  } catch (err) {
+    if (err instanceof EpisodeConflictError) {
+      return {
+        ok: false,
+        status: 409,
+        error: err.message,
+      };
+    }
+    return {
+      ok: false,
+      status: 400,
+      error: err instanceof Error ? err.message : 'Falha ao cadastrar episódio.',
+    };
+  }
+}
+
 export const adminCreateEpisodeFn = createServerFn({ method: 'POST' })
   .validator((data: EpisodeFormPayload) => data)
   .handler(async ({ data }): Promise<{ ok: true; episode: EpisodeDto } | { ok: false; error: string }> => {
     try {
       requireAdminSession();
-      const created = await createEpisode(data);
-      return { ok: true, episode: toEpisodeDto(created) };
+      const result = await executeReservedEpisodeCreation(data);
+      if (!result.ok) {
+        trySetResponseStatus(result.status);
+        return { ok: false, error: result.error };
+      }
+      return result;
     } catch (err) {
       if (err instanceof ServerAuthError) {
         trySetResponseStatus(err.status);

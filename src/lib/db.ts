@@ -527,6 +527,13 @@ function assertOpeningFieldsPersisted(
   }
 }
 
+export class EpisodeConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EpisodeConflictError';
+  }
+}
+
 function isUniqueViolationError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   return code === '23505';
@@ -823,14 +830,75 @@ async function insertEpisodeRecord(
   }
 }
 
+export interface CreateEpisodeOptions {
+  reservedId?: string | null;
+}
+
+export function matchesReservedCreatePayload(
+  existing: PlayerEpisode,
+  sanitizedInput: EpisodeWriteInput
+): boolean {
+  return (
+    (existing.anime_name ?? null) === (sanitizedInput.anime_name ?? null) &&
+    (existing.episode_number ?? null) === (sanitizedInput.episode_number ?? null) &&
+    (existing.opening_start_seconds ?? null) === (sanitizedInput.opening_start_seconds ?? null) &&
+    (existing.opening_end_seconds ?? null) === (sanitizedInput.opening_end_seconds ?? null) &&
+    existing.title === sanitizedInput.title &&
+    existing.poster_url === sanitizedInput.poster_url &&
+    existing.video_url === sanitizedInput.video_url &&
+    (existing.video_url_2 ?? null) === (sanitizedInput.video_url_2 ?? null) &&
+    (existing.video_url_3 ?? null) === (sanitizedInput.video_url_3 ?? null) &&
+    (existing.video_url_4 ?? null) === (sanitizedInput.video_url_4 ?? null) &&
+    (existing.video_url_5 ?? null) === (sanitizedInput.video_url_5 ?? null) &&
+    (existing.source_kind ?? null) === (sanitizedInput.source_kind ?? null) &&
+    (existing.force_proxy !== false) === (sanitizedInput.force_proxy !== false) &&
+    (existing.source_referer ?? null) === (sanitizedInput.source_referer ?? null)
+  );
+}
+
 export async function createEpisode(
   rawInput: EpisodeWriteInput,
-  sqlOverride?: DiagnosticSqlTag
+  sqlOverride?: DiagnosticSqlTag,
+  options: CreateEpisodeOptions = {}
 ): Promise<PlayerEpisode> {
   const resolvedRaw = await resolveEpisodeInputUrls(rawInput);
   const input = sanitizeEpisodeInput(resolvedRaw);
-  const id = generateEpisodeId();
   const sql = sqlOverride ?? (getSql() as unknown as DiagnosticSqlTag);
+
+  const rawReservedId =
+    typeof options.reservedId === 'string' ? options.reservedId.trim() : '';
+  if (options.reservedId !== undefined && options.reservedId !== null) {
+    if (!rawReservedId || rawReservedId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(rawReservedId)) {
+      throw new Error('ID reservado inválido para criação do episódio.');
+    }
+
+    const existing = await getEpisodeById(rawReservedId, sql);
+    if (existing) {
+      if (matchesReservedCreatePayload(existing, input)) {
+        return existing;
+      }
+      throw new EpisodeConflictError(
+        'Conflito: já existe um episódio registrado com este ID e dados incompatíveis.'
+      );
+    }
+
+    try {
+      return await insertEpisodeRecord(rawReservedId, input, sql);
+    } catch (err) {
+      if (isUniqueViolationError(err)) {
+        const racedExisting = await getEpisodeById(rawReservedId, sql);
+        if (racedExisting && matchesReservedCreatePayload(racedExisting, input)) {
+          return racedExisting;
+        }
+        throw new EpisodeConflictError(
+          'Conflito: já existe um episódio registrado com este ID e dados incompatíveis.'
+        );
+      }
+      throw err;
+    }
+  }
+
+  const id = generateEpisodeId();
   return await insertEpisodeRecord(id, input, sql);
 }
 

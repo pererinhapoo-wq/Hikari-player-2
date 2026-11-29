@@ -13,6 +13,10 @@ import { verifyAdminRequest } from '@/lib/auth';
 import { resolveBunnyStreamSource } from '@/lib/bunny';
 import { getEpisodeById, isDatabaseConfigured, type PlayerEpisode } from '@/lib/db';
 import {
+  isValidEpisodeIdFormat,
+  verifyEpisodeIdReservationToken,
+} from '@/lib/episode-reservation';
+import {
   buildSignedProxyPath,
   createProxySignature,
   getStableProxyExpiry,
@@ -136,6 +140,20 @@ function sanitizeEpisodeIdSegment(episodeId: string | null | undefined): string 
   return rawEpId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
 }
 
+function sanitizeThumbnailVersionSegment(version: string | null | undefined): string {
+  const rawVersion = typeof version === 'string' ? version.trim() : '';
+  return rawVersion.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+}
+
+let lastThumbnailVersionMs = 0;
+
+export function generateThumbnailVersionToken(nowMs = Date.now()): string {
+  const monotonicMs = nowMs > lastThumbnailVersionMs ? nowMs : lastThumbnailVersionMs + 1;
+  lastThumbnailVersionMs = monotonicMs;
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `${monotonicMs}-${suffix}`;
+}
+
 export function buildThumbnailBlobPathname(
   animeName: string | null | undefined,
   episodeId: string | null | undefined,
@@ -149,14 +167,16 @@ export function buildThumbnailBlobPathname(
 export function buildImageKitThumbnailTarget(
   animeName: string | null | undefined,
   episodeId: string | null | undefined,
-  ext: 'jpg' | 'webp' | 'png' = 'webp'
+  ext: 'jpg' | 'webp' | 'png' = 'webp',
+  version?: string | null
 ): ImageKitThumbnailTarget {
   const animeSegment = sanitizeAnimeSlug(animeName);
   const safeEpId = sanitizeEpisodeIdSegment(episodeId);
   const folder = `/thumbnails/${animeSegment}`;
 
   if (safeEpId) {
-    const fileName = `episode-${safeEpId}.${ext}`;
+    const safeVersion = sanitizeThumbnailVersionSegment(version) || generateThumbnailVersionToken();
+    const fileName = `episode-${safeEpId}-${safeVersion}.${ext}`;
     return {
       folder,
       fileName,
@@ -174,6 +194,19 @@ export function buildImageKitThumbnailTarget(
     overwriteFile: false,
     fullPath: `${folder}/${fileName}`,
   };
+}
+
+export function resolveImageKitUploadMaxRetries(
+  target: Pick<ImageKitThumbnailTarget, 'useUniqueFileName' | 'overwriteFile'>
+): number {
+  // O SDK @imagekit/nodejs v7.15.0 não envia Idempotency-Key em uploads:
+  // 1) Para useUniqueFileName: true, retry automático pode criar arquivos duplicados em timeout -> maxRetries: 0.
+  // 2) Para nomes versionados determinísticos (episode-<id>-<versao>.<ext> + overwriteFile: true),
+  //    1 retry automático escreve no mesmo caminho versionado sem sobrescrever a URL já publicada no Neon.
+  if (target.useUniqueFileName) {
+    return 0;
+  }
+  return target.overwriteFile ? 1 : 0;
 }
 
 export interface ResolveThumbnailSourceInput {
@@ -360,6 +393,7 @@ export interface ImageKitUploadInput {
   fileName: string;
   useUniqueFileName: boolean;
   overwriteFile: boolean;
+  maxRetries?: number;
   privateKey: string;
   urlEndpoint: string;
 }
@@ -377,6 +411,8 @@ export interface ImageKitUploadResult {
 export interface ThumbnailUploadDeps {
   verifyAdmin?: typeof verifyAdminRequest;
   uploadToImageKit?: (input: ImageKitUploadInput) => Promise<ImageKitUploadResult>;
+  verifyEpisodeExists?: (episodeId: string) => Promise<boolean>;
+  isDbConfigured?: () => boolean;
   imagekitPrivateKey?: string;
   imagekitUrlEndpoint?: string;
   enableDedupe?: boolean;
@@ -399,10 +435,19 @@ interface CachedThumbnailUploadEntry {
 // primary protection remains authenticated admin session + CSRF validation).
 const uploadRateLimitMap = new Map<string, UploadRateLimitEntry>();
 const recentUploadCache = new Map<string, CachedThumbnailUploadEntry>();
+let lastFallbackCacheVersionMs = 0;
+
+function getMonotonicFallbackCacheVersion(nowMs = Date.now()): string {
+  const uniqueMs = nowMs > lastFallbackCacheVersionMs ? nowMs : lastFallbackCacheVersionMs + 1;
+  lastFallbackCacheVersionMs = uniqueMs;
+  return String(uniqueMs);
+}
 
 export function resetThumbnailUploadGuards(): void {
   uploadRateLimitMap.clear();
   recentUploadCache.clear();
+  lastFallbackCacheVersionMs = 0;
+  lastThumbnailVersionMs = 0;
 }
 
 function getUploadClientKey(request: Request): string {
@@ -486,11 +531,20 @@ export function normalizeAndValidateImageKitUrl(
   return parsedUrl.toString();
 }
 
-async function defaultUploadToImageKit(input: ImageKitUploadInput): Promise<ImageKitUploadResult> {
+export async function defaultUploadToImageKit(
+  input: ImageKitUploadInput,
+  deps: { fetch?: typeof globalThis.fetch } = {}
+): Promise<ImageKitUploadResult> {
+  const maxRetries =
+    typeof input.maxRetries === 'number' && Number.isInteger(input.maxRetries) && input.maxRetries >= 0
+      ? input.maxRetries
+      : resolveImageKitUploadMaxRetries(input);
+
   const client = new ImageKit({
     privateKey: input.privateKey,
     timeout: IMAGEKIT_UPLOAD_TIMEOUT_MS,
-    maxRetries: 1,
+    maxRetries,
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
   });
 
   const file = await toFile(Buffer.from(input.bytes), input.fileName, {
@@ -507,7 +561,7 @@ async function defaultUploadToImageKit(input: ImageKitUploadInput): Promise<Imag
     },
     {
       timeout: IMAGEKIT_UPLOAD_TIMEOUT_MS,
-      maxRetries: 1,
+      maxRetries,
     }
   );
 }
@@ -707,11 +761,52 @@ export async function handleThumbnailUploadRequest(
 
   const animeNameRaw = formData.get('animeName');
   const episodeIdRaw = formData.get('episodeId');
-  const target = buildImageKitThumbnailTarget(
-    typeof animeNameRaw === 'string' ? animeNameRaw : '',
-    typeof episodeIdRaw === 'string' ? episodeIdRaw : '',
-    MIME_TO_EXT[verifiedMime]
-  );
+  const reservationTokenRaw = formData.get('reservationToken');
+
+  const rawEpisodeIdTrimmed = typeof episodeIdRaw === 'string' ? episodeIdRaw.trim() : '';
+  const rawReservationToken =
+    typeof reservationTokenRaw === 'string' ? reservationTokenRaw.trim() : '';
+
+  if (rawEpisodeIdTrimmed && !isValidEpisodeIdFormat(rawEpisodeIdTrimmed)) {
+    return Response.json(
+      { ok: false, success: false, error: 'ID de episódio inválido para envio de thumbnail.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  if (rawReservationToken) {
+    if (!rawEpisodeIdTrimmed || !verifyEpisodeIdReservationToken(rawEpisodeIdTrimmed, rawReservationToken)) {
+      return Response.json(
+        {
+          ok: false,
+          success: false,
+          error: 'Reserva de ID inválida ou expirada para envio de thumbnail.',
+        },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+  } else if (rawEpisodeIdTrimmed) {
+    const dbReady = deps.isDbConfigured ? deps.isDbConfigured() : isDatabaseConfigured();
+    if (dbReady) {
+      const checkExists =
+        deps.verifyEpisodeExists ?? (async (id: string) => Boolean(await getEpisodeById(id)));
+      const exists = await checkExists(rawEpisodeIdTrimmed);
+      if (!exists) {
+        return Response.json(
+          {
+            ok: false,
+            success: false,
+            error: 'Episódio não encontrado ou reserva de ID ausente para envio de thumbnail.',
+          },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+    }
+  }
+
+  const animeNameStr = typeof animeNameRaw === 'string' ? animeNameRaw : '';
+  const animeSlug = sanitizeAnimeSlug(animeNameStr);
+  const logicalTargetKey = `/thumbnails/${animeSlug}/${rawEpisodeIdTrimmed || 'novo'}.${MIME_TO_EXT[verifiedMime]}`;
 
   const dedupeEnabled = deps.enableDedupe !== false;
   const dedupeKey = dedupeEnabled
@@ -719,7 +814,7 @@ export async function handleThumbnailUploadRequest(
         .createHash('sha256')
         .update(endpointUrl.toString())
         .update('|')
-        .update(target.fullPath)
+        .update(logicalTargetKey)
         .update('|')
         .update(verifiedMime)
         .update('|')
@@ -746,6 +841,13 @@ export async function handleThumbnailUploadRequest(
     }
   }
 
+  const target = buildImageKitThumbnailTarget(
+    animeNameStr,
+    rawEpisodeIdTrimmed,
+    MIME_TO_EXT[verifiedMime]
+  );
+  const maxRetries = resolveImageKitUploadMaxRetries(target);
+
   const upload = deps.uploadToImageKit ?? defaultUploadToImageKit;
   try {
     const result = await upload({
@@ -755,12 +857,14 @@ export async function handleThumbnailUploadRequest(
       fileName: target.fileName,
       useUniqueFileName: target.useUniqueFileName,
       overwriteFile: target.overwriteFile,
+      maxRetries,
       privateKey,
       urlEndpoint: endpointUrl.toString().replace(/\/+$/, ''),
     });
 
+    const rawVersionId = typeof result.versionInfo?.id === 'string' ? result.versionInfo.id.trim() : '';
     const cacheVersion = target.overwriteFile
-      ? result.versionInfo?.id || String(Math.floor(Date.now() / 1000))
+      ? rawVersionId || getMonotonicFallbackCacheVersion()
       : null;
 
     const validatedUrl = normalizeAndValidateImageKitUrl(

@@ -99,6 +99,7 @@ import {
   adminLoginFn,
   adminLogoutFn,
   adminProcessBatchItemFn,
+  adminReserveEpisodeIdFn,
   adminResolveR2SourceFn,
   adminResolveThumbnailSourceFn,
   adminTestEpisodeSourcesFn,
@@ -107,10 +108,12 @@ import {
   getAdminDashboardFn,
 } from '@/lib/server-fns';
 import {
-  type GeneratedThumbnailCandidate,
-  type PendingThumbnailUpload,
-  resolvePendingThumbnailUrl,
-  resolveThumbnailUploadFilename,
+  executeAdminEpisodeSave,
+  type ReservedCreateEpisodeState,
+} from '@/lib/admin-episode-save';
+import type {
+  GeneratedThumbnailCandidate,
+  PendingThumbnailUpload,
 } from '@/lib/thumbnail-utils';
 import type {
   DatabaseDiagnosticResult,
@@ -365,6 +368,11 @@ function AdminPage() {
   const [selectedThumbId, setSelectedThumbId] = useState<string | null>(null);
   const [pendingUploadedThumb, setPendingUploadedThumb] =
     useState<PendingThumbnailUpload | null>(null);
+  const [reservedCreateEpisode, setReservedCreateEpisode] =
+    useState<ReservedCreateEpisodeState | null>(null);
+  const reservedCreatePromiseRef = useRef<
+    Promise<{ ok: true; episodeId: string; reservationToken: string } | { ok: false; error: string }> | null
+  >(null);
   const [thumbError, setThumbError] = useState<string | null>(null);
   const [thumbSourceInfo, setThumbSourceInfo] = useState<{
     label: string;
@@ -830,8 +838,44 @@ function AdminPage() {
     setThumbCandidates([]);
     setSelectedThumbId(null);
     setPendingUploadedThumb(null);
+    setReservedCreateEpisode(null);
+    reservedCreatePromiseRef.current = null;
     setThumbError(null);
     setThumbSourceInfo(null);
+  }, []);
+
+  const requestCreateEpisodeReservation = useCallback(async () => {
+    if (reservedCreatePromiseRef.current) {
+      return await reservedCreatePromiseRef.current;
+    }
+
+    const promise = adminReserveEpisodeIdFn()
+      .then((res) => {
+        if (res.ok) {
+          const reserved: ReservedCreateEpisodeState = {
+            episodeId: res.episodeId,
+            reservationToken: res.reservationToken,
+          };
+          setReservedCreateEpisode(reserved);
+          return { ok: true as const, ...reserved };
+        }
+        return { ok: false as const, error: res.error };
+      })
+      .catch((err) => ({
+        ok: false as const,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao reservar ID para o novo episódio.',
+      }))
+      .finally(() => {
+        if (reservedCreatePromiseRef.current === promise) {
+          reservedCreatePromiseRef.current = null;
+        }
+      });
+
+    reservedCreatePromiseRef.current = promise;
+    return await promise;
   }, []);
 
   useEffect(() => {
@@ -1034,6 +1078,7 @@ function AdminPage() {
       anime_name: cleanPrefill,
     });
     resetFormTestState();
+    void requestCreateEpisodeReservation();
     setOpenMenuId(null);
     setConfirmDeleteId(null);
     lastLibraryIndexRef.current =
@@ -1249,6 +1294,7 @@ function AdminPage() {
           anime_name: search.anime ?? '',
         });
         resetFormTestState();
+        void requestCreateEpisodeReservation();
       }
       return;
     }
@@ -1280,6 +1326,7 @@ function AdminPage() {
     editingEpisode,
     editingId,
     initialState.authenticated,
+    requestCreateEpisodeReservation,
     resetFormTestState,
     search.anime,
   ]);
@@ -1433,106 +1480,76 @@ function AdminPage() {
     setSaveBusy(true);
 
     try {
-      let resolvedPosterUrl = form.poster_url.trim();
+      const saveOutcome = await executeAdminEpisodeSave(
+        {
+          editingId,
+          form,
+          openingRange,
+          selectedThumbnail,
+          pendingUploadedThumb,
+          reservedCreateEpisode,
+        },
+        {
+          reserveEpisodeId: requestCreateEpisodeReservation,
+          uploadThumbnail: async ({ file, filename, animeName, episodeId, reservationToken }) => {
+            const uploadBody = new FormData();
+            uploadBody.append('file', file, filename);
+            uploadBody.append('animeName', animeName);
+            uploadBody.append('episodeId', episodeId);
+            if (reservationToken) {
+              uploadBody.append('reservationToken', reservationToken);
+            }
 
-      if (selectedThumbnail) {
-        const reusedPendingUrl = resolvePendingThumbnailUrl(
-          selectedThumbnail.id,
-          pendingUploadedThumb
-        );
+            const uploadResponse = await fetch('/api/thumbnails', {
+              method: 'POST',
+              body: uploadBody,
+            });
 
-        if (reusedPendingUrl) {
-          resolvedPosterUrl = reusedPendingUrl;
-          setForm((prev) =>
-            prev.poster_url === reusedPendingUrl ? prev : { ...prev, poster_url: reusedPendingUrl }
-          );
-        } else {
-          const uploadBody = new FormData();
-          uploadBody.append(
-            'file',
-            selectedThumbnail.blob,
-            resolveThumbnailUploadFilename(selectedThumbnail.blob.type)
-          );
-          uploadBody.append('animeName', sanitizeAnimeName(form.anime_name) ?? '');
-          uploadBody.append('episodeId', editingId ?? '');
+            const uploadResult = (await uploadResponse.json().catch(() => null)) as
+              | { ok?: boolean; success?: boolean; url?: string; error?: string }
+              | null;
 
-          const uploadResponse = await fetch('/api/thumbnails', {
-            method: 'POST',
-            body: uploadBody,
-          });
+            const uploadedUrl =
+              uploadResponse.ok &&
+              uploadResult &&
+              (uploadResult.success === true || uploadResult.ok === true) &&
+              typeof uploadResult.url === 'string' &&
+              uploadResult.url.trim()
+                ? uploadResult.url.trim()
+                : null;
 
-          const uploadResult = (await uploadResponse.json().catch(() => null)) as
-            | { ok?: boolean; success?: boolean; url?: string; error?: string }
-            | null;
+            if (!uploadedUrl) {
+              return {
+                ok: false,
+                error:
+                  uploadResult && uploadResult.error
+                    ? uploadResult.error
+                    : `Falha ao salvar a thumbnail selecionada (HTTP ${uploadResponse.status}).`,
+              };
+            }
 
-          const uploadedUrl =
-            uploadResponse.ok &&
-            uploadResult &&
-            (uploadResult.success === true || uploadResult.ok === true) &&
-            typeof uploadResult.url === 'string' &&
-            uploadResult.url.trim()
-              ? uploadResult.url.trim()
-              : null;
-
-          if (!uploadedUrl) {
-            setFormError(
-              uploadResult && uploadResult.error
-                ? uploadResult.error
-                : `Falha ao salvar a thumbnail selecionada (HTTP ${uploadResponse.status}).`
-            );
-            return;
-          }
-
-          resolvedPosterUrl = uploadedUrl;
-          setPendingUploadedThumb({ thumbId: selectedThumbnail.id, url: uploadedUrl });
-          setForm((prev) => ({ ...prev, poster_url: uploadedUrl }));
+            return { ok: true, url: uploadedUrl };
+          },
+          createEpisode: (payload) => adminCreateEpisodeFn({ data: payload }),
+          updateEpisode: (payload) => adminUpdateEpisodeFn({ data: payload }),
+          onReservationReady: (reservation) => setReservedCreateEpisode(reservation),
+          onPendingThumbReady: (pendingThumb) => setPendingUploadedThumb(pendingThumb),
         }
+      );
+
+      if (!saveOutcome.ok) {
+        setFormError(saveOutcome.error);
+        return;
       }
 
-      const payload = {
-        anime_name: sanitizeAnimeName(form.anime_name),
-        episode_number: sanitizeEpisodeNumber(form.episode_number),
-        opening_start_seconds: openingRange.opening_start_seconds,
-        opening_end_seconds: openingRange.opening_end_seconds,
-        title: form.title.trim(),
-        poster_url: resolvedPosterUrl,
-        video_url: trimmedPrimaryUrl,
-        source_kind: form.source_kind,
-        source_referer: form.source_referer.trim() || null,
-        force_proxy: form.force_proxy,
-      };
-
-      if (editingId) {
-        const res = await adminUpdateEpisodeFn({
-          data: { id: editingId, ...payload },
-        });
-        if (!res.ok) {
-          setFormError(res.error);
-          return;
-        }
-        setSavedBanner({
-          label: formatEpisodeIdentification(res.episode),
-          publicUrl: res.episode.public_url,
-          action: 'updated',
-        });
-        const targetKey = normalizeAnimeKey(res.episode.anime_name);
-        setExpandedGroups((prev) => ({ ...prev, [targetKey]: true }));
-        setPendingFocusGroupKey(targetKey);
-      } else {
-        const res = await adminCreateEpisodeFn({ data: payload });
-        if (!res.ok) {
-          setFormError(res.error);
-          return;
-        }
-        setSavedBanner({
-          label: formatEpisodeIdentification(res.episode),
-          publicUrl: res.episode.public_url,
-          action: 'created',
-        });
-        const targetKey = normalizeAnimeKey(res.episode.anime_name);
-        setExpandedGroups((prev) => ({ ...prev, [targetKey]: true }));
-        setPendingFocusGroupKey(targetKey);
-      }
+      setSavedBanner({
+        label: formatEpisodeIdentification(saveOutcome.episode),
+        publicUrl: saveOutcome.episode.public_url,
+        action: saveOutcome.action,
+      });
+      const targetKey = normalizeAnimeKey(saveOutcome.episode.anime_name);
+      setExpandedGroups((prev) => ({ ...prev, [targetKey]: true }));
+      setPendingFocusGroupKey(targetKey);
 
       syncedFormRouteKeyRef.current = null;
       setDuplicatedNotice(null);

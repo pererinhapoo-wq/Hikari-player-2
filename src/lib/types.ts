@@ -85,6 +85,8 @@ export type MirrorEpisodeResult =
     };
 
 export interface EpisodeFormPayload {
+  reserved_id?: string | null;
+  reservation_token?: string | null;
   anime_name?: string | null;
   episode_number?: string | null;
   opening_start_seconds?: number | null;
@@ -101,6 +103,7 @@ export interface EpisodeFormPayload {
   source_kind_3?: ExplicitSourceKind | '' | null;
   source_kind_4?: ExplicitSourceKind | '' | null;
   source_kind_5?: ExplicitSourceKind | '' | null;
+  force_proxy?: boolean | null;
   source_referer?: string | null;
   source_referer_2?: string | null;
   source_referer_3?: string | null;

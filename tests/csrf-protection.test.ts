@@ -9,6 +9,7 @@ import {
   verifyAdminRequest,
 } from '@/lib/auth';
 import { handleMirrorRequest } from '@/lib/mirror';
+import { createEpisodeIdReservationToken } from '@/lib/episode-reservation';
 import {
   ServerAuthError,
   validateAdminRequestContext,
@@ -428,6 +429,66 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
 
       expect(res.status).toBe(200);
       expect(uploadToImageKit).toHaveBeenCalledTimes(1);
+
+      // Rejeita reservationToken adulterado mesmo com sessão admin e origem válidas
+      const forgedForm = new FormData();
+      forgedForm.append('file', new Blob([makeFakeJpegBytes(1536)], { type: 'image/jpeg' }), 'thumb.jpg');
+      forgedForm.append('animeName', 'Frieren');
+      forgedForm.append('episodeId', 'ep-reserved-1');
+      forgedForm.append('reservationToken', 'invalid.token');
+
+      const forgedRes = await handleThumbnailUploadRequest(
+        new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://hikariplayer.cc.cd',
+            'Sec-Fetch-Site': 'same-origin',
+            Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}`,
+          },
+          body: forgedForm,
+        }),
+        {
+          imagekitPrivateKey: 'private_test_csrf_key',
+          imagekitUrlEndpoint: 'https://ik.imagekit.io/s5zfprrzl',
+          uploadToImageKit,
+          enableDedupe: false,
+          enableRateLimit: false,
+        }
+      );
+      expect(forgedRes.status).toBe(400);
+
+      // Aceita reservationToken legítimo assinado pelo servidor
+      const { reservationToken } = createEpisodeIdReservationToken('ep-reserved-1');
+      const validReservedForm = new FormData();
+      validReservedForm.append(
+        'file',
+        new Blob([makeFakeJpegBytes(1536)], { type: 'image/jpeg' }),
+        'thumb.jpg'
+      );
+      validReservedForm.append('animeName', 'Frieren');
+      validReservedForm.append('episodeId', 'ep-reserved-1');
+      validReservedForm.append('reservationToken', reservationToken);
+
+      const validReservedRes = await handleThumbnailUploadRequest(
+        new Request('https://hikariplayer.cc.cd/api/thumbnails', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://hikariplayer.cc.cd',
+            'Sec-Fetch-Site': 'same-origin',
+            Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${token}`,
+          },
+          body: validReservedForm,
+        }),
+        {
+          imagekitPrivateKey: 'private_test_csrf_key',
+          imagekitUrlEndpoint: 'https://ik.imagekit.io/s5zfprrzl',
+          uploadToImageKit,
+          enableDedupe: false,
+          enableRateLimit: false,
+        }
+      );
+      expect(validReservedRes.status).toBe(200);
+      expect(uploadToImageKit).toHaveBeenCalledTimes(2);
     });
 
     it('aceita origem canônica https://hikariplayer.cc.cd em /api/thumbnails mesmo sem PLAYER_PUBLIC_BASE_URL e rejeita cabeçalhos inconsistentes', async () => {
@@ -632,6 +693,7 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
       expect(source).toMatch(/adminLogoutFn[\s\S]*?requireSameOriginMutationRequest\(\)/);
 
       const protectedMutations = [
+        'adminReserveEpisodeIdFn',
         'adminCreateEpisodeFn',
         'adminUpdateEpisodeFn',
         'adminDeleteEpisodeFn',
