@@ -42,6 +42,28 @@ export interface GeneratedThumbnailCandidate {
   height: number;
 }
 
+export interface PendingThumbnailUpload {
+  thumbId: string;
+  url: string;
+}
+
+export function resolveThumbnailUploadFilename(mimeType: string | null | undefined): string {
+  const normalized = (mimeType ?? '').split(';')[0]?.trim().toLowerCase();
+  if (normalized === 'image/webp') return 'thumbnail.webp';
+  if (normalized === 'image/png') return 'thumbnail.png';
+  return 'thumbnail.jpg';
+}
+
+export function resolvePendingThumbnailUrl(
+  selectedThumbId: string | null,
+  pendingUpload: PendingThumbnailUpload | null
+): string | null {
+  if (!selectedThumbId || !pendingUpload) return null;
+  if (pendingUpload.thumbId !== selectedThumbId) return null;
+  const trimmedUrl = pendingUpload.url.trim();
+  return trimmedUrl ? trimmedUrl : null;
+}
+
 const DEFAULT_RATIOS_6 = [0.1, 0.25, 0.42, 0.58, 0.75, 0.88] as const;
 const DEFAULT_RATIOS_5 = [0.12, 0.3, 0.5, 0.7, 0.88] as const;
 

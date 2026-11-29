@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@imagekit/nodejs": "^7.15.0",
     "@neondatabase/serverless": "^1.2.1",
     "@tailwindcss/vite": "^4.3.3",
     "@tanstack/react-router": "^1.170.46",

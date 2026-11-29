@@ -1,5 +1,11 @@
+import {
+  APIConnectionError,
+  APIConnectionTimeoutError,
+  AuthenticationError,
+} from '@imagekit/nodejs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PlayerEpisode } from '@/lib/db';
+import { buildDubbedEpisodeInput, type PlayerEpisode } from '@/lib/db';
+import { PLACEHOLDER_IMAGE_PATH, resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { buildSignedProxyPath, rewriteM3u8Playlist } from '@/lib/proxy-signing';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import {
@@ -9,11 +15,16 @@ import {
   MAX_THUMBNAIL_UPLOAD_BYTES,
   pickBestThumbnailCandidate,
   pickPreferredHlsLevelIndex,
+  resolvePendingThumbnailUrl,
+  resolveThumbnailUploadFilename,
 } from '@/lib/thumbnail-utils';
 import {
+  buildImageKitThumbnailTarget,
   buildThumbnailBlobPathname,
   detectImageMagicMime,
   handleThumbnailUploadRequest,
+  normalizeAndValidateImageKitUrl,
+  resetThumbnailUploadGuards,
   resolveThumbnailSourceForAdmin,
 } from '@/lib/thumbnails';
 
@@ -58,6 +69,33 @@ function makeFakeJpegBytes(size = 1024): Uint8Array<ArrayBuffer> {
   bytes[1] = 0xd8;
   bytes[2] = 0xff;
   bytes[3] = 0xe0;
+  return bytes;
+}
+
+function makeFakeWebpBytes(size = 1024): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(size));
+  // RIFF .... WEBP
+  bytes[0] = 0x52;
+  bytes[1] = 0x49;
+  bytes[2] = 0x46;
+  bytes[3] = 0x46;
+  bytes[8] = 0x57;
+  bytes[9] = 0x45;
+  bytes[10] = 0x42;
+  bytes[11] = 0x50;
+  return bytes;
+}
+
+function makeFakePngBytes(size = 1024): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(size));
+  bytes[0] = 0x89;
+  bytes[1] = 0x50;
+  bytes[2] = 0x4e;
+  bytes[3] = 0x47;
+  bytes[4] = 0x0d;
+  bytes[5] = 0x0a;
+  bytes[6] = 0x1a;
+  bytes[7] = 0x0a;
   return bytes;
 }
 
@@ -317,12 +355,16 @@ describe('image magic bytes & pathname helpers', () => {
   });
 });
 
-describe('handleThumbnailUploadRequest', () => {
+describe('handleThumbnailUploadRequest (ImageKit)', () => {
+  const TEST_ENDPOINT = 'https://ik.imagekit.io/s5zfprrzl';
+  const TEST_PRIVATE_KEY = 'private_unit_test_secret_never_exposed';
+
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetThumbnailUploadGuards();
   });
 
-  it('enforces POST, same-origin, and admin session authentication', async () => {
+  it('1-3. enforces POST, same-origin/CSRF, and admin session authentication', async () => {
     const getRes = await handleThumbnailUploadRequest(
       new Request('https://example.com/api/thumbnails', { method: 'GET' })
     );
@@ -339,67 +381,313 @@ describe('handleThumbnailUploadRequest', () => {
       { verifyAdmin: () => ({ authenticated: false, sameOrigin: true }) }
     );
     expect(unauthRes.status).toBe(401);
+
+    const badContentTypeRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      { verifyAdmin: () => ({ authenticated: true, sameOrigin: true }) }
+    );
+    expect(badContentTypeRes.status).toBe(415);
   });
 
-  it('rejects non-image payloads and oversized files', async () => {
+  it('4-6. rejects oversized files (>512KB), invalid MIME, and spoofed JPEG/HTML payloads', async () => {
     const fakeSvgForm = new FormData();
     fakeSvgForm.append('file', new Blob(['<svg></svg>'], { type: 'image/jpeg' }), 'fake.jpg');
 
-    const badMimeRes = await handleThumbnailUploadRequest(
+    const badMagicRes = await handleThumbnailUploadRequest(
       new Request('https://example.com/api/thumbnails', { method: 'POST', body: fakeSvgForm }),
       {
         verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
-        blobToken: 'vercel_blob_rw_test',
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
       }
     );
-    expect(badMimeRes.status).toBe(400);
+    expect(badMagicRes.status).toBe(400);
+
+    const badJpegBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b]);
+    const badJpegForm = new FormData();
+    badJpegForm.append('file', new Blob([badJpegBytes], { type: 'image/jpeg' }), 'bad.jpg');
+
+    const badJpegRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: badJpegForm }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+      }
+    );
+    expect(badJpegRes.status).toBe(400);
 
     const hugeForm = new FormData();
     hugeForm.append(
       'file',
-      new Blob([makeFakeJpegBytes(MAX_THUMBNAIL_UPLOAD_BYTES + 64)], { type: 'image/jpeg' }),
-      'huge.jpg'
+      new Blob([makeFakeWebpBytes(MAX_THUMBNAIL_UPLOAD_BYTES + 64)], { type: 'image/webp' }),
+      'huge.webp'
     );
     const hugeRes = await handleThumbnailUploadRequest(
       new Request('https://example.com/api/thumbnails', { method: 'POST', body: hugeForm }),
       {
         verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
-        blobToken: 'vercel_blob_rw_test',
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
       }
     );
     expect(hugeRes.status).toBe(400);
   });
 
-  it('uploads verified thumbnail to Vercel Blob and returns public HTTPS url', async () => {
-    const form = new FormData();
-    form.append('file', new Blob([makeFakeJpegBytes(2048)], { type: 'image/jpeg' }), 'thumb.jpg');
-    form.append('animeName', 'Jujutsu Kaisen');
-    form.append('episodeId', 'ep-123');
+  it('7-8 & 12-13. uploads valid WebP and PNG thumbnails to ImageKit, validates endpoint URL, and sets deterministic overwrite with cache-buster', async () => {
+    const webpForm = new FormData();
+    webpForm.append('file', new Blob([makeFakeWebpBytes(2048)], { type: 'image/webp' }), 'thumbnail.webp');
+    webpForm.append('animeName', 'Jujutsu Kaisen');
+    webpForm.append('episodeId', 'ep-123');
 
-    const putBlob = vi.fn(async (pathname: string) => ({
-      url: `https://q70piqtcusyiwtbz.public.blob.vercel-storage.com/${pathname}`,
-      downloadUrl: `https://q70piqtcusyiwtbz.public.blob.vercel-storage.com/${pathname}`,
-      pathname,
-      contentType: 'image/jpeg',
-      contentDisposition: 'inline',
-      etag: 'etag-1',
+    const uploadToImageKit = vi.fn(async (input) => ({
+      url: `${TEST_ENDPOINT}${input.folder}/${input.fileName}`,
+      fileId: 'ik_file_123',
+      filePath: `${input.folder}/${input.fileName}`,
+      versionInfo: { id: 'ver_abc_1', name: 'v1' },
     }));
 
-    const res = await handleThumbnailUploadRequest(
-      new Request('https://example.com/api/thumbnails', { method: 'POST', body: form }),
+    const webpRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: webpForm }),
       {
         verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
-        blobToken: 'vercel_blob_rw_test',
-        putBlob: putBlob as never,
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit,
       }
     );
 
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; url: string; pathname: string };
-    expect(body.ok).toBe(true);
-    expect(body.pathname).toBe('thumbnails/jujutsu-kaisen/ep-123.jpg');
-    expect(body.url).toContain('public.blob.vercel-storage.com/thumbnails/jujutsu-kaisen/ep-123.jpg');
-    expect(putBlob).toHaveBeenCalledTimes(1);
+    expect(webpRes.status).toBe(200);
+    const webpBody = (await webpRes.json()) as {
+      ok: boolean;
+      success: boolean;
+      url: string;
+      fileId: string;
+      pathname: string;
+    };
+    expect(webpBody.ok).toBe(true);
+    expect(webpBody.success).toBe(true);
+    expect(webpBody.fileId).toBe('ik_file_123');
+    expect(webpBody.url).toBe(
+      `${TEST_ENDPOINT}/thumbnails/jujutsu-kaisen/episode-ep-123.webp?v=ver_abc_1`
+    );
+    expect(uploadToImageKit).toHaveBeenCalledTimes(1);
+    expect(uploadToImageKit.mock.calls[0]?.[0]).toMatchObject({
+      folder: '/thumbnails/jujutsu-kaisen',
+      fileName: 'episode-ep-123.webp',
+      useUniqueFileName: false,
+      overwriteFile: true,
+      mimeType: 'image/webp',
+    });
+
+    // PNG + new episode without episodeId uses unique filename
+    const pngForm = new FormData();
+    pngForm.append('file', new Blob([makeFakePngBytes(2048)], { type: 'image/png' }), 'thumbnail.png');
+    pngForm.append('animeName', 'Frieren');
+    pngForm.append('episodeId', '');
+
+    const uploadUnique = vi.fn(async (input) => ({
+      url: `${TEST_ENDPOINT}${input.folder}/episode-novo_xyz789.png`,
+      fileId: 'ik_file_456',
+      filePath: `${input.folder}/episode-novo_xyz789.png`,
+    }));
+
+    const pngRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: pngForm }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: uploadUnique,
+      }
+    );
+
+    expect(pngRes.status).toBe(200);
+    const pngBody = (await pngRes.json()) as { success: boolean; url: string; fileId: string };
+    expect(pngBody.success).toBe(true);
+    expect(pngBody.fileId).toBe('ik_file_456');
+    expect(pngBody.url).toBe(`${TEST_ENDPOINT}/thumbnails/frieren/episode-novo_xyz789.png`);
+    expect(uploadUnique.mock.calls[0]?.[0]).toMatchObject({
+      folder: '/thumbnails/frieren',
+      fileName: 'episode-novo.png',
+      useUniqueFileName: true,
+      overwriteFile: false,
+      mimeType: 'image/png',
+    });
+  });
+
+  it('9. returns HTTP 503 when ImageKit environment variables are missing', async () => {
+    const prevKey = process.env.IMAGEKIT_PRIVATE_KEY;
+    const prevEndpoint = process.env.IMAGEKIT_URL_ENDPOINT;
+    delete process.env.IMAGEKIT_PRIVATE_KEY;
+    delete process.env.IMAGEKIT_URL_ENDPOINT;
+
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([makeFakeWebpBytes(1024)], { type: 'image/webp' }), 'thumb.webp');
+
+      const res = await handleThumbnailUploadRequest(
+        new Request('https://example.com/api/thumbnails', { method: 'POST', body: form }),
+        { verifyAdmin: () => ({ authenticated: true, sameOrigin: true }) }
+      );
+      expect(res.status).toBe(503);
+      const text = await res.text();
+      expect(text).not.toContain('private_');
+    } finally {
+      if (prevKey !== undefined) process.env.IMAGEKIT_PRIVATE_KEY = prevKey;
+      if (prevEndpoint !== undefined) process.env.IMAGEKIT_URL_ENDPOINT = prevEndpoint;
+    }
+  });
+
+  it('10-11 & 13. handles ImageKit authentication error, network/timeout error, and mismatched URL endpoint safely', async () => {
+    const makeForm = () => {
+      const f = new FormData();
+      f.append('file', new Blob([makeFakeWebpBytes(1024)], { type: 'image/webp' }), 'thumb.webp');
+      f.append('animeName', 'Anime Teste');
+      f.append('episodeId', 'ep-err');
+      return f;
+    };
+
+    const authErrRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: async () => {
+          throw new AuthenticationError(401, { message: `bad ${TEST_PRIVATE_KEY}` }, 'Auth failed', new Headers());
+        },
+      }
+    );
+    expect(authErrRes.status).toBe(502);
+    expect(await authErrRes.text()).not.toContain(TEST_PRIVATE_KEY);
+
+    const netErrRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: async () => {
+          throw new APIConnectionError({ message: 'ECONNRESET' });
+        },
+      }
+    );
+    expect(netErrRes.status).toBe(502);
+
+    const timeoutErrRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: async () => {
+          throw new APIConnectionTimeoutError({ message: 'Timed out' });
+        },
+      }
+    );
+    expect(timeoutErrRes.status).toBe(504);
+
+    const foreignUrlRes = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit: async () => ({
+          url: 'https://ik.imagekit.io/other_account/thumbnails/evil.webp',
+          fileId: 'bad_id',
+        }),
+      }
+    );
+    expect(foreignUrlRes.status).toBe(502);
+  });
+
+  it('14-16. prevents duplicate upload on retry, preserves manual URL & legacy Blob fallback, and keeps dub duplication compatible', async () => {
+    const bytes = makeFakeWebpBytes(1500);
+    const makeRetryForm = () => {
+      const f = new FormData();
+      f.append('file', new Blob([bytes], { type: 'image/webp' }), 'thumbnail.webp');
+      f.append('animeName', 'Retry Anime');
+      f.append('episodeId', 'ep-retry');
+      return f;
+    };
+
+    const uploadToImageKit = vi.fn(async (input) => ({
+      url: `${TEST_ENDPOINT}${input.folder}/${input.fileName}`,
+      fileId: 'ik_retry_1',
+      filePath: `${input.folder}/${input.fileName}`,
+      versionInfo: { id: 'ver_retry_1', name: 'v1' },
+    }));
+
+    // Server-side dedupe avoids duplicate upload if exact same payload arrives twice
+    const first = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeRetryForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit,
+      }
+    );
+    const second = await handleThumbnailUploadRequest(
+      new Request('https://example.com/api/thumbnails', { method: 'POST', body: makeRetryForm() }),
+      {
+        verifyAdmin: () => ({ authenticated: true, sameOrigin: true }),
+        imagekitPrivateKey: TEST_PRIVATE_KEY,
+        imagekitUrlEndpoint: TEST_ENDPOINT,
+        uploadToImageKit,
+      }
+    );
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(uploadToImageKit).toHaveBeenCalledTimes(1);
+
+    // Client-side helper reuses pending URL when Neon save fails and clears on manual URL/other frame
+    const pending = {
+      thumbId: 'thumb-2',
+      url: `${TEST_ENDPOINT}/thumbnails/retry-anime/episode-ep-retry.webp?v=ver_retry_1`,
+    };
+    expect(resolvePendingThumbnailUrl('thumb-2', pending)).toBe(pending.url);
+    expect(resolvePendingThumbnailUrl('thumb-3', pending)).toBeNull();
+    expect(resolvePendingThumbnailUrl(null, pending)).toBeNull();
+    expect(resolveThumbnailUploadFilename('image/webp')).toBe('thumbnail.webp');
+    expect(resolveThumbnailUploadFilename('image/jpeg')).toBe('thumbnail.jpg');
+
+    // Legacy Blob poster_url stays untouched in DB and falls back safely in frontend, while ImageKit/manual URLs are preserved
+    expect(
+      resolvePlayerPosterUrl(
+        'https://q70piqtcusyiwtbz.public.blob.vercel-storage.com/thumbnails/old.jpg'
+      )
+    ).toBe(PLACEHOLDER_IMAGE_PATH);
+    expect(resolvePlayerPosterUrl(pending.url)).toBe(pending.url);
+    expect(resolvePlayerPosterUrl('https://cdn.example.com/manual-poster.jpg')).toBe(
+      'https://cdn.example.com/manual-poster.jpg'
+    );
+    expect(
+      normalizeAndValidateImageKitUrl(
+        `${TEST_ENDPOINT}/thumbnails/a/episode-1.webp`,
+        TEST_ENDPOINT,
+        'v2'
+      )
+    ).toBe(`${TEST_ENDPOINT}/thumbnails/a/episode-1.webp?v=v2`);
+
+    // Target path builder & dubbed episode duplication reuse poster_url without reupload
+    expect(buildImageKitThumbnailTarget('Frieren: Beyond', 'ep_09', 'webp')).toEqual({
+      folder: '/thumbnails/frieren-beyond',
+      fileName: 'episode-ep_09.webp',
+      useUniqueFileName: false,
+      overwriteFile: true,
+      fullPath: '/thumbnails/frieren-beyond/episode-ep_09.webp',
+    });
+
+    const originalEp = makeEpisode({ poster_url: pending.url });
+    const dubbedInput = buildDubbedEpisodeInput(originalEp);
+    expect(dubbedInput.poster_url).toBe(pending.url);
   });
 });
 

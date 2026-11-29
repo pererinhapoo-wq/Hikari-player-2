@@ -400,13 +400,11 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
       form.append('animeName', 'Frieren');
       form.append('episodeId', 'ep-01');
 
-      const putBlob = vi.fn(async (pathname: string) => ({
-        url: `https://store.public.blob.vercel-storage.com/${pathname}`,
-        downloadUrl: `https://store.public.blob.vercel-storage.com/${pathname}`,
-        pathname,
-        contentType: 'image/jpeg',
-        contentDisposition: 'inline',
-        etag: 'etag-ok',
+      const uploadToImageKit = vi.fn(async ({ folder, fileName }) => ({
+        url: `https://ik.imagekit.io/s5zfprrzl${folder}/${fileName}`,
+        fileId: 'file_csrf_ok',
+        filePath: `${folder}/${fileName}`,
+        versionInfo: { id: 'ver_1', name: 'v1' },
       }));
 
       const res = await handleThumbnailUploadRequest(
@@ -420,13 +418,16 @@ describe('Proteção CSRF — Validação de Origem Canônica e Endpoints Admini
           body: form,
         }),
         {
-          blobToken: 'vercel_blob_rw_test',
-          putBlob: putBlob as never,
+          imagekitPrivateKey: 'private_test_csrf_key',
+          imagekitUrlEndpoint: 'https://ik.imagekit.io/s5zfprrzl',
+          uploadToImageKit,
+          enableDedupe: false,
+          enableRateLimit: false,
         }
       );
 
       expect(res.status).toBe(200);
-      expect(putBlob).toHaveBeenCalledTimes(1);
+      expect(uploadToImageKit).toHaveBeenCalledTimes(1);
     });
 
     it('aceita origem canônica https://hikariplayer.cc.cd em /api/thumbnails mesmo sem PLAYER_PUBLIC_BASE_URL e rejeita cabeçalhos inconsistentes', async () => {

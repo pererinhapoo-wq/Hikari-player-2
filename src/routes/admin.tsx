@@ -106,7 +106,12 @@ import {
   adminUpdateEpisodeFn,
   getAdminDashboardFn,
 } from '@/lib/server-fns';
-import type { GeneratedThumbnailCandidate } from '@/lib/thumbnail-utils';
+import {
+  type GeneratedThumbnailCandidate,
+  type PendingThumbnailUpload,
+  resolvePendingThumbnailUrl,
+  resolveThumbnailUploadFilename,
+} from '@/lib/thumbnail-utils';
 import type {
   DatabaseDiagnosticResult,
   EpisodeDto,
@@ -358,6 +363,8 @@ function AdminPage() {
   );
   const [thumbCandidates, setThumbCandidates] = useState<GeneratedThumbnailCandidate[]>([]);
   const [selectedThumbId, setSelectedThumbId] = useState<string | null>(null);
+  const [pendingUploadedThumb, setPendingUploadedThumb] =
+    useState<PendingThumbnailUpload | null>(null);
   const [thumbError, setThumbError] = useState<string | null>(null);
   const [thumbSourceInfo, setThumbSourceInfo] = useState<{
     label: string;
@@ -822,6 +829,7 @@ function AdminPage() {
     setThumbProgress(null);
     setThumbCandidates([]);
     setSelectedThumbId(null);
+    setPendingUploadedThumb(null);
     setThumbError(null);
     setThumbSourceInfo(null);
   }, []);
@@ -1320,6 +1328,7 @@ function AdminPage() {
     }
     setThumbCandidates([]);
     setSelectedThumbId(null);
+    setPendingUploadedThumb(null);
     setThumbError(null);
     setThumbSourceInfo(null);
     setThumbProgress(null);
@@ -1427,32 +1436,57 @@ function AdminPage() {
       let resolvedPosterUrl = form.poster_url.trim();
 
       if (selectedThumbnail) {
-        const uploadBody = new FormData();
-        uploadBody.append('file', selectedThumbnail.blob, 'thumbnail.jpg');
-        uploadBody.append('animeName', sanitizeAnimeName(form.anime_name) ?? '');
-        uploadBody.append('episodeId', editingId ?? '');
+        const reusedPendingUrl = resolvePendingThumbnailUrl(
+          selectedThumbnail.id,
+          pendingUploadedThumb
+        );
 
-        const uploadResponse = await fetch('/api/thumbnails', {
-          method: 'POST',
-          body: uploadBody,
-        });
-
-        const uploadResult = (await uploadResponse.json().catch(() => null)) as
-          | { ok: true; url: string }
-          | { ok: false; error?: string }
-          | null;
-
-        if (!uploadResponse.ok || !uploadResult || !uploadResult.ok) {
-          setFormError(
-            uploadResult && !uploadResult.ok && uploadResult.error
-              ? uploadResult.error
-              : `Falha ao salvar a thumbnail selecionada (HTTP ${uploadResponse.status}).`
+        if (reusedPendingUrl) {
+          resolvedPosterUrl = reusedPendingUrl;
+          setForm((prev) =>
+            prev.poster_url === reusedPendingUrl ? prev : { ...prev, poster_url: reusedPendingUrl }
           );
-          return;
-        }
+        } else {
+          const uploadBody = new FormData();
+          uploadBody.append(
+            'file',
+            selectedThumbnail.blob,
+            resolveThumbnailUploadFilename(selectedThumbnail.blob.type)
+          );
+          uploadBody.append('animeName', sanitizeAnimeName(form.anime_name) ?? '');
+          uploadBody.append('episodeId', editingId ?? '');
 
-        resolvedPosterUrl = uploadResult.url;
-        setForm((prev) => ({ ...prev, poster_url: uploadResult.url }));
+          const uploadResponse = await fetch('/api/thumbnails', {
+            method: 'POST',
+            body: uploadBody,
+          });
+
+          const uploadResult = (await uploadResponse.json().catch(() => null)) as
+            | { ok?: boolean; success?: boolean; url?: string; error?: string }
+            | null;
+
+          const uploadedUrl =
+            uploadResponse.ok &&
+            uploadResult &&
+            (uploadResult.success === true || uploadResult.ok === true) &&
+            typeof uploadResult.url === 'string' &&
+            uploadResult.url.trim()
+              ? uploadResult.url.trim()
+              : null;
+
+          if (!uploadedUrl) {
+            setFormError(
+              uploadResult && uploadResult.error
+                ? uploadResult.error
+                : `Falha ao salvar a thumbnail selecionada (HTTP ${uploadResponse.status}).`
+            );
+            return;
+          }
+
+          resolvedPosterUrl = uploadedUrl;
+          setPendingUploadedThumb({ thumbId: selectedThumbnail.id, url: uploadedUrl });
+          setForm((prev) => ({ ...prev, poster_url: uploadedUrl }));
+        }
       }
 
       const payload = {
@@ -3466,6 +3500,9 @@ function AdminPage() {
                           if (selectedThumbId !== null) {
                             setSelectedThumbId(null);
                           }
+                          if (pendingUploadedThumb !== null) {
+                            setPendingUploadedThumb(null);
+                          }
                           setForm({ ...form, poster_url: e.target.value });
                         }}
                         placeholder="https://cdn.exemplo.com/capas/ep01.jpg"
@@ -3499,7 +3536,10 @@ function AdminPage() {
                           {selectedThumbnail && (
                             <button
                               type="button"
-                              onClick={() => setSelectedThumbId(null)}
+                              onClick={() => {
+                                setSelectedThumbId(null);
+                                setPendingUploadedThumb(null);
+                              }}
                               disabled={thumbBusy || saveBusy}
                               className="min-h-[38px] sm:h-9 px-3 rounded-xl border border-white/10 text-xs text-slate-300 hover:bg-white/5 disabled:opacity-50 cursor-pointer"
                             >
@@ -3562,7 +3602,15 @@ function AdminPage() {
                               <button
                                 key={cand.id}
                                 type="button"
-                                onClick={() => setSelectedThumbId(cand.id)}
+                                onClick={() => {
+                                  setSelectedThumbId(cand.id);
+                                  if (
+                                    pendingUploadedThumb &&
+                                    pendingUploadedThumb.thumbId !== cand.id
+                                  ) {
+                                    setPendingUploadedThumb(null);
+                                  }
+                                }}
                                 aria-pressed={isSelected}
                                 className={`group relative aspect-video rounded-xl overflow-hidden border text-left transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
                                   isSelected

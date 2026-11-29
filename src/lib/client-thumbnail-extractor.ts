@@ -273,6 +273,26 @@ function seekVideoTo(
   });
 }
 
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: 'image/webp' | 'image/jpeg',
+  quality: number
+): Promise<Blob | null> {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          resolve(blob);
+        },
+        mimeType,
+        quality
+      );
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 async function captureVideoFrameBlob(
   video: HTMLVideoElement,
   maxWidth: number
@@ -297,27 +317,24 @@ async function captureVideoFrameBlob(
 
   ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
 
-  return new Promise((resolve, reject) => {
-    try {
-      canvas.toBlob(
-        (blob) => {
-          if (!blob || blob.size === 0) {
-            reject(new Error('Falha ao codificar frame capturado em JPEG.'));
-            return;
-          }
-          resolve({ blob, width: targetWidth, height: targetHeight });
-        },
-        'image/jpeg',
-        0.84
-      );
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'SecurityError') {
-        reject(new CanvasTaintedError());
-        return;
-      }
-      reject(err instanceof Error ? err : new Error('Erro ao exportar imagem do canvas.'));
+  try {
+    const webpBlob = await canvasToBlob(canvas, 'image/webp', 0.75);
+    if (webpBlob && webpBlob.size > 0 && (!webpBlob.type || webpBlob.type === 'image/webp')) {
+      return { blob: webpBlob, width: targetWidth, height: targetHeight };
     }
-  });
+
+    const jpegBlob = await canvasToBlob(canvas, 'image/jpeg', 0.8);
+    if (jpegBlob && jpegBlob.size > 0) {
+      return { blob: jpegBlob, width: targetWidth, height: targetHeight };
+    }
+
+    throw new Error('Falha ao codificar frame capturado em WebP ou JPEG.');
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'SecurityError') {
+      throw new CanvasTaintedError();
+    }
+    throw err instanceof Error ? err : new Error('Erro ao exportar imagem do canvas.');
+  }
 }
 
 async function runSingleCaptureAttempt(params: {

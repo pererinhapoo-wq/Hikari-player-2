@@ -1,4 +1,14 @@
-import { put } from '@vercel/blob';
+import crypto from 'node:crypto';
+import ImageKit, {
+  APIConnectionError,
+  APIConnectionTimeoutError,
+  APIError,
+  AuthenticationError,
+  BadRequestError,
+  PermissionDeniedError,
+  RateLimitError,
+  toFile,
+} from '@imagekit/nodejs';
 import { verifyAdminRequest } from '@/lib/auth';
 import { resolveBunnyStreamSource } from '@/lib/bunny';
 import { getEpisodeById, isDatabaseConfigured, type PlayerEpisode } from '@/lib/db';
@@ -23,6 +33,13 @@ const MIME_TO_EXT: Record<SupportedThumbnailMime, 'jpg' | 'webp' | 'png'> = {
   'image/webp': 'webp',
   'image/png': 'png',
 };
+
+const IMAGEKIT_UPLOAD_TIMEOUT_MS = 15_000;
+const THUMBNAIL_UPLOAD_WINDOW_MS = 60_000;
+const THUMBNAIL_UPLOAD_MAX_PER_WINDOW = 20;
+const THUMBNAIL_DEDUPE_TTL_MS = 60_000;
+const THUMBNAIL_DEDUPE_MAX_ENTRIES = 100;
+const MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 
 function resolveProxyUrlWithOptionalWorker(
   targetUrl: string,
@@ -93,11 +110,15 @@ export function detectImageMagicMime(bytes: Uint8Array): SupportedThumbnailMime 
   return null;
 }
 
-export function buildThumbnailBlobPathname(
-  animeName: string | null | undefined,
-  episodeId: string | null | undefined,
-  ext: 'jpg' | 'webp' | 'png' = 'jpg'
-): string {
+export interface ImageKitThumbnailTarget {
+  folder: string;
+  fileName: string;
+  useUniqueFileName: boolean;
+  overwriteFile: boolean;
+  fullPath: string;
+}
+
+function sanitizeAnimeSlug(animeName: string | null | undefined): string {
   const rawAnime = typeof animeName === 'string' ? animeName.trim() : '';
   const animeSlug = rawAnime
     .normalize('NFD')
@@ -107,10 +128,52 @@ export function buildThumbnailBlobPathname(
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
 
+  return animeSlug || 'sem-anime';
+}
+
+function sanitizeEpisodeIdSegment(episodeId: string | null | undefined): string {
   const rawEpId = typeof episodeId === 'string' ? episodeId.trim() : '';
-  const safeEpId = rawEpId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'novo';
-  const animeSegment = animeSlug || 'sem-anime';
+  return rawEpId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+}
+
+export function buildThumbnailBlobPathname(
+  animeName: string | null | undefined,
+  episodeId: string | null | undefined,
+  ext: 'jpg' | 'webp' | 'png' = 'jpg'
+): string {
+  const animeSegment = sanitizeAnimeSlug(animeName);
+  const safeEpId = sanitizeEpisodeIdSegment(episodeId) || 'novo';
   return `thumbnails/${animeSegment}/${safeEpId}.${ext}`;
+}
+
+export function buildImageKitThumbnailTarget(
+  animeName: string | null | undefined,
+  episodeId: string | null | undefined,
+  ext: 'jpg' | 'webp' | 'png' = 'webp'
+): ImageKitThumbnailTarget {
+  const animeSegment = sanitizeAnimeSlug(animeName);
+  const safeEpId = sanitizeEpisodeIdSegment(episodeId);
+  const folder = `/thumbnails/${animeSegment}`;
+
+  if (safeEpId) {
+    const fileName = `episode-${safeEpId}.${ext}`;
+    return {
+      folder,
+      fileName,
+      useUniqueFileName: false,
+      overwriteFile: true,
+      fullPath: `${folder}/${fileName}`,
+    };
+  }
+
+  const fileName = `episode-novo.${ext}`;
+  return {
+    folder,
+    fileName,
+    useUniqueFileName: true,
+    overwriteFile: false,
+    fullPath: `${folder}/${fileName}`,
+  };
 }
 
 export interface ResolveThumbnailSourceInput {
@@ -290,10 +353,217 @@ export async function resolveThumbnailSourceForAdmin(
   };
 }
 
+export interface ImageKitUploadInput {
+  bytes: Uint8Array;
+  mimeType: SupportedThumbnailMime;
+  folder: string;
+  fileName: string;
+  useUniqueFileName: boolean;
+  overwriteFile: boolean;
+  privateKey: string;
+  urlEndpoint: string;
+}
+
+export interface ImageKitUploadResult {
+  url?: string | null;
+  fileId?: string | null;
+  filePath?: string | null;
+  versionInfo?: {
+    id?: string | null;
+    name?: string | null;
+  } | null;
+}
+
 export interface ThumbnailUploadDeps {
   verifyAdmin?: typeof verifyAdminRequest;
-  putBlob?: typeof put;
-  blobToken?: string;
+  uploadToImageKit?: (input: ImageKitUploadInput) => Promise<ImageKitUploadResult>;
+  imagekitPrivateKey?: string;
+  imagekitUrlEndpoint?: string;
+  enableDedupe?: boolean;
+  enableRateLimit?: boolean;
+}
+
+interface UploadRateLimitEntry {
+  count: number;
+  windowStart: number;
+}
+
+interface CachedThumbnailUploadEntry {
+  url: string;
+  fileId: string | null;
+  pathname: string;
+  expiresAt: number;
+}
+
+// Soft per-instance burst limiter (Vercel Serverless scales horizontally;
+// primary protection remains authenticated admin session + CSRF validation).
+const uploadRateLimitMap = new Map<string, UploadRateLimitEntry>();
+const recentUploadCache = new Map<string, CachedThumbnailUploadEntry>();
+
+export function resetThumbnailUploadGuards(): void {
+  uploadRateLimitMap.clear();
+  recentUploadCache.clear();
+}
+
+function getUploadClientKey(request: Request): string {
+  const forwardedFor = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  const ip = forwardedFor || realIp || 'unknown';
+  const sessionCookie = request.headers.get('cookie') ?? '';
+  const sessionFingerprint = sessionCookie
+    ? crypto.createHash('sha256').update(sessionCookie).digest('hex').slice(0, 12)
+    : 'nosession';
+  return `${ip}:${sessionFingerprint}`;
+}
+
+function checkThumbnailUploadRateLimit(
+  clientKey: string,
+  nowMs = Date.now()
+): { allowed: boolean; retryAfterSeconds?: number } {
+  const entry = uploadRateLimitMap.get(clientKey);
+  if (!entry || nowMs - entry.windowStart >= THUMBNAIL_UPLOAD_WINDOW_MS) {
+    uploadRateLimitMap.set(clientKey, { count: 1, windowStart: nowMs });
+    return { allowed: true };
+  }
+
+  if (entry.count >= THUMBNAIL_UPLOAD_MAX_PER_WINDOW) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((THUMBNAIL_UPLOAD_WINDOW_MS - (nowMs - entry.windowStart)) / 1000)
+    );
+    return { allowed: false, retryAfterSeconds };
+  }
+
+  entry.count += 1;
+  return { allowed: true };
+}
+
+function parseConfiguredImageKitEndpoint(rawEndpoint: string | undefined): URL | null {
+  const trimmed = rawEndpoint?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeAndValidateImageKitUrl(
+  rawUrl: string | null | undefined,
+  configuredEndpoint: string,
+  cacheVersion?: string | null
+): string | null {
+  const endpointUrl = parseConfiguredImageKitEndpoint(configuredEndpoint);
+  if (!endpointUrl) return null;
+
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return null;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsedUrl.protocol !== 'https:' || parsedUrl.origin !== endpointUrl.origin) {
+    return null;
+  }
+
+  const endpointBasePath = endpointUrl.pathname.replace(/\/+$/, '');
+  const expectedPrefix = endpointBasePath ? `${endpointBasePath}/` : '/';
+  if (!parsedUrl.pathname.startsWith(expectedPrefix)) {
+    return null;
+  }
+
+  const cleanVersion = typeof cacheVersion === 'string' ? cacheVersion.trim() : '';
+  if (cleanVersion) {
+    parsedUrl.searchParams.set('v', cleanVersion);
+  }
+
+  return parsedUrl.toString();
+}
+
+async function defaultUploadToImageKit(input: ImageKitUploadInput): Promise<ImageKitUploadResult> {
+  const client = new ImageKit({
+    privateKey: input.privateKey,
+    timeout: IMAGEKIT_UPLOAD_TIMEOUT_MS,
+    maxRetries: 1,
+  });
+
+  const file = await toFile(Buffer.from(input.bytes), input.fileName, {
+    type: input.mimeType,
+  });
+
+  return client.files.upload(
+    {
+      file,
+      fileName: input.fileName,
+      folder: input.folder,
+      useUniqueFileName: input.useUniqueFileName,
+      overwriteFile: input.overwriteFile,
+    },
+    {
+      timeout: IMAGEKIT_UPLOAD_TIMEOUT_MS,
+      maxRetries: 1,
+    }
+  );
+}
+
+function mapImageKitUploadError(err: unknown): { status: number; message: string } {
+  if (err instanceof AuthenticationError || err instanceof PermissionDeniedError) {
+    return {
+      status: 502,
+      message: 'Falha de autenticação com o serviço de armazenamento de imagens.',
+    };
+  }
+  if (err instanceof RateLimitError) {
+    return {
+      status: 429,
+      message: 'Limite temporário de envios atingido no serviço de imagens. Tente novamente em instantes.',
+    };
+  }
+  if (
+    err instanceof APIConnectionTimeoutError ||
+    (err instanceof Error && err.name === 'AbortError')
+  ) {
+    return {
+      status: 504,
+      message: 'Tempo limite esgotado ao enviar a thumbnail para o ImageKit.',
+    };
+  }
+  if (err instanceof APIConnectionError) {
+    return {
+      status: 502,
+      message: 'Erro de rede ao conectar com o serviço de imagens. Tente novamente.',
+    };
+  }
+  if (err instanceof BadRequestError) {
+    return {
+      status: 400,
+      message: 'O serviço de imagens rejeitou o arquivo enviado.',
+    };
+  }
+  if (err instanceof APIError) {
+    if (err.status === 401 || err.status === 403) {
+      return {
+        status: 502,
+        message: 'Falha de autenticação com o serviço de armazenamento de imagens.',
+      };
+    }
+    if (err.status === 429) {
+      return {
+        status: 429,
+        message: 'Limite temporário de envios atingido no serviço de imagens. Tente novamente em instantes.',
+      };
+    }
+  }
+  return {
+    status: 502,
+    message: 'Falha ao enviar thumbnail para o ImageKit. Tente novamente.',
+  };
 }
 
 export async function handleThumbnailUploadRequest(
@@ -302,7 +572,7 @@ export async function handleThumbnailUploadRequest(
 ): Promise<Response> {
   if (request.method.toUpperCase() !== 'POST') {
     return Response.json(
-      { ok: false, error: 'Método não permitido. Use POST.' },
+      { ok: false, success: false, error: 'Método não permitido. Use POST.' },
       { status: 405, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -312,16 +582,36 @@ export async function handleThumbnailUploadRequest(
 
   if (!auth.sameOrigin) {
     return Response.json(
-      { ok: false, error: 'Origem da requisição não permitida.' },
+      { ok: false, success: false, error: 'Origem da requisição não permitida.' },
       { status: 403, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
   if (!auth.authenticated) {
     return Response.json(
-      { ok: false, error: 'Sessão administrativa expirada ou não autenticada.' },
+      { ok: false, success: false, error: 'Sessão administrativa expirada ou não autenticada.' },
       { status: 401, headers: { 'Cache-Control': 'no-store' } }
     );
+  }
+
+  if (deps.enableRateLimit !== false) {
+    const rate = checkThumbnailUploadRateLimit(getUploadClientKey(request));
+    if (!rate.allowed) {
+      return Response.json(
+        {
+          ok: false,
+          success: false,
+          error: 'Muitos envios consecutivos de thumbnail. Aguarde alguns segundos antes de tentar novamente.',
+        },
+        {
+          status: 429,
+          headers: {
+            'Cache-Control': 'no-store',
+            'Retry-After': String(rate.retryAfterSeconds ?? 60),
+          },
+        }
+      );
+    }
   }
 
   const contentTypeRaw = request.headers.get('content-type') ?? '';
@@ -330,26 +620,52 @@ export async function handleThumbnailUploadRequest(
     return Response.json(
       {
         ok: false,
+        success: false,
         error: 'Content-Type inválido. Utilize multipart/form-data com o arquivo de imagem.',
       },
       { status: 415, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
-  return Response.json(
-    {
-      ok: false,
-      error: 'O Vercel Blob foi removido do projeto por completo. Upload de thumbnails via Blob desativado.',
-    },
-    { status: 410, headers: { 'Cache-Control': 'no-store' } }
-  );
+  const privateKey = (deps.imagekitPrivateKey ?? process.env.IMAGEKIT_PRIVATE_KEY ?? '').trim();
+  const rawEndpoint = (deps.imagekitUrlEndpoint ?? process.env.IMAGEKIT_URL_ENDPOINT ?? '').trim();
+  const endpointUrl = parseConfiguredImageKitEndpoint(rawEndpoint);
+
+  if (!privateKey || !endpointUrl) {
+    return Response.json(
+      {
+        ok: false,
+        success: false,
+        error: 'Armazenamento de thumbnails no ImageKit não configurado no servidor.',
+      },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredSize = Number.parseInt(contentLengthHeader, 10);
+    if (
+      Number.isFinite(declaredSize) &&
+      declaredSize > MAX_THUMBNAIL_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+    ) {
+      return Response.json(
+        {
+          ok: false,
+          success: false,
+          error: `Imagem excede o limite máximo de ${Math.round(MAX_THUMBNAIL_UPLOAD_BYTES / 1024)} KB.`,
+        },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+  }
 
   let formData: FormData;
   try {
     formData = await request.formData();
   } catch {
     return Response.json(
-      { ok: false, error: 'Envio inválido. Utilize multipart/form-data com o arquivo de imagem.' },
+      { ok: false, success: false, error: 'Envio inválido. Utilize multipart/form-data com o arquivo de imagem.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -357,7 +673,7 @@ export async function handleThumbnailUploadRequest(
   const fileEntry = formData.get('file');
   if (!fileEntry || typeof fileEntry === 'string' || typeof fileEntry.arrayBuffer !== 'function') {
     return Response.json(
-      { ok: false, error: 'Arquivo de thumbnail ausente no envio.' },
+      { ok: false, success: false, error: 'Arquivo de thumbnail ausente no envio.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -366,6 +682,7 @@ export async function handleThumbnailUploadRequest(
     return Response.json(
       {
         ok: false,
+        success: false,
         error: `Imagem inválida ou excede o limite de ${Math.round(MAX_THUMBNAIL_UPLOAD_BYTES / 1024)} KB.`,
       },
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
@@ -375,7 +692,7 @@ export async function handleThumbnailUploadRequest(
   const bytes = new Uint8Array(await fileEntry.arrayBuffer());
   if (bytes.length <= 0 || bytes.length > MAX_THUMBNAIL_UPLOAD_BYTES) {
     return Response.json(
-      { ok: false, error: 'Tamanho do arquivo de thumbnail fora dos limites permitidos.' },
+      { ok: false, success: false, error: 'Tamanho do arquivo de thumbnail fora dos limites permitidos.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -383,46 +700,124 @@ export async function handleThumbnailUploadRequest(
   const verifiedMime = detectImageMagicMime(bytes);
   if (!verifiedMime) {
     return Response.json(
-      { ok: false, error: 'Formato de imagem não suportado. Use JPEG, WebP ou PNG.' },
+      { ok: false, success: false, error: 'Formato de imagem não suportado. Use JPEG, WebP ou PNG.' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
   const animeNameRaw = formData.get('animeName');
   const episodeIdRaw = formData.get('episodeId');
-  const pathname = buildThumbnailBlobPathname(
+  const target = buildImageKitThumbnailTarget(
     typeof animeNameRaw === 'string' ? animeNameRaw : '',
     typeof episodeIdRaw === 'string' ? episodeIdRaw : '',
     MIME_TO_EXT[verifiedMime]
   );
 
-  const putBlob = deps.putBlob ?? put;
+  const dedupeEnabled = deps.enableDedupe !== false;
+  const dedupeKey = dedupeEnabled
+    ? crypto
+        .createHash('sha256')
+        .update(endpointUrl.toString())
+        .update('|')
+        .update(target.fullPath)
+        .update('|')
+        .update(verifiedMime)
+        .update('|')
+        .update(bytes)
+        .digest('hex')
+    : null;
+
+  if (dedupeKey) {
+    const cached = recentUploadCache.get(dedupeKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return Response.json(
+        {
+          ok: true,
+          success: true,
+          url: cached.url,
+          fileId: cached.fileId,
+          pathname: cached.pathname,
+        },
+        { status: 200, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    if (cached) {
+      recentUploadCache.delete(dedupeKey);
+    }
+  }
+
+  const upload = deps.uploadToImageKit ?? defaultUploadToImageKit;
   try {
-    const result = await putBlob(pathname, Buffer.from(bytes), {
-      access: 'public',
-      addRandomSuffix: true,
-      contentType: verifiedMime,
-      token,
+    const result = await upload({
+      bytes,
+      mimeType: verifiedMime,
+      folder: target.folder,
+      fileName: target.fileName,
+      useUniqueFileName: target.useUniqueFileName,
+      overwriteFile: target.overwriteFile,
+      privateKey,
+      urlEndpoint: endpointUrl.toString().replace(/\/+$/, ''),
     });
+
+    const cacheVersion = target.overwriteFile
+      ? result.versionInfo?.id || String(Math.floor(Date.now() / 1000))
+      : null;
+
+    const validatedUrl = normalizeAndValidateImageKitUrl(
+      result.url,
+      endpointUrl.toString(),
+      cacheVersion
+    );
+
+    if (!validatedUrl) {
+      return Response.json(
+        {
+          ok: false,
+          success: false,
+          error: 'O serviço de imagens retornou uma URL inválida ou incompatível com o endpoint configurado.',
+        },
+        { status: 502, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const fileId = typeof result.fileId === 'string' && result.fileId.trim() ? result.fileId.trim() : null;
+    const pathname =
+      typeof result.filePath === 'string' && result.filePath.trim()
+        ? result.filePath.trim().replace(/^\/+/, '')
+        : target.fullPath.replace(/^\/+/, '');
+
+    if (dedupeKey) {
+      if (recentUploadCache.size >= THUMBNAIL_DEDUPE_MAX_ENTRIES) {
+        const oldestKey = recentUploadCache.keys().next().value;
+        if (oldestKey) recentUploadCache.delete(oldestKey);
+      }
+      recentUploadCache.set(dedupeKey, {
+        url: validatedUrl,
+        fileId,
+        pathname,
+        expiresAt: Date.now() + THUMBNAIL_DEDUPE_TTL_MS,
+      });
+    }
 
     return Response.json(
       {
         ok: true,
-        url: result.url,
-        pathname: result.pathname || pathname,
+        success: true,
+        url: validatedUrl,
+        fileId,
+        pathname,
       },
       { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (err) {
+    const mapped = mapImageKitUploadError(err);
     return Response.json(
       {
         ok: false,
-        error:
-          err instanceof Error
-            ? `Falha ao enviar thumbnail para o Vercel Blob: ${err.message}`
-            : 'Falha ao enviar thumbnail para o Vercel Blob.',
+        success: false,
+        error: mapped.message,
       },
-      { status: 502, headers: { 'Cache-Control': 'no-store' } }
+      { status: mapped.status, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 }
