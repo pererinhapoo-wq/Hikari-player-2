@@ -581,7 +581,13 @@ export function EpisodePlayer({
   // Timeout de 12s para detectar falha de carregamento do iframe do provedor
   useEffect(() => {
     clearIframeLoadTimer();
-    if (!hasStarted || resolvedRuntime?.mode !== 'iframe' || fatalError || iframeLoaded) {
+    if (
+      !hasStarted ||
+      !resolvedRuntime ||
+      resolvedRuntime.mode !== 'iframe' ||
+      fatalError ||
+      iframeLoaded
+    ) {
       return;
     }
 
