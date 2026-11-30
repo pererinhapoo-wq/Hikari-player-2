@@ -298,9 +298,57 @@ export function getIframeElementProps(_url: string) {
   };
 }
 
-export function getNextFallbackSourceIndex(sources: unknown[], currentIndex: number, _failed: Set<number>): number {
-  if (!sources || sources.length <= 1) return -1;
-  return (currentIndex + 1) % sources.length;
+export function getNextFallbackSourceIndex(
+  sources: Array<{ slot?: number | null } | unknown> | null | undefined,
+  currentIndex: number,
+  failed?: Set<number> | null
+): number | null {
+  if (!sources || !Array.isArray(sources) || sources.length <= 1) {
+    return null;
+  }
+
+  const len = sources.length;
+  const safeCurrent =
+    typeof currentIndex === 'number' && Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < len
+      ? currentIndex
+      : -1;
+
+  if (safeCurrent >= 0) {
+    for (let step = 1; step < len; step++) {
+      const idx = (safeCurrent + step) % len;
+      const candidate = sources[idx];
+      if (!candidate) continue;
+
+      const slot =
+        typeof candidate === 'object' && candidate !== null && 'slot' in candidate
+          ? Number((candidate as { slot: unknown }).slot)
+          : null;
+
+      if (slot !== null && !Number.isNaN(slot) && failed && failed.has(slot)) {
+        continue;
+      }
+
+      return idx;
+    }
+  } else {
+    for (let idx = 0; idx < len; idx++) {
+      const candidate = sources[idx];
+      if (!candidate) continue;
+
+      const slot =
+        typeof candidate === 'object' && candidate !== null && 'slot' in candidate
+          ? Number((candidate as { slot: unknown }).slot)
+          : null;
+
+      if (slot !== null && !Number.isNaN(slot) && failed && failed.has(slot)) {
+        continue;
+      }
+
+      return idx;
+    }
+  }
+
+  return null;
 }
 
 export function isEmbedAllowedFinalHost(_hostname: string): boolean {

@@ -389,8 +389,8 @@ export function EpisodePlayer({
         const next = new Set(prev);
         next.add(failedSlot);
         const fallbackIdx = getNextFallbackSourceIndex(sources, safeActiveIndex, next);
-        if (fallbackIdx !== null) {
-          const nextSource = sources[fallbackIdx];
+        const nextSource = fallbackIdx !== null ? sources[fallbackIdx] : null;
+        if (fallbackIdx !== null && nextSource) {
           emitDiagnosticRef.current({
             type: 'failover',
             slot: failedSource?.slot ?? (failedSlot as 1 | 2 | 3 | 4 | 5),

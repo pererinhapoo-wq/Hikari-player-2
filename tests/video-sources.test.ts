@@ -155,6 +155,115 @@ describe('collectEpisodeSources e seleção/fallback de fontes', () => {
     expect(exhausted).toBeNull();
   });
 
+  describe('getNextFallbackSourceIndex (regressão e contrato definitivo)', () => {
+    it('1. duas ou mais fontes: alterna para a próxima fonte disponível', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+      ];
+      const failed = new Set<number>([1]);
+      const next = getNextFallbackSourceIndex(sources, 0, failed);
+      expect(next).toBe(1);
+      expect(sources[next!].slot).toBe(2);
+    });
+
+    it('2. fontes com slots não consecutivos (ex: 1, 2, 4 e 5)', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+        { slot: 4, label: 'Player 4' },
+        { slot: 5, label: 'Player 5' },
+      ];
+      const failed = new Set<number>([1, 2]);
+      const next = getNextFallbackSourceIndex(sources, 1, failed);
+      expect(next).toBe(2); // Índice 2 no array é a fonte do slot 4
+      expect(sources[next!].slot).toBe(4);
+    });
+
+    it('3. apenas uma fonte: retorna null quando ela já falhou', () => {
+      const sources = [{ slot: 1, label: 'Player 1' }];
+      const failed = new Set<number>([1]);
+      const next = getNextFallbackSourceIndex(sources, 0, failed);
+      expect(next).toBeNull();
+      expect(next).not.toBe(-1);
+    });
+
+    it('4. todas as fontes falharam: retorna null', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+        { slot: 3, label: 'Player 3' },
+      ];
+      const failed = new Set<number>([1, 2, 3]);
+      expect(getNextFallbackSourceIndex(sources, 0, failed)).toBeNull();
+      expect(getNextFallbackSourceIndex(sources, 1, failed)).toBeNull();
+      expect(getNextFallbackSourceIndex(sources, 2, failed)).toBeNull();
+    });
+
+    it('5. fonte atual no último índice: respeita a ordem circular', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+        { slot: 3, label: 'Player 3' },
+      ];
+      const failed = new Set<number>([3]);
+      const next = getNextFallbackSourceIndex(sources, 2, failed);
+      expect(next).toBe(0); // Volta circularmente para o índice 0 (slot 1)
+      expect(sources[next!].slot).toBe(1);
+    });
+
+    it('6. não seleciona novamente um slot já presente em failed', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+        { slot: 3, label: 'Player 3' },
+      ];
+      const failed = new Set<number>([1, 2]);
+      const next = getNextFallbackSourceIndex(sources, 0, failed);
+      expect(next).toBe(2);
+      expect(sources[next!].slot).toBe(3);
+    });
+
+    it('7. índice atual inválido: não retorna índice inexistente e nunca retorna negativo', () => {
+      const sources = [
+        { slot: 1, label: 'Player 1' },
+        { slot: 2, label: 'Player 2' },
+      ];
+      const failed = new Set<number>([1]);
+      const nextNeg = getNextFallbackSourceIndex(sources, -1, failed);
+      expect(nextNeg).toBe(1);
+      expect(nextNeg! >= 0 && nextNeg! < sources.length).toBe(true);
+
+      const nextOver = getNextFallbackSourceIndex(sources, 999, failed);
+      expect(nextOver).toBe(1);
+      expect(nextOver! >= 0 && nextOver! < sources.length).toBe(true);
+    });
+
+    it('8. garante que o retorno nunca seja -1 em qualquer cenário de exaustão ou vazio', () => {
+      expect(getNextFallbackSourceIndex([], 0, new Set())).toBeNull();
+      expect(getNextFallbackSourceIndex(null, 0, new Set())).toBeNull();
+      expect(getNextFallbackSourceIndex(undefined, 0, new Set())).toBeNull();
+      expect(getNextFallbackSourceIndex([{ slot: 1 }], 0, new Set([1]))).toBeNull();
+      expect(getNextFallbackSourceIndex([{ slot: 1 }, { slot: 2 }], 0, new Set([1, 2]))).toBeNull();
+      expect(getNextFallbackSourceIndex([{ slot: 1 }], -1, new Set([1]))).not.toBe(-1);
+    });
+
+    it('9. garante que o resultado não permita acessar .slot de uma fonte indefinida', () => {
+      const singleSource = [{ slot: 1, label: 'Player 1' }];
+      const fallbackIdx = getNextFallbackSourceIndex(singleSource, 0, new Set([1]));
+      const nextSource = fallbackIdx !== null ? singleSource[fallbackIdx] : null;
+
+      expect(fallbackIdx).toBeNull();
+      expect(nextSource).toBeNull();
+      expect(() => {
+        if (fallbackIdx !== null && nextSource) {
+          return nextSource.slot;
+        }
+        return null;
+      }).not.toThrow();
+    });
+  });
+
   it('detecta kind automático (playerricas.php/.php -> iframe, .m3u8 -> hls, .mp4/.webm -> mp4) e respeita override explícito', () => {
     const playerricas =
       'https://www.anitube22.vip/playerricas.php?name=apphd/583375.mp4&img=https://www.hinatasoul.com/media/videos/tmb/583375/default.jpg&pais=pais=BR&time=1700000000&url=https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/ziphonec/583375.mp4';
