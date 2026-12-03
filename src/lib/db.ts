@@ -103,7 +103,7 @@ export function isDatabaseConfigured(): boolean {
   return Boolean(url && /^postgres(?:ql)?:\/\//i.test(url));
 }
 
-function getSql() {
+export function getSql() {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) {
     throw new DatabaseNotConfiguredError();
@@ -2330,4 +2330,46 @@ export async function verifySchemaOnBoot(): Promise<{
 if (typeof window === 'undefined' && isDatabaseConfigured()) {
   void verifySchemaOnBoot();
 }
+
+export async function createMuxMirrorJobDb(
+  episodeId1: string,
+  episodeId2: string,
+  sourceUrl1: string,
+  sourceUrl2: string
+): Promise<{ jobId: string }> {
+  const sql = getSql();
+  const idempotencyKey = crypto
+    .createHash('sha256')
+    .update(`${episodeId1}:${episodeId2}:${sourceUrl1}:${sourceUrl2}`)
+    .digest('hex');
+
+  const rows = await sql`
+    INSERT INTO public.mux_mirror_jobs (
+      episode_id_1, episode_id_2, source_url_1, source_url_2, idempotency_key, status
+    ) VALUES (
+      ${episodeId1}, ${episodeId2}, ${sourceUrl1}, ${sourceUrl2}, ${idempotencyKey}, 'pending'
+    )
+    ON CONFLICT (idempotency_key) DO UPDATE
+    SET status = CASE WHEN public.mux_mirror_jobs.status = 'failed' THEN 'pending' ELSE public.mux_mirror_jobs.status END,
+        updated_at = now()
+    RETURNING id
+  `;
+
+  const jobId = String((rows[0] as any).id);
+  return { jobId };
+}
+
+export async function getMuxMirrorJobByIdDb(jobId: string) {
+  const sql = getSql();
+  const rows = await sql`
+    SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+           attempt_count, max_attempts, error_message, progress_percent,
+           mux_asset_id, mux_playback_id, created_at, updated_at, completed_at
+    FROM public.mux_mirror_jobs
+    WHERE id = ${jobId}
+    LIMIT 1
+  `;
+  return Array.isArray(rows) ? rows[0] ?? null : null;
+}
+
 

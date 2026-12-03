@@ -35,18 +35,21 @@ import {
 import {
   appendEpisodeIframeSource,
   createEpisode,
+  createMuxMirrorJobDb,
   DatabaseNotConfiguredError,
   deleteEpisode,
   diagnoseDatabaseConnection,
   duplicateEpisodeToDubbed,
   EpisodeConflictError,
   getEpisodeById,
+  getMuxMirrorJobByIdDb,
   isDatabaseConfigured,
   listEpisodes,
   type PlayerEpisode,
   sanitizeDiagnosticError,
   updateEpisode,
 } from '@/lib/db';
+import { triggerMuxMirrorWorkflow } from '@/lib/github-dispatch';
 import {
   type ReservedEpisodeIdentity,
   reserveEpisodeId,
@@ -1006,4 +1009,86 @@ export const adminClearPlaybackDiagnosticsFn = createServerFn({ method: 'POST' }
     }
   }
 );
+
+export const adminStartMuxMirrorFn = createServerFn({ method: 'POST' })
+  .validator((data: { episodeId1: string; episodeId2: string; sourceUrl1: string; sourceUrl2: string }) => ({
+    episodeId1: typeof data?.episodeId1 === 'string' ? data.episodeId1.trim() : '',
+    episodeId2: typeof data?.episodeId2 === 'string' ? data.episodeId2.trim() : '',
+    sourceUrl1: typeof data?.sourceUrl1 === 'string' ? data.sourceUrl1.trim() : '',
+    sourceUrl2: typeof data?.sourceUrl2 === 'string' ? data.sourceUrl2.trim() : '',
+  }))
+  .handler(
+    async ({
+      data,
+    }): Promise<{ ok: true; jobId: string } | { ok: false; error: string }> => {
+      try {
+        requireAdminSession();
+
+        if (!data.episodeId1 || !data.episodeId2 || !data.sourceUrl1 || !data.sourceUrl2) {
+          return { ok: false, error: 'Preencha os dois episódios e ambas as URLs de origem.' };
+        }
+
+        if (data.episodeId1 === data.episodeId2) {
+          return { ok: false, error: 'Selecione dois episódios distintos para o espelhamento.' };
+        }
+
+        const url1Check = assertSafeExternalUrl(data.sourceUrl1);
+        const url2Check = assertSafeExternalUrl(data.sourceUrl2);
+        await Promise.all([url1Check, url2Check]);
+
+        const { jobId } = await createMuxMirrorJobDb(
+          data.episodeId1,
+          data.episodeId2,
+          data.sourceUrl1,
+          data.sourceUrl2
+        );
+
+        const dispatchRes = await triggerMuxMirrorWorkflow(jobId);
+        if (!dispatchRes.ok) {
+          return { ok: false, error: dispatchRes.error || 'Falha ao acionar o GitHub Actions para processamento.' };
+        }
+
+        return { ok: true, jobId };
+      } catch (err) {
+        if (err instanceof ServerAuthError) {
+          trySetResponseStatus(err.status);
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Falha ao iniciar espelhamento para Mux.',
+        };
+      }
+    }
+  );
+
+export const adminGetMuxMirrorJobStatusFn = createServerFn({ method: 'POST' })
+  .validator((data: { jobId: string }) => ({
+    jobId: typeof data?.jobId === 'string' ? data.jobId.trim() : '',
+  }))
+  .handler(
+    async ({
+      data,
+    }): Promise<{ ok: true; job: any } | { ok: false; error: string }> => {
+      try {
+        requireAdminSession();
+        if (!data.jobId) {
+          return { ok: false, error: 'ID da tarefa ausente.' };
+        }
+        const job = await getMuxMirrorJobByIdDb(data.jobId);
+        if (!job) {
+          return { ok: false, error: 'Tarefa não encontrada.' };
+        }
+        return { ok: true, job };
+      } catch (err) {
+        if (err instanceof ServerAuthError) {
+          trySetResponseStatus(err.status);
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Falha ao consultar status da tarefa.',
+        };
+      }
+    }
+  );
+
 

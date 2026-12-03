@@ -96,12 +96,14 @@ import {
   adminDiagnoseDatabaseFn,
   adminDuplicateEpisodeFn,
   adminGetPlaybackDiagnosticsFn,
+  adminGetMuxMirrorJobStatusFn,
   adminLoginFn,
   adminLogoutFn,
   adminProcessBatchItemFn,
   adminReserveEpisodeIdFn,
   adminResolveR2SourceFn,
   adminResolveThumbnailSourceFn,
+  adminStartMuxMirrorFn,
   adminTestEpisodeSourcesFn,
   adminTestSourceFn,
   adminUpdateEpisodeFn,
@@ -471,6 +473,90 @@ function AdminPage() {
   const batchStopRef = useRef(false);
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Mux Mirror state
+  const [muxModalOpen, setMuxModalOpen] = useState(false);
+  const [muxEp1Id, setMuxEp1Id] = useState('');
+  const [muxUrl1, setMuxUrl1] = useState('');
+  const [muxEp2Id, setMuxEp2Id] = useState('');
+  const [muxUrl2, setMuxUrl2] = useState('');
+  const [muxJobId, setMuxJobId] = useState<string | null>(null);
+  const [muxJobData, setMuxJobData] = useState<any | null>(null);
+  const [muxBusy, setMuxBusy] = useState(false);
+  const [muxError, setMuxError] = useState<string | null>(null);
+  const [muxCopiedKey, setMuxCopiedKey] = useState<string | null>(null);
+  const muxPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!muxJobId) return;
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const res = await adminGetMuxMirrorJobStatusFn({ data: { jobId: muxJobId } });
+        if (!active) return;
+        if (res.ok && res.job) {
+          setMuxJobData(res.job);
+          if (res.job.status === 'ready' || res.job.status === 'failed') {
+            setMuxBusy(false);
+            if (res.job.status === 'ready') {
+              void router.invalidate();
+            }
+            return;
+          }
+        }
+      } catch {}
+
+      if (active) {
+        muxPollTimerRef.current = window.setTimeout(poll, 4000);
+      }
+    };
+
+    void poll();
+
+    return () => {
+      active = false;
+      if (muxPollTimerRef.current !== null) {
+        window.clearTimeout(muxPollTimerRef.current);
+        muxPollTimerRef.current = null;
+      }
+    };
+  }, [muxJobId, router]);
+
+  const handleStartMuxMirror = async (e: FormEvent) => {
+    e.preventDefault();
+    setMuxError(null);
+    if (!muxEp1Id || !muxEp2Id || !muxUrl1.trim() || !muxUrl2.trim()) {
+      setMuxError('Preencha os dois episódios e ambas as URLs de origem.');
+      return;
+    }
+    if (muxEp1Id === muxEp2Id) {
+      setMuxError('Selecione dois episódios distintos.');
+      return;
+    }
+
+    setMuxBusy(true);
+    setMuxJobData(null);
+    try {
+      const res = await adminStartMuxMirrorFn({
+        data: {
+          episodeId1: muxEp1Id,
+          episodeId2: muxEp2Id,
+          sourceUrl1: muxUrl1.trim(),
+          sourceUrl2: muxUrl2.trim(),
+        },
+      });
+      if (!res.ok) {
+        setMuxError(res.error);
+        setMuxBusy(false);
+        return;
+      }
+      setMuxJobId(res.jobId);
+    } catch (err) {
+      setMuxError(err instanceof Error ? err.message : 'Falha ao iniciar espelhamento.');
+      setMuxBusy(false);
+    }
+  };
 
   // Restore saved batch import job on load/reload so progress is never lost
   useEffect(() => {
@@ -1917,6 +2003,16 @@ function AdminPage() {
                   <ListPlus className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden sm:inline">Importar em lote</span>
                   <span className="sm:hidden">Lote</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMuxModalOpen(true)}
+                  className="min-h-[40px] sm:h-9 px-2.5 sm:px-3 rounded-xl border border-violet-500/40 bg-violet-600/15 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors hover:bg-violet-600/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70"
+                >
+                  <Film className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Espelhar Mux</span>
+                  <span className="sm:hidden">Mux</span>
                 </button>
 
                 <button
@@ -4721,6 +4817,230 @@ function AdminPage() {
             )}
           </div>
         )}
+
+        {/* Mux Mirror Modal Dialog */}
+        {typeof document !== 'undefined' &&
+          muxModalOpen &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 overscroll-contain"
+              data-mux-mirror-overlay="true"
+            >
+              <div
+                aria-hidden="true"
+                className="fixed inset-0 bg-black/70 backdrop-blur-sm touch-none overscroll-none"
+              />
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="mux-mirror-modal-title"
+                className="relative z-10 w-full max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl bg-[#11151E] border border-white/15 shadow-2xl p-5 sm:p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150"
+              >
+                <div className="flex items-center justify-between pb-3 border-b border-white/10">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Film className="w-4 h-4 text-violet-400 shrink-0" />
+                    <h2 id="mux-mirror-modal-title" className="text-base sm:text-lg font-semibold text-white truncate">
+                      Espelhar 2 Episódios para Mux
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMuxModalOpen(false)}
+                    disabled={muxBusy}
+                    className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {muxJobData?.status === 'ready' && muxJobData?.mux_playback_id ? (
+                  <div className="space-y-4">
+                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs sm:text-sm">
+                      Espelhamento concluído com sucesso! Os links HLS individuais foram gerados com Instant Clipping e já foram gravados nos episódios.
+                    </div>
+
+                    <div className="space-y-3">
+                      <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
+                        <div className="text-xs font-medium text-slate-300">Episódio 1</div>
+                        <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
+                          {`https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=0&asset_end_time=${muxJobData.video_1_duration || 0}`}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const url = `https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=0&asset_end_time=${muxJobData.video_1_duration || 0}`;
+                            void navigator.clipboard.writeText(url);
+                            setMuxCopiedKey('ep1');
+                            setTimeout(() => setMuxCopiedKey(null), 2000);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {muxCopiedKey === 'ep1' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          {muxCopiedKey === 'ep1' ? 'Copiado!' : 'Copiar Link HLS (Ep 1)'}
+                        </button>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
+                        <div className="text-xs font-medium text-slate-300">Episódio 2</div>
+                        <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
+                          {`https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=${muxJobData.video_1_duration || 0}&asset_end_time=${Number(muxJobData.video_1_duration || 0) + Number(muxJobData.video_2_duration || 0)}`}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const url = `https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=${muxJobData.video_1_duration || 0}&asset_end_time=${Number(muxJobData.video_1_duration || 0) + Number(muxJobData.video_2_duration || 0)}`;
+                            void navigator.clipboard.writeText(url);
+                            setMuxCopiedKey('ep2');
+                            setTimeout(() => setMuxCopiedKey(null), 2000);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {muxCopiedKey === 'ep2' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          {muxCopiedKey === 'ep2' ? 'Copiado!' : 'Copiar Link HLS (Ep 2)'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMuxModalOpen(false);
+                          setMuxJobId(null);
+                          setMuxJobData(null);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
+                ) : muxJobId && muxJobData ? (
+                  <div className="space-y-4 py-4 text-center">
+                    <Loader2 className="w-8 h-8 text-violet-400 animate-spin mx-auto" />
+                    <div className="space-y-1">
+                      <div className="text-sm font-medium text-white capitalize">
+                        Status: {muxJobData.status === 'pending' ? 'Na fila' : muxJobData.status === 'locked' ? 'Iniciando runner...' : muxJobData.status === 'downloading' ? 'Baixando vídeos...' : muxJobData.status === 'concatenating' ? 'Concatenando com FFmpeg...' : muxJobData.status === 'uploading' ? 'Enviando para o Mux...' : muxJobData.status}
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        Progresso: {muxJobData.progress_percent || 0}%
+                      </div>
+                    </div>
+                    {muxJobData.status === 'failed' && (
+                      <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs text-left">
+                        Erro: {muxJobData.error_message || 'Falha desconhecida no processamento.'}
+                      </div>
+                    )}
+                    <div className="flex justify-center pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMuxJobId(null);
+                          setMuxJobData(null);
+                          setMuxBusy(false);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Tentar Novamente / Novo Espelhamento
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <form onSubmit={handleStartMuxMirror} className="space-y-4">
+                    <p className="text-xs text-slate-300">
+                      Selecione dois episódios existentes no Hikari Player e informe as URLs originais de vídeo. O GitHub Actions fará o download, unificação e upload ao Mux em segundo plano.
+                    </p>
+
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-slate-300">Episódio 1 (Primeira parte)</label>
+                        <select
+                          value={muxEp1Id}
+                          onChange={(e) => setMuxEp1Id(e.target.value)}
+                          disabled={muxBusy}
+                          className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+                        >
+                          <option value="">Selecione o episódio 1...</option>
+                          {initialState.episodes.map((ep) => (
+                            <option key={ep.id} value={ep.id}>
+                              {ep.anime_name ? `${ep.anime_name} - ` : ''}Ep {ep.episode_number || '?'}: {ep.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-slate-300">URL Original do Vídeo 1</label>
+                        <input
+                          type="url"
+                          placeholder="https://exemplo.com/video1.mp4"
+                          value={muxUrl1}
+                          onChange={(e) => setMuxUrl1(e.target.value)}
+                          disabled={muxBusy}
+                          className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5 pt-2">
+                        <label className="text-xs font-medium text-slate-300">Episódio 2 (Segunda parte)</label>
+                        <select
+                          value={muxEp2Id}
+                          onChange={(e) => setMuxEp2Id(e.target.value)}
+                          disabled={muxBusy}
+                          className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+                        >
+                          <option value="">Selecione o episódio 2...</option>
+                          {initialState.episodes.map((ep) => (
+                            <option key={ep.id} value={ep.id}>
+                              {ep.anime_name ? `${ep.anime_name} - ` : ''}Ep {ep.episode_number || '?'}: {ep.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-slate-300">URL Original do Vídeo 2</label>
+                        <input
+                          type="url"
+                          placeholder="https://exemplo.com/video2.mp4"
+                          value={muxUrl2}
+                          onChange={(e) => setMuxUrl2(e.target.value)}
+                          disabled={muxBusy}
+                          className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+                        />
+                      </div>
+                    </div>
+
+                    {muxError && (
+                      <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs">
+                        {muxError}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setMuxModalOpen(false)}
+                        disabled={muxBusy}
+                        className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={muxBusy}
+                        className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        {muxBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {muxBusy ? 'Iniciando...' : 'Espelhar 2 episódios para Mux'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>,
+            document.body
+          )}
 
         {/* Quick Opening Times Modal Dialog (portaled to body to isolate from page transform & lock background scroll) */}
         {typeof document !== 'undefined' &&

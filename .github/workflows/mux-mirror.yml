@@ -1,0 +1,38 @@
+name: Mux Mirror Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Mux Mirror Job ID'
+        required: true
+        type: string
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Run Mux Mirror Runner
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          MUX_TOKEN_ID: ${{ secrets.MUX_TOKEN_ID }}
+          MUX_TOKEN_SECRET: ${{ secrets.MUX_TOKEN_SECRET }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: npx tsx scripts/mux-mirror-runner.ts
