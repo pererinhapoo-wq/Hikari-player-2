@@ -2336,27 +2336,69 @@ export async function createMuxMirrorJobDb(
   episodeId2: string,
   sourceUrl1: string,
   sourceUrl2: string
-): Promise<{ jobId: string }> {
+): Promise<{ jobId: string; isExisting: boolean; jobStatus: string }> {
   const sql = getSql();
+  let e1 = episodeId1.trim();
+  let e2 = episodeId2.trim();
+  let u1 = sourceUrl1.trim();
+  let u2 = sourceUrl2.trim();
+
+  // Stable pair identity regardless of order
+  if (e1 > e2) {
+    const tmpE = e1; e1 = e2; e2 = tmpE;
+    const tmpU = u1; u1 = u2; u2 = tmpU;
+  }
+
   const idempotencyKey = crypto
     .createHash('sha256')
-    .update(`${episodeId1}:${episodeId2}:${sourceUrl1}:${sourceUrl2}`)
+    .update(`${e1}:${e2}:${u1}:${u2}`)
     .digest('hex');
+
+  // Check for active job for this canonical pair
+  const activeRows = await sql`
+    SELECT id, status
+    FROM public.mux_mirror_jobs
+    WHERE episode_id_1 = ${e1} AND episode_id_2 = ${e2}
+      AND status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading')
+    LIMIT 1
+  `;
+
+  if (Array.isArray(activeRows) && activeRows.length > 0) {
+    return {
+      jobId: String(activeRows[0].id),
+      isExisting: true,
+      jobStatus: String(activeRows[0].status),
+    };
+  }
 
   const rows = await sql`
     INSERT INTO public.mux_mirror_jobs (
-      episode_id_1, episode_id_2, source_url_1, source_url_2, idempotency_key, status
+      episode_id_1, episode_id_2, source_url_1, source_url_2, idempotency_key, status, attempt_count, error_message, updated_at
     ) VALUES (
-      ${episodeId1}, ${episodeId2}, ${sourceUrl1}, ${sourceUrl2}, ${idempotencyKey}, 'pending'
+      ${e1}, ${e2}, ${u1}, ${u2}, ${idempotencyKey}, 'pending', 0, NULL, now()
     )
     ON CONFLICT (idempotency_key) DO UPDATE
-    SET status = CASE WHEN public.mux_mirror_jobs.status = 'failed' THEN 'pending' ELSE public.mux_mirror_jobs.status END,
+    SET status = 'pending',
+        error_message = NULL,
+        attempt_count = 0,
         updated_at = now()
-    RETURNING id
+    RETURNING id, status
   `;
 
   const jobId = String((rows[0] as any).id);
-  return { jobId };
+  const jobStatus = String((rows[0] as any).status);
+  return { jobId, isExisting: false, jobStatus };
+}
+
+export async function updateJobStatusToFailedDb(jobId: string, errorMessage: string): Promise<void> {
+  const sql = getSql();
+  await sql`
+    UPDATE public.mux_mirror_jobs
+    SET status = 'failed',
+        error_message = ${errorMessage},
+        updated_at = now()
+    WHERE id = ${jobId} AND status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading')
+  `;
 }
 
 export async function getMuxMirrorJobByIdDb(jobId: string) {

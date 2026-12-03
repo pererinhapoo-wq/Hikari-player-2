@@ -14,7 +14,15 @@ export interface MuxAssetStatusResponse {
   error?: string;
 }
 
-function getMuxAuthHeaders(): Record<string, string> {
+export interface MuxUploadStatusResponse {
+  ok: boolean;
+  status?: string; // waiting, asset_created, errored, cancelled, timed_out
+  assetId?: string;
+  uploadUrl?: string;
+  error?: string;
+}
+
+export function getMuxAuthHeaders(): Record<string, string> {
   const tokenId = (process.env.MUX_TOKEN_ID || '').trim();
   const tokenSecret = (process.env.MUX_TOKEN_SECRET || '').trim();
   if (!tokenId || !tokenSecret) {
@@ -28,19 +36,25 @@ function getMuxAuthHeaders(): Record<string, string> {
   };
 }
 
-export async function createMuxDirectUpload(): Promise<MuxDirectUploadResponse> {
+export async function createMuxDirectUpload(jobId?: string): Promise<MuxDirectUploadResponse> {
   try {
     const headers = getMuxAuthHeaders();
+    const payload: Record<string, unknown> = {
+      new_asset_settings: {
+        playback_policy: ['public'],
+        mp4_support: 'none',
+      },
+      cors_origin: '*',
+    };
+    if (jobId) {
+      (payload.new_asset_settings as Record<string, unknown>).passthrough = `hikari_job_${jobId}`;
+      payload.passthrough = `hikari_job_${jobId}`;
+    }
+
     const res = await fetch('https://api.mux.com/video/v1/uploads', {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        new_asset_settings: {
-          playback_policy: ['public'],
-          mp4_support: 'none',
-        },
-        cors_origin: '*',
-      }),
+      body: JSON.stringify(payload),
     });
 
     if (!res.ok) {
@@ -61,6 +75,46 @@ export async function createMuxDirectUpload(): Promise<MuxDirectUploadResponse> 
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Falha ao criar Direct Upload no Mux.',
+    };
+  }
+}
+
+export async function checkMuxUploadStatus(uploadId: string): Promise<MuxUploadStatusResponse> {
+  try {
+    const headers = getMuxAuthHeaders();
+    const res = await fetch(`https://api.mux.com/video/v1/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'GET',
+      headers,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return { ok: false, error: `Mux API (Get Upload) retornou HTTP ${res.status}: ${errText}` };
+    }
+
+    const json = (await res.json()) as {
+      data?: {
+        status?: string;
+        asset_id?: string;
+        url?: string;
+      };
+    };
+
+    const data = json.data;
+    if (!data) {
+      return { ok: false, error: 'Dados do upload não encontrados na resposta do Mux.' };
+    }
+
+    return {
+      ok: true,
+      status: data.status,
+      assetId: data.asset_id,
+      uploadUrl: data.url,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao consultar status do upload no Mux.',
     };
   }
 }

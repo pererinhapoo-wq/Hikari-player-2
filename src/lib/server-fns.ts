@@ -48,6 +48,7 @@ import {
   type PlayerEpisode,
   sanitizeDiagnosticError,
   updateEpisode,
+  updateJobStatusToFailedDb,
 } from '@/lib/db';
 import { triggerMuxMirrorWorkflow } from '@/lib/github-dispatch';
 import {
@@ -1036,15 +1037,20 @@ export const adminStartMuxMirrorFn = createServerFn({ method: 'POST' })
         const url2Check = assertSafeExternalUrl(data.sourceUrl2);
         await Promise.all([url1Check, url2Check]);
 
-        const { jobId } = await createMuxMirrorJobDb(
+        const { jobId, isExisting, jobStatus } = await createMuxMirrorJobDb(
           data.episodeId1,
           data.episodeId2,
           data.sourceUrl1,
           data.sourceUrl2
         );
 
+        if (isExisting && ['pending', 'locked', 'downloading', 'concatenating', 'uploading'].includes(jobStatus)) {
+          return { ok: true, jobId };
+        }
+
         const dispatchRes = await triggerMuxMirrorWorkflow(jobId);
         if (!dispatchRes.ok) {
+          await updateJobStatusToFailedDb(jobId, dispatchRes.error || 'Falha ao acionar GitHub Actions.');
           return { ok: false, error: dispatchRes.error || 'Falha ao acionar o GitHub Actions para processamento.' };
         }
 
