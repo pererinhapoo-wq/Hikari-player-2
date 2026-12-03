@@ -11,6 +11,7 @@ import {
   inspectMuxSourceUrl,
   isAllowedMuxMediaHost,
   isGoogleRedirectWrapperUrl,
+  isHttpsRequiredForMuxHost,
 } from '../src/lib/mux-source-url';
 import { assertSafeExternalUrl } from '../src/lib/ssrf';
 import {
@@ -452,6 +453,18 @@ export async function downloadToFile(
       }
 
       const nextHost = safeNextUrl.hostname.toLowerCase().replace(/\.+$/, '');
+      if (isHttpsRequiredForMuxHost(nextHost) && safeNextUrl.protocol.toLowerCase() !== 'https:') {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect_https_required',
+            sanitizedUrl: sanitizeUrlForLog(safeNextUrl.toString()),
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: `Redirecionamento para ${nextHost} sem HTTPS (TLS) bloqueado.`,
+          })
+        );
+      }
+
       const nextHostAllowed = requireAllowedMediaHost
         ? isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts)
         : nextHost === initialHostname || isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts);

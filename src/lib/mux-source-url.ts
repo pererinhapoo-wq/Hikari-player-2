@@ -4,6 +4,11 @@ import { isBlockedBlobUrl, validateHttpUrl } from './video-sources';
 const EXACT_ALLOWED_MUX_MEDIA_HOSTS = new Set([
   'stream.mux.com',
   'api.anivideo.net',
+  'test-videos.co.uk',
+]);
+
+const HTTPS_ONLY_EXACT_MUX_HOSTS = new Set([
+  'test-videos.co.uk',
 ]);
 
 function getConfiguredExtraAllowedHosts(): string[] {
@@ -82,6 +87,25 @@ export function isAllowedMuxMediaHost(
   return extra.some((allowed) => lower === allowed || lower.endsWith(`.${allowed}`));
 }
 
+export function isHttpsRequiredForMuxHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  return HTTPS_ONLY_EXACT_MUX_HOSTS.has(lower);
+}
+
+export function isAllowedMuxMediaUrl(
+  parsedUrl: URL,
+  extraAllowedHosts: readonly string[] = []
+): boolean {
+  const host = parsedUrl.hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (!isAllowedMuxMediaHost(host, extraAllowedHosts)) {
+    return false;
+  }
+  if (isHttpsRequiredForMuxHost(host) && parsedUrl.protocol.toLowerCase() !== 'https:') {
+    return false;
+  }
+  return true;
+}
+
 export function sanitizeMuxSourceUrlForLog(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl.trim());
@@ -94,6 +118,7 @@ export function sanitizeMuxSourceUrlForLog(rawUrl: string): string {
 export type MuxSourceValidationReasonCode =
   | 'direct_valid'
   | 'invalid_url'
+  | 'https_required'
   | 'blocked_blob'
   | 'disallowed_media_host'
   | 'google_wrapper_missing_destination'
@@ -260,8 +285,11 @@ export function inspectMuxSourceUrl(
 
     const destHost = parsedDest.hostname.toLowerCase().replace(/\.+$/, '');
     const destSanitized = sanitizeMuxSourceUrlForLog(parsedDest.toString());
+    const destHttpsViolation =
+      isHttpsRequiredForMuxHost(destHost) && parsedDest.protocol.toLowerCase() !== 'https:';
     const destAllowed =
       !isBlockedBlobUrl(parsedDest.toString()) &&
+      !destHttpsViolation &&
       isAllowedMuxMediaHost(destHost, options.extraAllowedHosts);
 
     if (!destAllowed) {
@@ -279,9 +307,13 @@ export function inspectMuxSourceUrl(
           hostname: destHost,
           safe: true,
           allowedHost: false,
-          error: `Host de destino "${destHost}" não pertence aos hosts de mídia permitidos.`,
+          error: destHttpsViolation
+            ? `Host de destino "${destHost}" exige HTTPS (TLS).`
+            : `Host de destino "${destHost}" não pertence aos hosts de mídia permitidos.`,
         },
-        error: `URL intermediária do Google (google.com/url) rejeitada: o destino identificado (${destSanitized}) não pertence a um host de mídia permitido.`,
+        error: destHttpsViolation
+          ? `URL intermediária do Google (google.com/url) rejeitada: o destino (${destSanitized}) exige HTTPS (TLS).`
+          : `URL intermediária do Google (google.com/url) rejeitada: o destino identificado (${destSanitized}) não pertence a um host de mídia permitido.`,
       };
     }
 
@@ -306,6 +338,19 @@ export function inspectMuxSourceUrl(
 
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   const allowedHost = isAllowedMuxMediaHost(host, options.extraAllowedHosts);
+
+  if (isHttpsRequiredForMuxHost(host) && parsed.protocol.toLowerCase() !== 'https:') {
+    return {
+      ok: false,
+      isGoogleRedirectWrapper: false,
+      preservedOriginalUrl: trimmed,
+      sanitizedUrl,
+      hostname: host,
+      allowedHost: false,
+      reasonCode: 'https_required',
+      error: `Host de origem "${host}" exige protocolo HTTPS (TLS). HTTP sem TLS não é permitido.`,
+    };
+  }
 
   if (requireAllowedMediaHost && !allowedHost) {
     return {
