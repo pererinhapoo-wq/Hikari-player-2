@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
+import { parseMuxUploadRangeHeader } from '../src/lib/mux';
 
 describe('Mux Mirror Concurrency & Recovery Logic', () => {
   it('1. garante identidade estável do par (canonical pair ordering)', () => {
@@ -97,29 +98,12 @@ describe('Mux Mirror Concurrency & Recovery Logic', () => {
     expect(evaluateUploadStatus('timed_out')).toBe('recriar_upload');
   });
 
-  it('7. valida parsing de Range header para offset parcial e rejeição de offset inválido', () => {
-    const parseRangeOffset = (rangeHeader: string | null, totalSize: number): number => {
-      if (!rangeHeader) {
-        throw new Error('Range header ausente.');
-      }
-      if (/bytes=0-/i.test(rangeHeader) && !rangeHeader.match(/bytes=0-\d+/)) {
-        return 0;
-      }
-      const match = rangeHeader.match(/bytes=0-(\d+)/i);
-      if (match && match[1]) {
-        const offset = Number(match[1]) + 1;
-        if (!Number.isFinite(offset) || offset < 0 || offset > totalSize) {
-          throw new Error('Offset inválido ou excede o tamanho total.');
-        }
-        return offset;
-      }
-      throw new Error('Formato de Range header não reconhecido.');
-    };
-
+  it('7. valida parsing de Range header real para offset parcial e rejeição de offset inválido', () => {
     const totalSize = 10000;
-    expect(parseRangeOffset('bytes=0-4999', totalSize)).toBe(5000);
-    expect(parseRangeOffset('bytes=0-', totalSize)).toBe(0);
-    expect(() => parseRangeOffset('bytes=0-15000', totalSize)).toThrow();
-    expect(() => parseRangeOffset(null, totalSize)).toThrow();
+    expect(parseMuxUploadRangeHeader('bytes=0-4999', totalSize)).toBe(5000);
+    expect(parseMuxUploadRangeHeader('bytes=0-', totalSize)).toBe(0);
+    expect(parseMuxUploadRangeHeader('bytes=0--1', totalSize)).toBe(0);
+    expect(() => parseMuxUploadRangeHeader('bytes=0-15000', totalSize)).toThrow();
+    expect(() => parseMuxUploadRangeHeader(null, totalSize)).toThrow();
   });
 });

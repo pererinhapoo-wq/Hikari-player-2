@@ -4,8 +4,14 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { neon } from '@neondatabase/serverless';
-import { assertSafeExternalUrl, isTrustedMediaHost } from '../src/lib/ssrf';
-import { createMuxDirectUpload, checkMuxAssetStatus, checkMuxUploadStatus, buildMuxHlsUrl } from '../src/lib/mux';
+import { assertSafeExternalUrl } from '../src/lib/ssrf';
+import {
+  createMuxDirectUpload,
+  checkMuxAssetStatus,
+  checkMuxUploadStatus,
+  buildMuxHlsUrl,
+  uploadToMuxResumable,
+} from '../src/lib/mux';
 
 const execFileAsync = promisify(execFile);
 
@@ -127,172 +133,6 @@ async function concatVideos(file1: string, file2: string, outPath: string, probe
   ]);
 }
 
-async function getMuxUploadOffset(uploadUrl: string, totalSize: number, maxRetries = 3): Promise<number> {
-  let attempt = 0;
-  let delay = 1000;
-
-  while (attempt < maxRetries) {
-    attempt++;
-    try {
-      const res = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Range': `bytes */${totalSize}`,
-          'Content-Length': '0',
-        },
-      });
-
-      if (res.status === 200 || res.status === 201) {
-        return totalSize;
-      }
-
-      if (res.status === 308) {
-        const rangeHeader = res.headers.get('Range') || res.headers.get('range');
-        if (rangeHeader) {
-          const match = rangeHeader.match(/bytes=0-(\d+)/i);
-          if (match && match[1]) {
-            const offset = Number(match[1]) + 1;
-            if (Number.isFinite(offset) && offset >= 0 && offset <= totalSize) {
-              return offset;
-            }
-            throw new Error(`Offset retornado pelo Mux (${offset}) é inválido ou excede o tamanho total (${totalSize}).`);
-          }
-          if (/bytes=0-/i.test(rangeHeader) && !rangeHeader.match(/bytes=0-\d+/)) {
-            return 0;
-          }
-        }
-        throw new Error('Resposta HTTP 308 recebida do Mux sem cabeçalho Range válido para determinar o offset.');
-      }
-
-      if (res.status === 403 || res.status === 404 || res.status === 410) {
-        throw new Error(`URL de upload do Mux expirada ou inválida (HTTP ${res.status}).`);
-      }
-
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`Consulta de offset retornou HTTP ${res.status}: ${errText}`);
-      }
-
-      const rangeHeader = res.headers.get('Range') || res.headers.get('range');
-      if (rangeHeader) {
-        const match = rangeHeader.match(/bytes=0-(\d+)/i);
-        if (match && match[1]) {
-          const offset = Number(match[1]) + 1;
-          if (Number.isFinite(offset) && offset >= 0 && offset <= totalSize) {
-            return offset;
-          }
-        }
-      }
-
-      throw new Error(`Resposta inconclusiva da API Mux ao consultar offset (HTTP ${res.status}).`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Mux Resumable] Tentativa ${attempt}/${maxRetries} de consultar offset falhou: ${msg}`);
-      if (msg.includes('expirada') || msg.includes('inválida') || msg.includes('inválido')) {
-        throw err;
-      }
-      if (attempt >= maxRetries) {
-        throw new Error(`Falha permanente ao consultar offset no Mux após ${maxRetries} tentativas: ${msg}`);
-      }
-      await new Promise((r) => setTimeout(r, delay));
-      delay *= 2;
-    }
-  }
-
-  throw new Error('Não foi possível determinar o offset do upload no Mux devido a falhas persistentes.');
-}
-
-async function uploadToMuxResumable(
-  filePath: string,
-  uploadUrl: string,
-  jobId: string,
-  leaseToken: string,
-  sql: any
-): Promise<void> {
-  const stats = fs.statSync(filePath);
-  const totalSize = stats.size;
-
-  let currentOffset = await getMuxUploadOffset(uploadUrl, totalSize);
-  console.info(`[Mux Resumable] Offset confirmado pelo servidor Mux: ${currentOffset} / ${totalSize} bytes.`);
-
-  if (currentOffset >= totalSize) {
-    return;
-  }
-
-  await sql`
-    UPDATE public.mux_mirror_jobs
-    SET mux_upload_offset = ${currentOffset},
-        mux_upload_total_bytes = ${totalSize},
-        heartbeat_at = now(),
-        updated_at = now()
-    WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
-  `;
-
-  const chunkSize = 5 * 1024 * 1024; // 5MB chunks
-  const fileDescriptor = fs.openSync(filePath, 'r');
-
-  try {
-    while (currentOffset < totalSize) {
-      const leaseCheck = await sql`
-        SELECT id FROM public.mux_mirror_jobs
-        WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
-      `;
-      if (!Array.isArray(leaseCheck) || leaseCheck.length === 0) {
-        throw new Error('Fencing token violation: lease perdida durante upload retomável.');
-      }
-
-      const end = Math.min(totalSize - 1, currentOffset + chunkSize - 1);
-      const chunkLength = end - currentOffset + 1;
-      const buffer = Buffer.alloc(chunkLength);
-      fs.readSync(fileDescriptor, buffer, 0, chunkLength, currentOffset);
-
-      const res = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Range': `bytes ${currentOffset}-${end}/${totalSize}`,
-          'Content-Length': String(chunkLength),
-        },
-        body: buffer,
-        duplex: 'half',
-      } as any);
-
-      if (res.status === 200 || res.status === 201) {
-        currentOffset = totalSize;
-        break;
-      }
-
-      if (res.status === 308) {
-        const rangeHeader = res.headers.get('Range') || res.headers.get('range');
-        if (rangeHeader) {
-          const match = rangeHeader.match(/bytes=0-(\d+)/i);
-          if (match && match[1]) {
-            currentOffset = Number(match[1]) + 1;
-          } else {
-            currentOffset = end + 1;
-          }
-        } else {
-          currentOffset = end + 1;
-        }
-      } else {
-        const errText = await res.text();
-        throw new Error(`Falha no upload retomável (HTTP ${res.status}): ${errText}`);
-      }
-
-      await sql`
-        UPDATE public.mux_mirror_jobs
-        SET mux_upload_offset = ${currentOffset},
-            progress_percent = ${Math.min(90, Math.floor(60 + (currentOffset / totalSize) * 20))},
-            heartbeat_at = now(),
-            updated_at = now()
-        WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
-      `;
-    }
-  } finally {
-    fs.closeSync(fileDescriptor);
-  }
-}
-
 async function main() {
   const jobId = (process.env.JOB_ID || '').trim();
   if (!jobId) {
@@ -315,8 +155,8 @@ async function main() {
           OR (status IN ('locked', 'downloading', 'concatenating', 'uploading') AND heartbeat_at < now() - interval '20 minutes')
         )
         AND attempt_count < max_attempts
-      FOR UPDATE SKIP LOCKED
       LIMIT 1
+      FOR UPDATE SKIP LOCKED
     )
     UPDATE public.mux_mirror_jobs j
     SET 
@@ -382,9 +222,12 @@ async function main() {
 
     let uploadId = job.mux_upload_id ? String(job.mux_upload_id).trim() : '';
     let uploadUrl = '';
-    let assetIdForPolling = '';
+    let assetIdForPolling = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';
+    let isFreshUpload = false;
 
-    if (uploadId) {
+    if (assetIdForPolling) {
+      console.info(`[Mux Mirror] Encontrado mux_asset_id persistido (${assetIdForPolling}). Pulando envio de bytes.`);
+    } else if (uploadId) {
       console.info(`[Mux Mirror] Encontrado mux_upload_id persistido (${uploadId}). Verificando status no Mux...`);
       const uploadStatusRes = await checkMuxUploadStatus(uploadId);
       if (uploadStatusRes.ok) {
@@ -409,7 +252,13 @@ async function main() {
           uploadId = '';
         } else {
           uploadUrl = uploadStatusRes.uploadUrl || '';
+          isFreshUpload = false;
         }
+      } else if (uploadStatusRes.httpStatus === 404 || uploadStatusRes.httpStatus === 410) {
+        console.warn(`[Mux Mirror] Upload anterior (${uploadId}) não encontrado/expirado no Mux (HTTP ${uploadStatusRes.httpStatus}). Criando novo Direct Upload...`);
+        uploadId = '';
+      } else {
+        throw new Error(uploadStatusRes.error || `Falha ao consultar status do upload existente (${uploadId}) no Mux.`);
       }
     }
 
@@ -421,12 +270,14 @@ async function main() {
         }
         uploadId = uploadRes.uploadId;
         uploadUrl = uploadRes.uploadUrl;
+        isFreshUpload = true;
 
         // EARLY PERSISTENCE of mux_upload_id BEFORE sending bytes, protected by fencing token
         const persistRes = await sql`
           UPDATE public.mux_mirror_jobs
           SET mux_upload_id = ${uploadId},
               mux_upload_status = 'waiting',
+              mux_upload_offset = 0,
               mux_upload_created_at = COALESCE(mux_upload_created_at, now()),
               heartbeat_at = now(),
               updated_at = now()
@@ -442,27 +293,54 @@ async function main() {
         const statusRes2 = await checkMuxUploadStatus(uploadId);
         uploadUrl = statusRes2.uploadUrl || '';
         if (!uploadUrl) {
-          throw new Error('Não foi possível obter a URL de upload direto do Mux.');
+          throw new Error(statusRes2.error || 'Não foi possível obter a URL de upload direto do Mux.');
         }
       }
 
       await updateProgress('uploading', 60);
-      await uploadToMuxResumable(outF, uploadUrl, job.id, leaseToken, sql);
+      await uploadToMuxResumable({
+        filePath: outF,
+        uploadUrl,
+        jobId: job.id,
+        leaseToken,
+        sql,
+        isFreshUpload,
+      });
+
+      // Poll Direct Upload until Mux creates the corresponding Asset ID
+      let uploadPollAttempts = 30;
+      while (uploadPollAttempts > 0) {
+        const uploadCheck = await checkMuxUploadStatus(uploadId);
+        if (uploadCheck.ok && uploadCheck.status === 'asset_created' && uploadCheck.assetId) {
+          assetIdForPolling = uploadCheck.assetId;
+          break;
+        }
+        if (uploadCheck.ok && ['errored', 'cancelled', 'timed_out'].includes(uploadCheck.status ?? '')) {
+          throw new Error(`Mux falhou ao finalizar Direct Upload (${uploadCheck.status}): ${uploadCheck.error || 'erro desconhecido'}`);
+        }
+        uploadPollAttempts--;
+        if (uploadPollAttempts > 0) {
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+
+      if (!assetIdForPolling) {
+        throw new Error(`Timeout aguardando criação do asset a partir do Direct Upload (${uploadId}) no Mux.`);
+      }
 
       const compUploadRes = await sql`
         UPDATE public.mux_mirror_jobs
-        SET mux_upload_status = 'asset_created',
-            mux_upload_completed_at = now(),
+        SET mux_asset_id = ${assetIdForPolling},
+            mux_upload_status = 'asset_created',
+            mux_upload_completed_at = COALESCE(mux_upload_completed_at, now()),
             heartbeat_at = now(),
             updated_at = now()
         WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
         RETURNING id
       `;
       if (!Array.isArray(compUploadRes) || compUploadRes.length === 0) {
-        throw new Error('Fencing token violation ao concluir upload.');
+        throw new Error('Fencing token violation ao concluir upload e registrar mux_asset_id.');
       }
-
-      assetIdForPolling = uploadId;
     }
 
     // 6. Poll Mux asset status
@@ -479,7 +357,7 @@ async function main() {
         break;
       }
       if (statusRes.status === 'errored') {
-        throw new Error('Mux reportou erro de processamento no asset.');
+        throw new Error(`Mux reportou erro de processamento no asset: ${statusRes.error || 'erro desconhecido'}`);
       }
       maxPolls--;
     }
@@ -490,47 +368,52 @@ async function main() {
 
     const dur1 = p1.duration;
     const durTotal = dur1 + p2.duration;
+    const hls1 = buildMuxHlsUrl(playbackId, 0, dur1);
+    const hls2 = buildMuxHlsUrl(playbackId, dur1, durTotal);
 
-    // 7. Save to database transactionally
-    await sql.begin(async (sqlTx: any) => {
-      // Upsert mux_asset
-      await sqlTx`
+    // 7. Save to database transactionally using Neon HTTP transaction + fencing token guards
+    const txResults = await sql.transaction((sqlTx) => [
+      sqlTx`
         INSERT INTO public.mux_assets (mux_asset_id, mux_playback_id, status, duration_seconds)
-        VALUES (${muxAssetId}, ${playbackId}, 'ready', ${durTotal})
+        SELECT ${muxAssetId}, ${playbackId}, 'ready', ${durTotal}
+        WHERE EXISTS (
+          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+        )
         ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', duration_seconds = ${durTotal}, updated_at = now()
-      `;
-
-      // Insert or update episode links
-      await sqlTx`
+      `,
+      sqlTx`
         INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
-        VALUES (${muxAssetId}, ${job.episode_id_1}, 0, ${dur1})
+        SELECT ${muxAssetId}, ${job.episode_id_1}, 0, ${dur1}
+        WHERE EXISTS (
+          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+        )
         ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = 0, clip_end_seconds = ${dur1}
-      `;
-
-      await sqlTx`
+      `,
+      sqlTx`
         INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
-        VALUES (${muxAssetId}, ${job.episode_id_2}, ${dur1}, ${durTotal})
+        SELECT ${muxAssetId}, ${job.episode_id_2}, ${dur1}, ${durTotal}
+        WHERE EXISTS (
+          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+        )
         ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${dur1}, clip_end_seconds = ${durTotal}
-      `;
-
-      // Update episode video_url with Mux HLS clip URL
-      const hls1 = buildMuxHlsUrl(playbackId, 0, dur1);
-      const hls2 = buildMuxHlsUrl(playbackId, dur1, durTotal);
-
-      await sqlTx`
+      `,
+      sqlTx`
         UPDATE public.player_episodes
         SET video_url = ${hls1}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
         WHERE id = ${job.episode_id_1}
-      `;
-
-      await sqlTx`
+          AND EXISTS (
+            SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+          )
+      `,
+      sqlTx`
         UPDATE public.player_episodes
         SET video_url = ${hls2}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
         WHERE id = ${job.episode_id_2}
-      `;
-
-      // Complete job
-      const compRes = await sqlTx`
+          AND EXISTS (
+            SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+          )
+      `,
+      sqlTx`
         UPDATE public.mux_mirror_jobs
         SET status = 'ready',
             progress_percent = 100,
@@ -542,11 +425,13 @@ async function main() {
             updated_at = now()
         WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
         RETURNING id
-      `;
-      if (!Array.isArray(compRes) || compRes.length === 0) {
-        throw new Error('Fencing token violation ao concluir job.');
-      }
-    });
+      `,
+    ]);
+
+    const compRes = txResults[5];
+    if (!Array.isArray(compRes) || compRes.length === 0) {
+      throw new Error('Fencing token violation ao concluir job.');
+    }
 
     console.info('Mux mirror job completed successfully.');
   } catch (err) {
