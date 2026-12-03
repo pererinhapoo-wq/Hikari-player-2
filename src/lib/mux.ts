@@ -1,5 +1,36 @@
 import fs from 'node:fs';
 import { assertSafeExternalUrl } from './ssrf';
+import {
+  buildMuxHlsUrl,
+  buildValidatedMuxJobView,
+  buildValidatedMuxMirrorClips,
+  computeDurationToleranceSeconds,
+  computeMuxEpisodeClipIntervals,
+  parseMuxHlsClipParams,
+  parseStrictPositiveDuration,
+  validateConcatenatedDuration,
+  type BuildMuxJobStatusInput,
+  type MuxEpisodeClipIntervals,
+  type MuxJobEpisodeClipInfo,
+  type MuxJobStatusView,
+  type ValidatedMuxMirrorClips,
+} from './mux-clipping';
+
+export {
+  buildMuxHlsUrl,
+  buildValidatedMuxJobView,
+  buildValidatedMuxMirrorClips,
+  computeDurationToleranceSeconds,
+  computeMuxEpisodeClipIntervals,
+  parseMuxHlsClipParams,
+  parseStrictPositiveDuration,
+  validateConcatenatedDuration,
+  type BuildMuxJobStatusInput,
+  type MuxEpisodeClipIntervals,
+  type MuxJobEpisodeClipInfo,
+  type MuxJobStatusView,
+  type ValidatedMuxMirrorClips,
+};
 
 export const DEFAULT_MUX_CHUNK_SIZE = 5 * 1024 * 1024; // 5 MiB (múltiplo exato de 256 KiB exigido pelo GCS/Mux)
 export const DEFAULT_MUX_UPLOAD_TIMEOUT_SECONDS = 3600; // 1 hora
@@ -208,10 +239,14 @@ export async function checkMuxUploadStatus(uploadId: string): Promise<MuxUploadS
   }
 }
 
-export async function checkMuxAssetStatus(assetId: string): Promise<MuxAssetStatusResponse> {
+export async function checkMuxAssetStatus(
+  assetId: string,
+  options?: { fetchFn?: typeof fetch }
+): Promise<MuxAssetStatusResponse> {
   try {
+    const fetchFn = options?.fetchFn ?? globalThis.fetch;
     const headers = getMuxAuthHeaders();
-    const res = await fetch(`https://api.mux.com/video/v1/assets/${encodeURIComponent(assetId)}`, {
+    const res = await fetchFn(`https://api.mux.com/video/v1/assets/${encodeURIComponent(assetId)}`, {
       method: 'GET',
       headers,
     });
@@ -257,20 +292,67 @@ export async function checkMuxAssetStatus(assetId: string): Promise<MuxAssetStat
   }
 }
 
-export interface MuxEpisodeClipIntervals {
-  duration1: number;
-  duration2: number;
-  totalDuration: number;
-  episode1Start: number;
-  episode1End: number;
-  episode2Start: number;
-  episode2End: number;
-}
+export async function getMuxAssetByPlaybackId(
+  playbackId: string,
+  options?: { fetchFn?: typeof fetch }
+): Promise<MuxAssetStatusResponse> {
+  const cleanId = typeof playbackId === 'string' ? playbackId.trim() : '';
+  if (!cleanId || !/^[A-Za-z0-9_-]+$/.test(cleanId)) {
+    return { ok: false, error: `Playback ID inválido: "${String(playbackId)}"` };
+  }
 
-export interface ValidatedMuxMirrorClips {
-  intervals: MuxEpisodeClipIntervals;
-  hls1: string;
-  hls2: string;
+  try {
+    const fetchFn = options?.fetchFn ?? globalThis.fetch;
+    const headers = getMuxAuthHeaders();
+    const res = await fetchFn(
+      `https://api.mux.com/video/v1/playback-ids/${encodeURIComponent(cleanId)}`,
+      {
+        method: 'GET',
+        headers,
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return {
+        ok: false,
+        error: `Mux API (Get Playback ID) retornou HTTP ${res.status}: ${errText}`,
+      };
+    }
+
+    const json = (await res.json()) as {
+      data?: {
+        id?: string;
+        policy?: string;
+        object?: { type?: string; id?: string };
+      };
+    };
+
+    const objType = json.data?.object?.type;
+    const assetId = json.data?.object?.id;
+    if (objType !== 'asset' || !assetId) {
+      return {
+        ok: false,
+        error: `Playback ID "${cleanId}" não aponta para um asset Mux válido (object.type=${String(objType)}).`,
+      };
+    }
+
+    const assetStatus = await checkMuxAssetStatus(assetId, { fetchFn });
+    if (!assetStatus.ok) {
+      return assetStatus;
+    }
+
+    return {
+      ...assetStatus,
+      playbackId: assetStatus.playbackId || cleanId,
+      assetId: assetStatus.assetId || assetId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao consultar Playback ID no Mux.',
+    };
+  }
 }
 
 export interface CommitMuxMirrorCompletionOptions {
@@ -287,169 +369,7 @@ export interface CommitMuxMirrorCompletionOptions {
   combinedDuration: number;
   assetDuration?: number;
   toleranceSeconds?: number;
-}
-
-export function computeDurationToleranceSeconds(expectedTotalDuration: number, customToleranceSeconds?: number): number {
-  if (customToleranceSeconds !== undefined) {
-    if (!Number.isFinite(customToleranceSeconds) || customToleranceSeconds < 0) {
-      throw new Error(`Tolerância de duração inválida: ${customToleranceSeconds}`);
-    }
-    return customToleranceSeconds;
-  }
-  return Math.max(2.0, Math.min(15.0, expectedTotalDuration * 0.02));
-}
-
-export function validateConcatenatedDuration(
-  duration1: number,
-  duration2: number,
-  combinedDuration: number,
-  toleranceSeconds?: number
-): { expectedTotal: number; combinedDuration: number; diffSeconds: number; toleranceSeconds: number } {
-  if (!Number.isFinite(duration1) || duration1 <= 0) {
-    throw new Error(`Duração inválida para o episódio 1: ${duration1}`);
-  }
-  if (!Number.isFinite(duration2) || duration2 <= 0) {
-    throw new Error(`Duração inválida para o episódio 2: ${duration2}`);
-  }
-  if (!Number.isFinite(combinedDuration) || combinedDuration <= 0) {
-    throw new Error(`Duração inválida para o vídeo concatenado: ${combinedDuration}`);
-  }
-
-  const expectedTotal = Number((duration1 + duration2).toFixed(6));
-  const effectiveTolerance = computeDurationToleranceSeconds(expectedTotal, toleranceSeconds);
-  const diffSeconds = Math.abs(combinedDuration - expectedTotal);
-
-  if (diffSeconds > effectiveTolerance) {
-    throw new Error(
-      `Divergência significativa na duração concatenada: esperado ${expectedTotal}s (${duration1}s + ${duration2}s), obtido ${combinedDuration}s (diferença ${diffSeconds.toFixed(3)}s > tolerância ${effectiveTolerance.toFixed(3)}s).`
-    );
-  }
-
-  return {
-    expectedTotal,
-    combinedDuration,
-    diffSeconds,
-    toleranceSeconds: effectiveTolerance,
-  };
-}
-
-export function computeMuxEpisodeClipIntervals(
-  duration1: number,
-  duration2: number,
-  assetDuration?: number,
-  toleranceSeconds?: number
-): MuxEpisodeClipIntervals {
-  if (!Number.isFinite(duration1) || duration1 <= 0) {
-    throw new Error(`Duração inválida para o episódio 1 ao calcular intervalos: ${duration1}`);
-  }
-  if (!Number.isFinite(duration2) || duration2 <= 0) {
-    throw new Error(`Duração inválida para o episódio 2 ao calcular intervalos: ${duration2}`);
-  }
-
-  const episode1Start = 0;
-  const episode1End = duration1;
-  const episode2Start = duration1;
-  const episode2End = Number((duration1 + duration2).toFixed(6));
-
-  if (!(episode1End > episode1Start)) {
-    throw new Error(`Intervalo inválido para o episódio 1: [${episode1Start}, ${episode1End}]`);
-  }
-  if (!(episode2End > episode2Start)) {
-    throw new Error(`Intervalo inválido para o episódio 2: [${episode2Start}, ${episode2End}]`);
-  }
-  if (episode2Start !== episode1End) {
-    throw new Error(`Inconsistência de fronteira entre episódios: ep1End=${episode1End}, ep2Start=${episode2Start}`);
-  }
-
-  if (assetDuration !== undefined) {
-    if (!Number.isFinite(assetDuration) || assetDuration <= 0) {
-      throw new Error(`Duração real do asset inválida ao validar intervalos: ${assetDuration}`);
-    }
-    const effectiveTolerance = computeDurationToleranceSeconds(episode2End, toleranceSeconds);
-    if (episode2End - assetDuration > effectiveTolerance) {
-      throw new Error(
-        `Intervalo do episódio 2 (${episode2End}s) ultrapassa a duração real do asset (${assetDuration}s) além da tolerância (${effectiveTolerance.toFixed(3)}s).`
-      );
-    }
-    if (Math.abs(assetDuration - episode2End) > effectiveTolerance) {
-      throw new Error(
-        `Duração real do asset (${assetDuration}s) diverge da soma esperada dos episódios (${episode2End}s) além da tolerância (${effectiveTolerance.toFixed(3)}s).`
-      );
-    }
-  }
-
-  return {
-    duration1,
-    duration2,
-    totalDuration: episode2End,
-    episode1Start,
-    episode1End,
-    episode2Start,
-    episode2End,
-  };
-}
-
-export function buildMuxHlsUrl(playbackId: string, startTime: number, endTime: number): string {
-  if (typeof playbackId !== 'string') {
-    throw new Error('Playback ID do Mux inválido (não é string).');
-  }
-  const cleanId = playbackId.trim();
-  if (!cleanId || !/^[A-Za-z0-9_-]+$/.test(cleanId)) {
-    throw new Error(`Playback ID do Mux vazio ou inválido: "${playbackId}"`);
-  }
-
-  if (typeof startTime !== 'number' || !Number.isFinite(startTime)) {
-    throw new Error(`asset_start_time inválido (não numérico/finito): ${String(startTime)}`);
-  }
-  if (typeof endTime !== 'number' || !Number.isFinite(endTime)) {
-    throw new Error(`asset_end_time inválido (não numérico/finito): ${String(endTime)}`);
-  }
-  if (startTime < 0) {
-    throw new Error(`asset_start_time não pode ser negativo: ${startTime}`);
-  }
-  if (endTime <= 0) {
-    throw new Error(`asset_end_time deve ser maior que zero: ${endTime}`);
-  }
-  if (endTime <= startTime) {
-    throw new Error(
-      `Intervalo inválido para Instant Clipping Mux: asset_end_time (${endTime}) deve ser maior que asset_start_time (${startTime}).`
-    );
-  }
-
-  return `https://stream.mux.com/${cleanId}.m3u8?asset_start_time=${startTime}&asset_end_time=${endTime}`;
-}
-
-export function buildValidatedMuxMirrorClips(params: {
-  playbackId: string;
-  assetStatus: string;
-  duration1: number;
-  duration2: number;
-  combinedDuration: number;
-  assetDuration?: number;
-  toleranceSeconds?: number;
-}): ValidatedMuxMirrorClips {
-  if (params.assetStatus !== 'ready') {
-    throw new Error(`Asset Mux não está pronto para publicação (status="${params.assetStatus}").`);
-  }
-
-  validateConcatenatedDuration(params.duration1, params.duration2, params.combinedDuration, params.toleranceSeconds);
-
-  const referenceAssetDuration = params.assetDuration ?? params.combinedDuration;
-  const intervals = computeMuxEpisodeClipIntervals(
-    params.duration1,
-    params.duration2,
-    referenceAssetDuration,
-    params.toleranceSeconds
-  );
-
-  const hls1 = buildMuxHlsUrl(params.playbackId, intervals.episode1Start, intervals.episode1End);
-  const hls2 = buildMuxHlsUrl(params.playbackId, intervals.episode2Start, intervals.episode2End);
-
-  if (hls1 === hls2) {
-    throw new Error('Falha de validação: os dois episódios geraram exatamente o mesmo link HLS.');
-  }
-
-  return { intervals, hls1, hls2 };
+  requireAssetDuration?: boolean;
 }
 
 export async function commitMuxMirrorCompletion(
@@ -469,6 +389,7 @@ export async function commitMuxMirrorCompletion(
     combinedDuration,
     assetDuration,
     toleranceSeconds,
+    requireAssetDuration = true,
   } = options;
 
   if (!muxAssetId || !muxAssetId.trim()) {
@@ -489,22 +410,51 @@ export async function commitMuxMirrorCompletion(
     toleranceSeconds,
   });
 
+  if (
+    requireAssetDuration &&
+    (typeof assetDuration !== 'number' || !Number.isFinite(assetDuration) || assetDuration <= 0)
+  ) {
+    throw new Error(`Duração real do asset Mux ausente ou inválida ao concluir espelhamento: ${String(assetDuration)}`);
+  }
+
   const { intervals, hls1, hls2 } = validated;
 
   const txResults = await sql.transaction((sqlTx: any) => [
     sqlTx`
       INSERT INTO public.mux_assets (mux_asset_id, mux_playback_id, status, duration_seconds)
-      SELECT ${muxAssetId}, ${playbackId}, 'ready', ${intervals.totalDuration}
+      SELECT ${muxAssetId}, ${playbackId}, 'ready', ${assetDuration ?? intervals.totalDuration}
       WHERE EXISTS (
-        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+        SELECT 1
+        FROM public.mux_mirror_jobs cur
+        WHERE cur.id = ${jobId}
+          AND cur.worker_lease_token = ${leaseToken}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs newer
+            WHERE newer.id <> cur.id
+              AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+              AND newer.created_at > cur.created_at
+              AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+          )
       )
-      ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', duration_seconds = ${intervals.totalDuration}, updated_at = now()
+      ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', mux_playback_id = ${playbackId}, duration_seconds = ${assetDuration ?? intervals.totalDuration}, updated_at = now()
     `,
     sqlTx`
       INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
       SELECT ${muxAssetId}, ${episodeId1}, ${intervals.episode1Start}, ${intervals.episode1End}
       WHERE EXISTS (
-        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+        SELECT 1
+        FROM public.mux_mirror_jobs cur
+        WHERE cur.id = ${jobId}
+          AND cur.worker_lease_token = ${leaseToken}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs newer
+            WHERE newer.id <> cur.id
+              AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+              AND newer.created_at > cur.created_at
+              AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+          )
       )
       ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${intervals.episode1Start}, clip_end_seconds = ${intervals.episode1End}
     `,
@@ -512,7 +462,18 @@ export async function commitMuxMirrorCompletion(
       INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
       SELECT ${muxAssetId}, ${episodeId2}, ${intervals.episode2Start}, ${intervals.episode2End}
       WHERE EXISTS (
-        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+        SELECT 1
+        FROM public.mux_mirror_jobs cur
+        WHERE cur.id = ${jobId}
+          AND cur.worker_lease_token = ${leaseToken}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs newer
+            WHERE newer.id <> cur.id
+              AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+              AND newer.created_at > cur.created_at
+              AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+          )
       )
       ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${intervals.episode2Start}, clip_end_seconds = ${intervals.episode2End}
     `,
@@ -521,7 +482,18 @@ export async function commitMuxMirrorCompletion(
       SET video_url = ${hls1}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
       WHERE id = ${episodeId1}
         AND EXISTS (
-          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+          SELECT 1
+          FROM public.mux_mirror_jobs cur
+          WHERE cur.id = ${jobId}
+            AND cur.worker_lease_token = ${leaseToken}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.mux_mirror_jobs newer
+              WHERE newer.id <> cur.id
+                AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+                AND newer.created_at > cur.created_at
+                AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+            )
         )
     `,
     sqlTx`
@@ -529,7 +501,18 @@ export async function commitMuxMirrorCompletion(
       SET video_url = ${hls2}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
       WHERE id = ${episodeId2}
         AND EXISTS (
-          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+          SELECT 1
+          FROM public.mux_mirror_jobs cur
+          WHERE cur.id = ${jobId}
+            AND cur.worker_lease_token = ${leaseToken}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.mux_mirror_jobs newer
+              WHERE newer.id <> cur.id
+                AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+                AND newer.created_at > cur.created_at
+                AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+            )
         )
     `,
     sqlTx`
@@ -540,19 +523,494 @@ export async function commitMuxMirrorCompletion(
           video_2_duration = ${intervals.duration2},
           mux_asset_id = ${muxAssetId},
           mux_playback_id = ${playbackId},
-          completed_at = now(),
+          error_message = NULL,
+          completed_at = COALESCE(completed_at, now()),
           updated_at = now()
-      WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+      WHERE id = ${jobId}
+        AND worker_lease_token = ${leaseToken}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.mux_mirror_jobs newer
+          WHERE newer.id <> ${jobId}
+            AND (newer.episode_id_1 IN (${episodeId1}, ${episodeId2}) OR newer.episode_id_2 IN (${episodeId1}, ${episodeId2}))
+            AND newer.created_at > mux_mirror_jobs.created_at
+            AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+        )
       RETURNING id
     `,
   ]);
 
   const compRes = txResults[5];
   if (!Array.isArray(compRes) || compRes.length === 0) {
-    throw new MuxFencingTokenError('Fencing token violation ao concluir job.');
+    throw new MuxFencingTokenError(
+      'Fencing token violation ou job mais recente já existente ao concluir espelhamento.'
+    );
   }
 
   return validated;
+}
+
+export interface RecoverExistingMuxAssetOptions {
+  sql: any;
+  playbackId?: string;
+  jobId?: string;
+  dryRun?: boolean;
+  toleranceSeconds?: number;
+  getAssetByPlaybackIdFn?: (playbackId: string) => Promise<MuxAssetStatusResponse>;
+  getAssetStatusFn?: (assetId: string) => Promise<MuxAssetStatusResponse>;
+  probeSourceDurationFn?: (sourceUrl: string) => Promise<number>;
+}
+
+export interface RecoverExistingMuxAssetResult {
+  ok: boolean;
+  persisted: boolean;
+  dryRun: boolean;
+  jobId?: string;
+  muxAssetId?: string;
+  playbackId?: string;
+  assetStatus?: string;
+  assetDuration?: number;
+  duration1?: number;
+  duration2?: number;
+  hls1?: string;
+  hls2?: string;
+  intervals?: MuxEpisodeClipIntervals;
+  durationSource?: 'job_durations' | 'mux_asset_episodes' | 'source_probe';
+  missingData?: string[];
+  error?: string;
+}
+
+export async function recoverExistingMuxAssetMirror(
+  options: RecoverExistingMuxAssetOptions
+): Promise<RecoverExistingMuxAssetResult> {
+  const {
+    sql,
+    playbackId: inputPlaybackId,
+    jobId: inputJobId,
+    dryRun = false,
+    toleranceSeconds,
+    getAssetByPlaybackIdFn = getMuxAssetByPlaybackId,
+    getAssetStatusFn = checkMuxAssetStatus,
+    probeSourceDurationFn,
+  } = options;
+
+  const cleanPlaybackId = typeof inputPlaybackId === 'string' ? inputPlaybackId.trim() : '';
+  const cleanJobId = typeof inputJobId === 'string' ? inputJobId.trim() : '';
+
+  if (!cleanPlaybackId && !cleanJobId) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      missingData: ['playbackId ou jobId'],
+      error: 'Informe playbackId ou jobId para recuperar o asset existente.',
+    };
+  }
+
+  // 1. Buscar job correspondente no Neon sem criar/modificar nenhum asset
+  const jobRows = cleanJobId
+    ? await sql`
+        SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+               worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
+        FROM public.mux_mirror_jobs
+        WHERE id = ${cleanJobId}
+        LIMIT 1
+      `
+    : await sql`
+        SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+               worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
+        FROM public.mux_mirror_jobs
+        WHERE mux_playback_id = ${cleanPlaybackId}
+        ORDER BY created_at DESC
+        LIMIT 1
+      `;
+
+  const job = Array.isArray(jobRows) && jobRows.length > 0 ? (jobRows[0] as any) : null;
+  if (!job) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      playbackId: cleanPlaybackId || undefined,
+      missingData: ['registro correspondente em public.mux_mirror_jobs'],
+      error: `Nenhum job encontrado em public.mux_mirror_jobs para ${cleanJobId ? `jobId=${cleanJobId}` : `playbackId=${cleanPlaybackId}`}.`,
+    };
+  }
+
+  const effectivePlaybackId =
+    cleanPlaybackId || (typeof job.mux_playback_id === 'string' ? job.mux_playback_id.trim() : '');
+  const existingAssetId = typeof job.mux_asset_id === 'string' ? job.mux_asset_id.trim() : '';
+
+  // 2. Consultar estado real do asset no Mux (sem criar/apagar/substituir/re-enviar)
+  const assetInfo = existingAssetId
+    ? await getAssetStatusFn(existingAssetId)
+    : effectivePlaybackId
+      ? await getAssetByPlaybackIdFn(effectivePlaybackId)
+      : { ok: false, error: 'Nem mux_asset_id nem mux_playback_id disponíveis no job.' };
+
+  if (!assetInfo.ok || !assetInfo.assetId) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      playbackId: effectivePlaybackId || undefined,
+      missingData: ['resposta válida da API Mux para o asset existente'],
+      error: assetInfo.error || 'Não foi possível localizar o asset existente na API do Mux.',
+    };
+  }
+
+  const resolvedPlaybackId = assetInfo.playbackId || effectivePlaybackId;
+  if (!resolvedPlaybackId) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      assetStatus: assetInfo.status,
+      missingData: ['playback_id público no asset Mux'],
+      error: 'Asset Mux localizado, mas sem Playback ID disponível.',
+    };
+  }
+
+  if (assetInfo.status !== 'ready') {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      missingData: [`asset Mux em estado ready (atual=${String(assetInfo.status)})`],
+      error: `Asset Mux (${assetInfo.assetId}) não está pronto (status="${String(assetInfo.status)}").`,
+    };
+  }
+
+  const assetDuration = parseStrictPositiveDuration(assetInfo.duration, 'mux_asset.duration');
+  if (assetDuration === null) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      missingData: ['duração real positiva do asset na API Mux'],
+      error: `Asset Mux (${assetInfo.assetId}) retornou duração inválida: ${String(assetInfo.duration)}.`,
+    };
+  }
+
+  // 3. Obter durações reais dos dois episódios (1º job, 2º mux_asset_episodes, 3º probe nas URLs originais)
+  let duration1 = parseStrictPositiveDuration(job.video_1_duration, 'video_1_duration');
+  let duration2 = parseStrictPositiveDuration(job.video_2_duration, 'video_2_duration');
+  let durationSource: 'job_durations' | 'mux_asset_episodes' | 'source_probe' | undefined =
+    duration1 !== null && duration2 !== null ? 'job_durations' : undefined;
+
+  if (duration1 === null || duration2 === null) {
+    const clipRows = await sql`
+      SELECT player_episode_id, clip_start_seconds, clip_end_seconds
+      FROM public.mux_asset_episodes
+      WHERE mux_asset_id = ${assetInfo.assetId}
+    `;
+    if (Array.isArray(clipRows)) {
+      const c1 = clipRows.find((r: any) => String(r.player_episode_id) === String(job.episode_id_1));
+      const c2 = clipRows.find((r: any) => String(r.player_episode_id) === String(job.episode_id_2));
+      if (c1 && c2) {
+        const s1 = Number(c1.clip_start_seconds);
+        const e1 = Number(c1.clip_end_seconds);
+        const s2 = Number(c2.clip_start_seconds);
+        const e2 = Number(c2.clip_end_seconds);
+        if (
+          Number.isFinite(s1) &&
+          Number.isFinite(e1) &&
+          Number.isFinite(s2) &&
+          Number.isFinite(e2) &&
+          s1 === 0 &&
+          e1 > 0 &&
+          s2 === e1 &&
+          e2 > s2
+        ) {
+          duration1 = e1;
+          duration2 = Number((e2 - s2).toFixed(6));
+          durationSource = 'mux_asset_episodes';
+        }
+      }
+    }
+  }
+
+  if ((duration1 === null || duration2 === null) && probeSourceDurationFn) {
+    const u1 = typeof job.source_url_1 === 'string' ? job.source_url_1.trim() : '';
+    const u2 = typeof job.source_url_2 === 'string' ? job.source_url_2.trim() : '';
+    const missingUrls: string[] = [];
+    if (!u1) missingUrls.push('source_url_1');
+    if (!u2) missingUrls.push('source_url_2');
+
+    if (missingUrls.length > 0) {
+      return {
+        ok: false,
+        persisted: false,
+        dryRun,
+        jobId: String(job.id),
+        muxAssetId: assetInfo.assetId,
+        playbackId: resolvedPlaybackId,
+        assetStatus: assetInfo.status,
+        assetDuration,
+        missingData: missingUrls,
+        error: `Dados insuficientes para recuperar intervalos com segurança: ausente(s) ${missingUrls.join(', ')}.`,
+      };
+    }
+
+    assertSafeExternalUrl(u1);
+    assertSafeExternalUrl(u2);
+
+    const probed1 = duration1 ?? (await probeSourceDurationFn(u1));
+    const probed2 = duration2 ?? (await probeSourceDurationFn(u2));
+    duration1 = parseStrictPositiveDuration(probed1, 'probed_duration_1');
+    duration2 = parseStrictPositiveDuration(probed2, 'probed_duration_2');
+    if (duration1 !== null && duration2 !== null) {
+      durationSource = 'source_probe';
+    }
+  }
+
+  const missingData: string[] = [];
+  if (duration1 === null) missingData.push('duration1 (duração real do episódio 1)');
+  if (duration2 === null) missingData.push('duration2 (duração real do episódio 2)');
+
+  if (missingData.length > 0 || duration1 === null || duration2 === null) {
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      assetDuration,
+      missingData,
+      error: `Não há metadados suficientes para reconstruir os dois intervalos com segurança (faltando: ${missingData.join(', ')}).`,
+    };
+  }
+
+  // 4. Validar compatibilidade com assetDuration e gerar os dois links distintos
+  let validated: ValidatedMuxMirrorClips;
+  try {
+    validated = buildValidatedMuxMirrorClips({
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      duration1,
+      duration2,
+      combinedDuration: Number((duration1 + duration2).toFixed(6)),
+      assetDuration,
+      toleranceSeconds,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      persisted: false,
+      dryRun,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      assetDuration,
+      duration1,
+      duration2,
+      durationSource,
+      missingData: ['compatibilidade entre durações dos episódios e duração real do asset Mux'],
+      error: msg,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      persisted: false,
+      dryRun: true,
+      jobId: String(job.id),
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      assetDuration,
+      duration1: validated.intervals.duration1,
+      duration2: validated.intervals.duration2,
+      hls1: validated.hls1,
+      hls2: validated.hls2,
+      intervals: validated.intervals,
+      durationSource,
+    };
+  }
+
+  // 5. Persistência atômica (protegida contra sobrescrita por job mais recente)
+  const recoveryLeaseToken =
+    typeof job.worker_lease_token === 'string' && job.worker_lease_token.trim()
+      ? job.worker_lease_token.trim()
+      : null;
+  const ep1Id = String(job.episode_id_1);
+  const ep2Id = String(job.episode_id_2);
+
+  if (recoveryLeaseToken) {
+    await commitMuxMirrorCompletion({
+      sql,
+      jobId: String(job.id),
+      episodeId1: ep1Id,
+      episodeId2: ep2Id,
+      leaseToken: recoveryLeaseToken,
+      muxAssetId: assetInfo.assetId,
+      playbackId: resolvedPlaybackId,
+      assetStatus: assetInfo.status,
+      duration1: validated.intervals.duration1,
+      duration2: validated.intervals.duration2,
+      combinedDuration: validated.intervals.totalDuration,
+      assetDuration,
+      toleranceSeconds,
+    });
+  } else {
+    const txResults = await sql.transaction((sqlTx: any) => [
+      sqlTx`
+        INSERT INTO public.mux_assets (mux_asset_id, mux_playback_id, status, duration_seconds)
+        SELECT ${assetInfo.assetId}, ${resolvedPlaybackId}, 'ready', ${assetDuration}
+        WHERE EXISTS (
+          SELECT 1
+          FROM public.mux_mirror_jobs cur
+          WHERE cur.id = ${String(job.id)}
+            AND cur.worker_lease_token IS NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.mux_mirror_jobs newer
+              WHERE newer.id <> cur.id
+                AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+                AND newer.created_at > cur.created_at
+                AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+            )
+        )
+        ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', mux_playback_id = ${resolvedPlaybackId}, duration_seconds = ${assetDuration}, updated_at = now()
+      `,
+      sqlTx`
+        INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
+        SELECT ${assetInfo.assetId}, ${ep1Id}, ${validated.intervals.episode1Start}, ${validated.intervals.episode1End}
+        WHERE EXISTS (
+          SELECT 1
+          FROM public.mux_mirror_jobs cur
+          WHERE cur.id = ${String(job.id)}
+            AND cur.worker_lease_token IS NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.mux_mirror_jobs newer
+              WHERE newer.id <> cur.id
+                AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+                AND newer.created_at > cur.created_at
+                AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+            )
+        )
+        ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${validated.intervals.episode1Start}, clip_end_seconds = ${validated.intervals.episode1End}
+      `,
+      sqlTx`
+        INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
+        SELECT ${assetInfo.assetId}, ${ep2Id}, ${validated.intervals.episode2Start}, ${validated.intervals.episode2End}
+        WHERE EXISTS (
+          SELECT 1
+          FROM public.mux_mirror_jobs cur
+          WHERE cur.id = ${String(job.id)}
+            AND cur.worker_lease_token IS NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.mux_mirror_jobs newer
+              WHERE newer.id <> cur.id
+                AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+                AND newer.created_at > cur.created_at
+                AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+            )
+        )
+        ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${validated.intervals.episode2Start}, clip_end_seconds = ${validated.intervals.episode2End}
+      `,
+      sqlTx`
+        UPDATE public.player_episodes
+        SET video_url = ${validated.hls1}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
+        WHERE id = ${ep1Id}
+          AND EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs cur
+            WHERE cur.id = ${String(job.id)}
+              AND cur.worker_lease_token IS NULL
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.mux_mirror_jobs newer
+                WHERE newer.id <> cur.id
+                  AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+                  AND newer.created_at > cur.created_at
+                  AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+              )
+          )
+      `,
+      sqlTx`
+        UPDATE public.player_episodes
+        SET video_url = ${validated.hls2}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
+        WHERE id = ${ep2Id}
+          AND EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs cur
+            WHERE cur.id = ${String(job.id)}
+              AND cur.worker_lease_token IS NULL
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.mux_mirror_jobs newer
+                WHERE newer.id <> cur.id
+                  AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+                  AND newer.created_at > cur.created_at
+                  AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+              )
+          )
+      `,
+      sqlTx`
+        UPDATE public.mux_mirror_jobs
+        SET status = 'ready',
+            progress_percent = 100,
+            video_1_duration = ${validated.intervals.duration1},
+            video_2_duration = ${validated.intervals.duration2},
+            mux_asset_id = ${assetInfo.assetId},
+            mux_playback_id = ${resolvedPlaybackId},
+            error_message = NULL,
+            completed_at = COALESCE(completed_at, now()),
+            updated_at = now()
+        WHERE id = ${String(job.id)}
+          AND worker_lease_token IS NULL
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.mux_mirror_jobs newer
+            WHERE newer.id <> ${String(job.id)}
+              AND (newer.episode_id_1 IN (${ep1Id}, ${ep2Id}) OR newer.episode_id_2 IN (${ep1Id}, ${ep2Id}))
+              AND newer.created_at > mux_mirror_jobs.created_at
+              AND newer.status IN ('pending', 'locked', 'downloading', 'concatenating', 'uploading', 'ready')
+          )
+        RETURNING id
+      `,
+    ]);
+    const compRes = txResults[5];
+    if (!Array.isArray(compRes) || compRes.length === 0) {
+      throw new MuxFencingTokenError('Recuperação bloqueada por job mais recente ou alteração concorrente.');
+    }
+  }
+
+  return {
+    ok: true,
+    persisted: true,
+    dryRun: false,
+    jobId: String(job.id),
+    muxAssetId: assetInfo.assetId,
+    playbackId: resolvedPlaybackId,
+    assetStatus: assetInfo.status,
+    assetDuration,
+    duration1: validated.intervals.duration1,
+    duration2: validated.intervals.duration2,
+    hls1: validated.hls1,
+    hls2: validated.hls2,
+    intervals: validated.intervals,
+    durationSource,
+  };
 }
 
 /**

@@ -24,6 +24,7 @@ import {
   validateHttpUrl,
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
+import { buildValidatedMuxJobView, type MuxJobStatusView } from '@/lib/mux-clipping';
 
 export interface PlayerEpisode {
   id: string;
@@ -2401,17 +2402,60 @@ export async function updateJobStatusToFailedDb(jobId: string, errorMessage: str
   `;
 }
 
-export async function getMuxMirrorJobByIdDb(jobId: string) {
-  const sql = getSql();
+export async function getMuxMirrorJobByIdDb(
+  jobId: string,
+  sqlOverride?: any
+): Promise<MuxJobStatusView | null> {
+  const sql = sqlOverride ?? getSql();
   const rows = await sql`
     SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
            attempt_count, max_attempts, error_message, progress_percent,
+           video_1_duration, video_2_duration,
            mux_asset_id, mux_playback_id, created_at, updated_at, completed_at
     FROM public.mux_mirror_jobs
     WHERE id = ${jobId}
     LIMIT 1
   `;
-  return Array.isArray(rows) ? rows[0] ?? null : null;
+  const job = Array.isArray(rows) ? (rows[0] ?? null) : null;
+  if (!job) return null;
+
+  let assetDurationSeconds: unknown = null;
+  let clipRows: Array<{ player_episode_id: string; clip_start_seconds: unknown; clip_end_seconds: unknown }> = [];
+  if (job.mux_asset_id) {
+    const assetRows = await sql`
+      SELECT duration_seconds
+      FROM public.mux_assets
+      WHERE mux_asset_id = ${String(job.mux_asset_id)}
+      LIMIT 1
+    `;
+    if (Array.isArray(assetRows) && assetRows.length > 0) {
+      assetDurationSeconds = (assetRows[0] as any).duration_seconds;
+    }
+
+    const fetchedClips = await sql`
+      SELECT player_episode_id, clip_start_seconds, clip_end_seconds
+      FROM public.mux_asset_episodes
+      WHERE mux_asset_id = ${String(job.mux_asset_id)}
+        AND player_episode_id IN (${String(job.episode_id_1)}, ${String(job.episode_id_2)})
+    `;
+    if (Array.isArray(fetchedClips)) {
+      clipRows = fetchedClips as any[];
+    }
+  }
+
+  const fetchedEpisodes = await sql`
+    SELECT id, title, video_url
+    FROM public.player_episodes
+    WHERE id IN (${String(job.episode_id_1)}, ${String(job.episode_id_2)})
+  `;
+  const episodeRows = Array.isArray(fetchedEpisodes) ? (fetchedEpisodes as any[]) : [];
+
+  return buildValidatedMuxJobView({
+    job,
+    assetDurationSeconds,
+    clipRows,
+    episodeRows,
+  });
 }
 
 

@@ -85,6 +85,12 @@ import {
   getEpisodeCopyPosterUrl,
 } from '@/lib/episode-copy';
 import { getOptimizedImageProps } from '@/lib/image-optimization';
+import {
+  buildValidatedMuxJobView,
+  type MuxJobEpisodeClipInfo,
+  type MuxJobStatusView,
+  parseMuxHlsClipParams,
+} from '@/lib/mux-clipping';
 import { formatOpeningTimestamp, parseOpeningRange } from '@/lib/opening-skip';
 import { PLAYBACK_SOURCE_CATEGORY_LABELS } from '@/lib/playback-diagnostics';
 import type { PlaybackDiagnosticsSnapshot } from '@/lib/playback-diagnostics-store';
@@ -481,7 +487,7 @@ function AdminPage() {
   const [muxEp2Id, setMuxEp2Id] = useState('');
   const [muxUrl2, setMuxUrl2] = useState('');
   const [muxJobId, setMuxJobId] = useState<string | null>(null);
-  const [muxJobData, setMuxJobData] = useState<any | null>(null);
+  const [muxJobData, setMuxJobData] = useState<MuxJobStatusView | null>(null);
   const [muxBusy, setMuxBusy] = useState(false);
   const [muxError, setMuxError] = useState<string | null>(null);
   const [muxCopiedKey, setMuxCopiedKey] = useState<string | null>(null);
@@ -4853,69 +4859,128 @@ function AdminPage() {
                   </button>
                 </div>
 
-                {muxJobData?.status === 'ready' && muxJobData?.mux_playback_id ? (
-                  <div className="space-y-4">
-                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs sm:text-sm">
-                      Espelhamento concluído com sucesso! Os links HLS individuais foram gerados com Instant Clipping e já foram gravados nos episódios.
-                    </div>
+                {muxJobData?.status === 'ready' && muxJobData?.mux_playback_id ? (() => {
+                  const normalizedView =
+                    typeof muxJobData.intervals_valid === 'boolean'
+                      ? muxJobData
+                      : buildValidatedMuxJobView({ job: muxJobData });
 
-                    <div className="space-y-3">
-                      <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
-                        <div className="text-xs font-medium text-slate-300">Episódio 1</div>
-                        <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
-                          {`https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=0&asset_end_time=${muxJobData.video_1_duration || 0}`}
+                  const clipById = new Map<string, MuxJobEpisodeClipInfo>(
+                    normalizedView.episodes_clips.map((c) => [c.episodeId, c])
+                  );
+                  const ep1Clip =
+                    clipById.get(muxEp1Id) ?? normalizedView.episodes_clips[0] ?? null;
+                  const ep2Clip =
+                    clipById.get(muxEp2Id) ?? normalizedView.episodes_clips[1] ?? null;
+
+                  const ep1Parsed = ep1Clip ? parseMuxHlsClipParams(ep1Clip.hlsUrl) : null;
+                  const ep2Parsed = ep2Clip ? parseMuxHlsClipParams(ep2Clip.hlsUrl) : null;
+                  const hasValidDistinctClips = Boolean(
+                    normalizedView.intervals_valid &&
+                      ep1Clip &&
+                      ep2Clip &&
+                      ep1Parsed &&
+                      ep2Parsed &&
+                      ep1Clip.hlsUrl !== ep2Clip.hlsUrl &&
+                      ep1Clip.endSeconds > ep1Clip.startSeconds &&
+                      ep2Clip.endSeconds > ep2Clip.startSeconds
+                  );
+
+                  if (!hasValidDistinctClips || !ep1Clip || !ep2Clip) {
+                    return (
+                      <div className="space-y-4">
+                        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs sm:text-sm">
+                          Espelhamento não pode ser considerado concluído: os intervalos Instant Clipping não foram validados ({normalizedView.validation_error || 'durações reais dos episódios ausentes ou zeradas'}).
                         </div>
+                        <div className="flex justify-end pt-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMuxJobId(null);
+                              setMuxJobData(null);
+                              setMuxBusy(false);
+                            }}
+                            className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
+                          >
+                            Voltar
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs sm:text-sm">
+                        Espelhamento concluído com sucesso! Os links HLS individuais foram gerados com Instant Clipping e já foram gravados nos episódios.
+                      </div>
+
+                      <div className="space-y-3">
+                        <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-300">
+                            <span>{ep1Clip.title || 'Episódio 1'}</span>
+                            <span className="font-mono text-[11px] text-slate-400">
+                              {ep1Clip.startSeconds}s → {ep1Clip.endSeconds}s
+                            </span>
+                          </div>
+                          <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
+                            {ep1Clip.hlsUrl}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(ep1Clip.hlsUrl);
+                              setMuxCopiedKey('ep1');
+                              setTimeout(() => setMuxCopiedKey(null), 2000);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {muxCopiedKey === 'ep1' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                            {muxCopiedKey === 'ep1' ? 'Copiado!' : 'Copiar Link HLS (Ep 1)'}
+                          </button>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-300">
+                            <span>{ep2Clip.title || 'Episódio 2'}</span>
+                            <span className="font-mono text-[11px] text-slate-400">
+                              {ep2Clip.startSeconds}s → {ep2Clip.endSeconds}s
+                            </span>
+                          </div>
+                          <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
+                            {ep2Clip.hlsUrl}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(ep2Clip.hlsUrl);
+                              setMuxCopiedKey('ep2');
+                              setTimeout(() => setMuxCopiedKey(null), 2000);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {muxCopiedKey === 'ep2' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                            {muxCopiedKey === 'ep2' ? 'Copiado!' : 'Copiar Link HLS (Ep 2)'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-2">
                         <button
                           type="button"
                           onClick={() => {
-                            const url = `https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=0&asset_end_time=${muxJobData.video_1_duration || 0}`;
-                            void navigator.clipboard.writeText(url);
-                            setMuxCopiedKey('ep1');
-                            setTimeout(() => setMuxCopiedKey(null), 2000);
+                            setMuxModalOpen(false);
+                            setMuxJobId(null);
+                            setMuxJobData(null);
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
                         >
-                          {muxCopiedKey === 'ep1' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                          {muxCopiedKey === 'ep1' ? 'Copiado!' : 'Copiar Link HLS (Ep 1)'}
-                        </button>
-                      </div>
-
-                      <div className="p-3 rounded-xl bg-[#090B10] border border-white/10 space-y-1.5">
-                        <div className="text-xs font-medium text-slate-300">Episódio 2</div>
-                        <div className="font-mono text-xs text-slate-400 break-all bg-black/40 p-2 rounded border border-white/5">
-                          {`https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=${muxJobData.video_1_duration || 0}&asset_end_time=${Number(muxJobData.video_1_duration || 0) + Number(muxJobData.video_2_duration || 0)}`}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const url = `https://stream.mux.com/${muxJobData.mux_playback_id}.m3u8?asset_start_time=${muxJobData.video_1_duration || 0}&asset_end_time=${Number(muxJobData.video_1_duration || 0) + Number(muxJobData.video_2_duration || 0)}`;
-                            void navigator.clipboard.writeText(url);
-                            setMuxCopiedKey('ep2');
-                            setTimeout(() => setMuxCopiedKey(null), 2000);
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          {muxCopiedKey === 'ep2' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                          {muxCopiedKey === 'ep2' ? 'Copiado!' : 'Copiar Link HLS (Ep 2)'}
+                          Fechar
                         </button>
                       </div>
                     </div>
-
-                    <div className="flex justify-end pt-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMuxModalOpen(false);
-                          setMuxJobId(null);
-                          setMuxJobData(null);
-                        }}
-                        className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
-                      >
-                        Fechar
-                      </button>
-                    </div>
-                  </div>
-                ) : muxJobId && muxJobData ? (
+                  );
+                })() : muxJobId && muxJobData ? (
                   <div className="space-y-4 py-4 text-center">
                     <Loader2 className="w-8 h-8 text-violet-400 animate-spin mx-auto" />
                     <div className="space-y-1">

@@ -746,20 +746,30 @@ async function main() {
     const p1 = await probeVideo(f1);
     const p2 = await probeVideo(f2);
 
-    // 4. Concatenate and validate combined duration before uploading
-    await concatVideos(f1, f2, outF, p1, p2);
-    const combinedProbe = await probeVideo(outF);
-    const concatValidation = validateConcatenatedOutput(p1, p2, combinedProbe);
-    console.info(
-      `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
-    );
+    // 4. Concatenate and validate combined duration before uploading (pula concatenação se asset Mux já existir)
+    const existingAssetId = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';
+    let combinedDurationForCommit = Number((p1.duration + p2.duration).toFixed(6));
+
+    if (!existingAssetId) {
+      await concatVideos(f1, f2, outF, p1, p2);
+      const combinedProbe = await probeVideo(outF);
+      const concatValidation = validateConcatenatedOutput(p1, p2, combinedProbe);
+      combinedDurationForCommit = combinedProbe.duration;
+      console.info(
+        `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
+      );
+    } else {
+      console.info(
+        `[Mux Mirror] Asset Mux existente (${existingAssetId}) detectado. Pulando concatenação e reenvio.`
+      );
+    }
 
     // 5. Upload to Mux with early persistence and idempotent recovery
     await updateProgress('uploading', 50);
 
     let uploadId = job.mux_upload_id ? String(job.mux_upload_id).trim() : '';
     let uploadUrl = '';
-    let assetIdForPolling = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';
+    let assetIdForPolling = existingAssetId;
     let isFreshUpload = false;
 
     if (assetIdForPolling) {
@@ -888,9 +898,13 @@ async function main() {
     let muxAssetDuration: number | undefined = undefined;
     let maxPolls = 60;
     while (maxPolls > 0) {
-      await new Promise((r) => setTimeout(r, 5000));
       const statusRes = await checkMuxAssetStatus(assetIdForPolling);
       if (statusRes.ok && statusRes.status === 'ready' && statusRes.playbackId && statusRes.assetId) {
+        if (typeof statusRes.duration !== 'number' || !Number.isFinite(statusRes.duration) || statusRes.duration <= 0) {
+          throw new Error(
+            `Asset Mux (${statusRes.assetId}) está ready mas retornou duração inválida: ${String(statusRes.duration)}.`
+          );
+        }
         playbackId = statusRes.playbackId;
         muxAssetId = statusRes.assetId;
         muxAssetStatus = statusRes.status;
@@ -901,10 +915,13 @@ async function main() {
         throw new Error(`Mux reportou erro de processamento no asset: ${statusRes.error || 'erro desconhecido'}`);
       }
       maxPolls--;
+      if (maxPolls > 0) {
+        await new Promise((r) => setTimeout(r, 5000));
+      }
     }
 
-    if (!playbackId || !muxAssetId || muxAssetStatus !== 'ready') {
-      throw new Error('Timeout aguardando processamento do asset no Mux.');
+    if (!playbackId || !muxAssetId || muxAssetStatus !== 'ready' || !muxAssetDuration) {
+      throw new Error('Timeout ou metadados incompletos aguardando processamento do asset no Mux.');
     }
 
     // 7. Validate intervals, build HLS clip URLs and save to database transactionally
@@ -919,7 +936,7 @@ async function main() {
       assetStatus: muxAssetStatus,
       duration1: p1.duration,
       duration2: p2.duration,
-      combinedDuration: combinedProbe.duration,
+      combinedDuration: combinedDurationForCommit,
       assetDuration: muxAssetDuration,
     });
 
