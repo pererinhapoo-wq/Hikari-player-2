@@ -37,7 +37,11 @@ describe('Mux Mirror — Download, FFprobe, Concatenação e Instant Clipping', 
   it('1. downloadToFile aguarda efetivamente o evento "finish" antes de retornar', async () => {
     const dir = makeTempDir();
     const destPath = path.join(dir, 'video1.mp4');
-    const payload = Buffer.from('FAKE_MP4_PAYLOAD_1234567890');
+    const payload = Buffer.concat([
+      Buffer.from([0, 0, 0, 24]),
+      Buffer.from('ftypisom\x00\x00\x02\x00isomiso2', 'ascii'),
+      Buffer.from('FAKE_MP4_PAYLOAD_1234567890'),
+    ]);
     let finishEmitted = false;
 
     const webStream = new ReadableStream<Uint8Array>({

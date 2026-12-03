@@ -25,7 +25,20 @@ async function main() {
 
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   if (!dbUrl) {
-    console.error('DATABASE_URL não configurada no ambiente.');
+    console.error(
+      JSON.stringify(
+        {
+          ok: false,
+          dryRun,
+          playbackId,
+          jobId: jobId ?? null,
+          missingEnv: ['DATABASE_URL'],
+          error: 'DATABASE_URL não configurada no ambiente.',
+        },
+        null,
+        2
+      )
+    );
     process.exit(1);
   }
 
@@ -42,8 +55,8 @@ async function main() {
       probeSourceDurationFn: async (sourceUrl: string) => {
         idx++;
         const tempFile = path.join(tmpDir, `source_${idx}.mp4`);
-        await downloadToFile(sourceUrl, tempFile);
-        const probe = await probeVideo(tempFile);
+        const downloadMeta = await downloadToFile(sourceUrl, tempFile);
+        const probe = await probeVideo(tempFile, { downloadMeta });
         return probe.duration;
       },
     });

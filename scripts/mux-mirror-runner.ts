@@ -44,19 +44,39 @@ export interface VideoProbeResult {
   channels: number;
 }
 
+export interface DownloadMediaMetadata {
+  sanitizedUrl: string;
+  httpStatus: number;
+  contentType: string | null;
+  expectedBytes: number | null;
+  bytesWritten: number;
+}
+
 export interface DownloadToFileOptions {
   fetchFn?: typeof fetch;
   createWriteStream?: (destPath: string) => Writable;
   timeoutMs?: number;
+  maxRedirects?: number;
+  validateMp4Signature?: boolean;
 }
 
 export interface ProbeVideoOptions {
   execFn?: (file: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
+  downloadMeta?: Partial<DownloadMediaMetadata>;
 }
 
 export interface ConcatVideosOptions {
   allowStreamCopy?: boolean;
   execFn?: (file: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
+}
+
+export interface MediaFileInspection {
+  sizeBytes: number;
+  kind: 'mp4_ftyp' | 'html' | 'json' | 'xml' | 'non_mp4';
+  hasFtyp: boolean;
+  hasMoov: boolean;
+  truncatedBox: boolean;
+  detail: string;
 }
 
 function getDb() {
@@ -67,32 +87,363 @@ function getDb() {
   return neon(url);
 }
 
+export function sanitizeUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '[url-inválida]';
+  }
+}
+
+export function validateContentTypeForMedia(contentTypeHeader: string | null): {
+  ok: boolean;
+  normalized: string | null;
+  reason?: string;
+} {
+  if (!contentTypeHeader || !contentTypeHeader.trim()) {
+    return { ok: true, normalized: null };
+  }
+  const normalized = contentTypeHeader.split(';')[0]!.trim().toLowerCase();
+  if (!normalized) {
+    return { ok: true, normalized: null };
+  }
+
+  if (
+    normalized.includes('html') ||
+    normalized.includes('xhtml') ||
+    normalized === 'application/json' ||
+    normalized.endsWith('+json') ||
+    normalized.includes('xml') ||
+    normalized.startsWith('text/') ||
+    normalized.includes('javascript')
+  ) {
+    return {
+      ok: false,
+      normalized,
+      reason: `Content-Type incompatível com vídeo (${normalized})`,
+    };
+  }
+
+  const allowed =
+    normalized.startsWith('video/') ||
+    normalized.startsWith('audio/') ||
+    normalized === 'application/octet-stream' ||
+    normalized === 'binary/octet-stream' ||
+    normalized === 'application/mp4' ||
+    normalized === 'application/mxf';
+
+  if (!allowed) {
+    return {
+      ok: false,
+      normalized,
+      reason: `Content-Type não reconhecido como mídia (${normalized})`,
+    };
+  }
+
+  return { ok: true, normalized };
+}
+
+function scanMp4TopLevelBoxes(filePath: string, sizeBytes: number): {
+  hasFtyp: boolean;
+  hasMoov: boolean;
+  truncatedBox: boolean;
+} {
+  let hasFtyp = false;
+  let hasMoov = false;
+  let truncatedBox = false;
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const headerBuf = Buffer.alloc(16);
+    let offset = 0;
+    let guard = 0;
+
+    while (offset + 8 <= sizeBytes && guard < 1024) {
+      guard++;
+      const bytesRead = fs.readSync(fd, headerBuf, 0, Math.min(16, sizeBytes - offset), offset);
+      if (bytesRead < 8) {
+        truncatedBox = true;
+        break;
+      }
+
+      const boxSize32 = headerBuf.readUInt32BE(0);
+      const boxType = headerBuf.subarray(4, 8).toString('ascii');
+
+      if (offset === 0 && boxType === 'ftyp') {
+        hasFtyp = true;
+      }
+      if (boxType === 'moov') {
+        hasMoov = true;
+      }
+
+      let effectiveSize: number;
+      if (boxSize32 === 0) {
+        effectiveSize = sizeBytes - offset;
+      } else if (boxSize32 === 1) {
+        if (bytesRead < 16) {
+          truncatedBox = true;
+          break;
+        }
+        const hi = headerBuf.readUInt32BE(8);
+        const lo = headerBuf.readUInt32BE(12);
+        effectiveSize = hi * 0x100000000 + lo;
+        if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 16) {
+          truncatedBox = true;
+          break;
+        }
+      } else if (boxSize32 < 8) {
+        truncatedBox = true;
+        break;
+      } else {
+        effectiveSize = boxSize32;
+      }
+
+      if (offset + effectiveSize > sizeBytes) {
+        truncatedBox = true;
+        break;
+      }
+
+      offset += effectiveSize;
+      if (boxSize32 === 0) break;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  return { hasFtyp, hasMoov, truncatedBox };
+}
+
+export function inspectDownloadedMediaFile(filePath: string): MediaFileInspection {
+  const stats = fs.statSync(filePath);
+  const sizeBytes = stats.size;
+
+  const sampleSize = Math.min(512, sizeBytes);
+  const head = Buffer.alloc(sampleSize);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    fs.readSync(fd, head, 0, sampleSize, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const headUtf8 = head.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  const headLower = headUtf8.toLowerCase();
+
+  if (
+    headLower.startsWith('<!doctype html') ||
+    headLower.startsWith('<html') ||
+    headLower.startsWith('<head') ||
+    headLower.startsWith('<body') ||
+    headLower.startsWith('<script') ||
+    headLower.startsWith('<title') ||
+    headLower.includes('<html') ||
+    headLower.includes('just a moment...') ||
+    headLower.includes('access denied')
+  ) {
+    return {
+      sizeBytes,
+      kind: 'html',
+      hasFtyp: false,
+      hasMoov: false,
+      truncatedBox: false,
+      detail: 'Conteúdo recebido é uma página HTML/bloqueio salva como vídeo.',
+    };
+  }
+
+  if (headLower.startsWith('<?xml') || headLower.startsWith('<error') || headLower.startsWith('<svg')) {
+    return {
+      sizeBytes,
+      kind: 'xml',
+      hasFtyp: false,
+      hasMoov: false,
+      truncatedBox: false,
+      detail: 'Conteúdo recebido é XML/erro salvo como vídeo.',
+    };
+  }
+
+  if (headUtf8.startsWith('{') || headUtf8.startsWith('[')) {
+    const looksLikeJson =
+      /^[\[{]\s*("|\d|true|false|null|\]|\})/.test(headUtf8) ||
+      headUtf8.includes('"error"') ||
+      headUtf8.includes('"message"');
+    if (looksLikeJson) {
+      return {
+        sizeBytes,
+        kind: 'json',
+        hasFtyp: false,
+        hasMoov: false,
+        truncatedBox: false,
+        detail: 'Conteúdo recebido é uma resposta JSON de erro salva como vídeo.',
+      };
+    }
+  }
+
+  const hasValidFtypHeader =
+    sizeBytes >= 12 &&
+    head.subarray(4, 8).toString('ascii') === 'ftyp' &&
+    head.readUInt32BE(0) >= 8;
+
+  if (!hasValidFtypHeader) {
+    return {
+      sizeBytes,
+      kind: 'non_mp4',
+      hasFtyp: false,
+      hasMoov: false,
+      truncatedBox: false,
+      detail: 'Assinatura MP4 "ftyp" ausente ou em posição inválida no cabeçalho do arquivo.',
+    };
+  }
+
+  const scan = scanMp4TopLevelBoxes(filePath, sizeBytes);
+  return {
+    sizeBytes,
+    kind: 'mp4_ftyp',
+    hasFtyp: scan.hasFtyp,
+    hasMoov: scan.hasMoov,
+    truncatedBox: scan.truncatedBox,
+    detail: scan.hasMoov
+      ? 'Contêiner MP4 com assinaturas ftyp e moov presentes.'
+      : scan.truncatedBox
+        ? 'Contêiner MP4 possui ftyp, mas foi truncado antes de concluir o arquivo/átomo moov.'
+        : 'Contêiner MP4 possui ftyp, mas não possui átomo moov.',
+  };
+}
+
+function formatDownloadError(params: {
+  stage: string;
+  sanitizedUrl: string;
+  httpStatus?: number | null;
+  contentType?: string | null;
+  expectedBytes?: number | null;
+  receivedBytes?: number | null;
+  reason: string;
+}): string {
+  return (
+    `Falha no download na etapa "${params.stage}": ${params.reason} ` +
+    `[url=${params.sanitizedUrl}, httpStatus=${params.httpStatus ?? 'n/a'}, ` +
+    `contentType=${params.contentType ?? 'n/a'}, expectedBytes=${params.expectedBytes ?? 'n/a'}, ` +
+    `receivedBytes=${params.receivedBytes ?? 0}]`
+  );
+}
+
 export async function downloadToFile(
   url: string,
   destPath: string,
   options: DownloadToFileOptions = {}
-): Promise<{ bytesWritten: number; expectedBytes: number | null }> {
-  const validated = assertSafeExternalUrl(url);
+): Promise<DownloadMediaMetadata> {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const res = await fetchFn(validated.toString(), {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      Accept: '*/*',
-    },
-    ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
-  });
+  const maxRedirects = Math.max(0, options.maxRedirects ?? 5);
+  const validateMp4Signature = options.validateMp4Signature !== false;
 
-  if (!res.ok || !res.body) {
-    throw new Error(`Falha ao baixar vídeo da origem (HTTP ${res.status})`);
+  let currentUrl = assertSafeExternalUrl(url).toString();
+  let sanitizedUrl = sanitizeUrlForLog(currentUrl);
+  let redirectCount = 0;
+  let res: Response;
+
+  while (true) {
+    try {
+      res = await fetchFn(currentUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          Accept: '*/*',
+        },
+        redirect: 'manual',
+        ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+      });
+    } catch (err) {
+      throw new Error(
+        formatDownloadError({
+          stage: 'http_request',
+          sanitizedUrl,
+          reason: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect',
+            sanitizedUrl,
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: `Redirecionamento HTTP ${res.status} sem cabeçalho Location.`,
+          })
+        );
+      }
+      redirectCount++;
+      if (redirectCount > maxRedirects) {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect',
+            sanitizedUrl,
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: `Limite máximo de redirecionamentos (${maxRedirects}) excedido.`,
+          })
+        );
+      }
+      const resolvedNext = new URL(location, currentUrl).toString();
+      currentUrl = assertSafeExternalUrl(resolvedNext).toString();
+      sanitizedUrl = sanitizeUrlForLog(currentUrl);
+      continue;
+    }
+
+    break;
   }
 
+  const contentTypeHeader = res.headers.get('content-type');
   const contentLengthHeader = res.headers.get('content-length');
   const contentEncoding = res.headers.get('content-encoding');
+
+  if (res.status < 200 || res.status >= 300 || !res.body) {
+    throw new Error(
+      formatDownloadError({
+        stage: 'http_status',
+        sanitizedUrl,
+        httpStatus: res.status,
+        contentType: contentTypeHeader,
+        expectedBytes: contentLengthHeader ? Number(contentLengthHeader) || null : null,
+        receivedBytes: 0,
+        reason: `Origem retornou HTTP ${res.status}.`,
+      })
+    );
+  }
+
+  const ctCheck = validateContentTypeForMedia(contentTypeHeader);
+  if (!ctCheck.ok) {
+    throw new Error(
+      formatDownloadError({
+        stage: 'content_type_validation',
+        sanitizedUrl,
+        httpStatus: res.status,
+        contentType: contentTypeHeader,
+        expectedBytes: contentLengthHeader ? Number(contentLengthHeader) || null : null,
+        receivedBytes: 0,
+        reason: ctCheck.reason || 'Content-Type inválido.',
+      })
+    );
+  }
+
   let expectedBytes: number | null = null;
   if (contentLengthHeader !== null && contentLengthHeader.trim() !== '') {
     const parsedLength = Number(contentLengthHeader);
     if (!Number.isSafeInteger(parsedLength) || parsedLength <= 0) {
-      throw new Error(`Cabeçalho Content-Length inválido ou vazio recebido no download: "${contentLengthHeader}"`);
+      throw new Error(
+        formatDownloadError({
+          stage: 'content_length_validation',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes: null,
+          receivedBytes: 0,
+          reason: `Cabeçalho Content-Length inválido ou vazio: "${contentLengthHeader}".`,
+        })
+      );
     }
     if (!contentEncoding) {
       expectedBytes = parsedLength;
@@ -110,28 +461,117 @@ export async function downloadToFile(
   });
 
   try {
-    await pipeline(nodeReadable, fileStream);
+    try {
+      await pipeline(nodeReadable, fileStream);
+    } catch (err) {
+      const partialSize = fs.existsSync(destPath) ? fs.statSync(destPath).size : 0;
+      throw new Error(
+        formatDownloadError({
+          stage: 'stream_pipeline',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: partialSize,
+          reason: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
 
     if (!writeFinished) {
-      throw new Error(`WriteStream encerrou sem confirmar evento "finish" para ${destPath}.`);
+      const partialSize = fs.existsSync(destPath) ? fs.statSync(destPath).size : 0;
+      throw new Error(
+        formatDownloadError({
+          stage: 'stream_finish',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: partialSize,
+          reason: `WriteStream encerrou sem confirmar evento "finish" para ${destPath}.`,
+        })
+      );
     }
 
     if (!fs.existsSync(destPath)) {
-      throw new Error(`Arquivo de destino não encontrado após download: ${destPath}`);
+      throw new Error(
+        formatDownloadError({
+          stage: 'file_exists_check',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: 0,
+          reason: `Arquivo de destino não encontrado após download: ${destPath}.`,
+        })
+      );
     }
 
     const stats = fs.statSync(destPath);
     if (!Number.isSafeInteger(stats.size) || stats.size <= 0) {
-      throw new Error(`Arquivo baixado está vazio (0 bytes): ${destPath}`);
+      throw new Error(
+        formatDownloadError({
+          stage: 'empty_file_check',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: stats.size,
+          reason: `Arquivo baixado está vazio (0 bytes): ${destPath}.`,
+        })
+      );
     }
 
     if (expectedBytes !== null && stats.size !== expectedBytes) {
       throw new Error(
-        `Download incompleto para ${destPath}: esperado ${expectedBytes} bytes, gravado ${stats.size} bytes.`
+        formatDownloadError({
+          stage: 'content_length_mismatch',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: stats.size,
+          reason: `Download incompleto/truncado: esperado ${expectedBytes} bytes, recebido ${stats.size} bytes.`,
+        })
       );
     }
 
-    return { bytesWritten: stats.size, expectedBytes };
+    const inspection = inspectDownloadedMediaFile(destPath);
+    if (inspection.kind === 'html' || inspection.kind === 'json' || inspection.kind === 'xml') {
+      throw new Error(
+        formatDownloadError({
+          stage: `magic_bytes_${inspection.kind}`,
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: stats.size,
+          reason: inspection.detail,
+        })
+      );
+    }
+
+    if (validateMp4Signature && !inspection.hasFtyp) {
+      throw new Error(
+        formatDownloadError({
+          stage: 'mp4_signature_validation',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes,
+          receivedBytes: stats.size,
+          reason: inspection.detail,
+        })
+      );
+    }
+
+    return {
+      sanitizedUrl,
+      httpStatus: res.status,
+      contentType: contentTypeHeader,
+      expectedBytes,
+      bytesWritten: stats.size,
+    };
   } catch (err) {
     try {
       if (fs.existsSync(destPath)) {
@@ -234,6 +674,13 @@ export async function probeVideo(
     throw new Error(`Arquivo vazio (0 bytes) não pode ser inspecionado pelo ffprobe: ${filePath}`);
   }
 
+  const preInspection = inspectDownloadedMediaFile(filePath);
+  if (preInspection.kind === 'html' || preInspection.kind === 'json' || preInspection.kind === 'xml') {
+    throw new Error(
+      `Arquivo inválido bloqueado antes do ffprobe (${preInspection.kind}): ${preInspection.detail} [${filePath}, bytes=${fileStats.size}]`
+    );
+  }
+
   const execFn = options.execFn ?? execFileAsync;
   let stdout = '';
 
@@ -256,6 +703,29 @@ export async function probeVideo(
       console.error(`[ffprobe error]${exitCode} ${filePath}: ${stderr}`);
     }
     const baseMsg = err instanceof Error ? err.message : String(err);
+
+    const isMoovError = /moov atom not found|invalid data found/i.test(`${stderr} ${baseMsg}`);
+    if (isMoovError) {
+      const postInspection = inspectDownloadedMediaFile(filePath);
+      const dm = options.downloadMeta;
+      const truncatedByLength =
+        dm?.expectedBytes !== undefined &&
+        dm?.expectedBytes !== null &&
+        fileStats.size !== dm.expectedBytes;
+      const classification =
+        postInspection.kind === 'html' || postInspection.kind === 'json' || postInspection.kind === 'xml'
+          ? `resposta ${postInspection.kind.toUpperCase()} da origem salva como MP4`
+          : truncatedByLength || postInspection.truncatedBox
+            ? 'falha de transporte / download truncado antes do átomo moov'
+            : !postInspection.hasFtyp
+              ? 'arquivo MP4 inválido (assinatura ftyp ausente)'
+              : 'arquivo MP4 da origem sem átomo moov acessível';
+
+      throw new Error(
+        `Falha ao executar ffprobe${exitCode} em "${filePath}": ${stderr || baseMsg} | Diagnóstico moov: ${classification} (${postInspection.detail}) [url=${dm?.sanitizedUrl ?? 'n/a'}, httpStatus=${dm?.httpStatus ?? 'n/a'}, contentType=${dm?.contentType ?? 'n/a'}, expectedBytes=${dm?.expectedBytes ?? 'n/a'}, receivedBytes=${fileStats.size}]`
+      );
+    }
+
     throw new Error(
       `Falha ao executar ffprobe${exitCode} em "${filePath}": ${stderr || baseMsg}`
     );
@@ -735,16 +1205,16 @@ async function main() {
   try {
     // 1. Download Video 1
     await updateProgress('downloading', 15);
-    await downloadToFile(job.source_url_1, f1);
+    const dl1 = await downloadToFile(job.source_url_1, f1);
 
     // 2. Download Video 2
     await updateProgress('downloading', 30);
-    await downloadToFile(job.source_url_2, f2);
+    const dl2 = await downloadToFile(job.source_url_2, f2);
 
     // 3. Probe videos
     await updateProgress('concatenating', 40);
-    const p1 = await probeVideo(f1);
-    const p2 = await probeVideo(f2);
+    const p1 = await probeVideo(f1, { downloadMeta: dl1 });
+    const p2 = await probeVideo(f2, { downloadMeta: dl2 });
 
     // 4. Concatenate and validate combined duration before uploading (pula concatenação se asset Mux já existir)
     const existingAssetId = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';

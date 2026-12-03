@@ -48,6 +48,7 @@ export interface MuxAssetStatusResponse {
   assetId?: string;
   playbackId?: string;
   duration?: number;
+  passthrough?: string;
   error?: string;
 }
 
@@ -261,6 +262,7 @@ export async function checkMuxAssetStatus(
         status?: string;
         id?: string;
         duration?: number;
+        passthrough?: string;
         playback_ids?: Array<{ id: string; policy: string }>;
         errors?: { type?: string; messages?: string[] };
       };
@@ -274,6 +276,7 @@ export async function checkMuxAssetStatus(
     const status = data.status ?? 'unknown';
     const playbackId = data.playback_ids?.find((p) => p.policy === 'public')?.id || data.playback_ids?.[0]?.id;
     const duration = typeof data.duration === 'number' ? data.duration : undefined;
+    const passthrough = typeof data.passthrough === 'string' && data.passthrough.trim() ? data.passthrough.trim() : undefined;
     const errorMsg = data.errors?.messages?.join('; ');
 
     return {
@@ -282,6 +285,7 @@ export async function checkMuxAssetStatus(
       assetId: data.id,
       playbackId,
       duration,
+      passthrough,
       error: errorMsg,
     };
   } catch (err) {
@@ -561,6 +565,13 @@ export interface RecoverExistingMuxAssetOptions {
   probeSourceDurationFn?: (sourceUrl: string) => Promise<number>;
 }
 
+export type RecoverDurationSource =
+  | 'neon_job_durations'
+  | 'neon_asset_episodes'
+  | 'neon_historical_job'
+  | 'neon_player_episodes'
+  | 'source_probe';
+
 export interface RecoverExistingMuxAssetResult {
   ok: boolean;
   persisted: boolean;
@@ -575,7 +586,8 @@ export interface RecoverExistingMuxAssetResult {
   hls1?: string;
   hls2?: string;
   intervals?: MuxEpisodeClipIntervals;
-  durationSource?: 'job_durations' | 'mux_asset_episodes' | 'source_probe';
+  durationSource?: RecoverDurationSource;
+  avoidedSourceDownload?: boolean;
   missingData?: string[];
   error?: string;
 }
@@ -608,7 +620,7 @@ export async function recoverExistingMuxAssetMirror(
   }
 
   // 1. Buscar job correspondente no Neon sem criar/modificar nenhum asset
-  const jobRows = cleanJobId
+  let jobRows = cleanJobId
     ? await sql`
         SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
                worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
@@ -625,12 +637,71 @@ export async function recoverExistingMuxAssetMirror(
         LIMIT 1
       `;
 
-  const job = Array.isArray(jobRows) && jobRows.length > 0 ? (jobRows[0] as any) : null;
+  let job = Array.isArray(jobRows) && jobRows.length > 0 ? (jobRows[0] as any) : null;
+  let prefetchedAssetInfo: MuxAssetStatusResponse | null = null;
+
+  // Fallback de localização caso mux_playback_id ainda não tenha sido gravado no job
+  if (!job && cleanPlaybackId) {
+    const neonAssetRows = await sql`
+      SELECT mux_asset_id
+      FROM public.mux_assets
+      WHERE mux_playback_id = ${cleanPlaybackId}
+      LIMIT 1
+    `;
+    const neonAssetId =
+      Array.isArray(neonAssetRows) && neonAssetRows[0]?.mux_asset_id
+        ? String(neonAssetRows[0].mux_asset_id).trim()
+        : '';
+
+    if (neonAssetId) {
+      jobRows = await sql`
+        SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+               worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
+        FROM public.mux_mirror_jobs
+        WHERE mux_asset_id = ${neonAssetId}
+        ORDER BY created_at DESC
+        LIMIT 1
+      `;
+      job = Array.isArray(jobRows) && jobRows.length > 0 ? (jobRows[0] as any) : null;
+    }
+
+    if (!job) {
+      prefetchedAssetInfo = await getAssetByPlaybackIdFn(cleanPlaybackId);
+      if (prefetchedAssetInfo.ok && prefetchedAssetInfo.assetId) {
+        const passthroughMatch =
+          typeof prefetchedAssetInfo.passthrough === 'string'
+            ? prefetchedAssetInfo.passthrough.match(/^hikari_job_(.+)$/)
+            : null;
+        const passthroughJobId = passthroughMatch?.[1]?.trim() || '';
+
+        jobRows = passthroughJobId
+          ? await sql`
+              SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+                     worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
+              FROM public.mux_mirror_jobs
+              WHERE mux_asset_id = ${prefetchedAssetInfo.assetId} OR id = ${passthroughJobId}
+              ORDER BY created_at DESC
+              LIMIT 1
+            `
+          : await sql`
+              SELECT id, status, episode_id_1, episode_id_2, source_url_1, source_url_2,
+                     worker_lease_token, video_1_duration, video_2_duration, mux_asset_id, mux_playback_id
+              FROM public.mux_mirror_jobs
+              WHERE mux_asset_id = ${prefetchedAssetInfo.assetId}
+              ORDER BY created_at DESC
+              LIMIT 1
+            `;
+        job = Array.isArray(jobRows) && jobRows.length > 0 ? (jobRows[0] as any) : null;
+      }
+    }
+  }
+
   if (!job) {
     return {
       ok: false,
       persisted: false,
       dryRun,
+      muxAssetId: prefetchedAssetInfo?.assetId,
       playbackId: cleanPlaybackId || undefined,
       missingData: ['registro correspondente em public.mux_mirror_jobs'],
       error: `Nenhum job encontrado em public.mux_mirror_jobs para ${cleanJobId ? `jobId=${cleanJobId}` : `playbackId=${cleanPlaybackId}`}.`,
@@ -642,11 +713,14 @@ export async function recoverExistingMuxAssetMirror(
   const existingAssetId = typeof job.mux_asset_id === 'string' ? job.mux_asset_id.trim() : '';
 
   // 2. Consultar estado real do asset no Mux (sem criar/apagar/substituir/re-enviar)
-  const assetInfo = existingAssetId
-    ? await getAssetStatusFn(existingAssetId)
-    : effectivePlaybackId
-      ? await getAssetByPlaybackIdFn(effectivePlaybackId)
-      : { ok: false, error: 'Nem mux_asset_id nem mux_playback_id disponíveis no job.' };
+  const assetInfo =
+    prefetchedAssetInfo && prefetchedAssetInfo.ok
+      ? prefetchedAssetInfo
+      : existingAssetId
+        ? await getAssetStatusFn(existingAssetId)
+        : effectivePlaybackId
+          ? await getAssetByPlaybackIdFn(effectivePlaybackId)
+          : { ok: false, error: 'Nem mux_asset_id nem mux_playback_id disponíveis no job.' };
 
   if (!assetInfo.ok || !assetInfo.assetId) {
     return {
@@ -703,11 +777,13 @@ export async function recoverExistingMuxAssetMirror(
     };
   }
 
-  // 3. Obter durações reais dos dois episódios (1º job, 2º mux_asset_episodes, 3º probe nas URLs originais)
+  // 3. Prioridade estrita para obter durações reais sem downloads desnecessários:
+  //    Prioridade 1 (Neon): video_1_duration/video_2_duration no job -> mux_asset_episodes -> histórico de jobs -> player_episodes
+  //    Prioridade 3 (Fontes originais): apenas para durações ainda ausentes após esgotar o Neon.
   let duration1 = parseStrictPositiveDuration(job.video_1_duration, 'video_1_duration');
   let duration2 = parseStrictPositiveDuration(job.video_2_duration, 'video_2_duration');
-  let durationSource: 'job_durations' | 'mux_asset_episodes' | 'source_probe' | undefined =
-    duration1 !== null && duration2 !== null ? 'job_durations' : undefined;
+  let durationSource: RecoverDurationSource | undefined =
+    duration1 !== null && duration2 !== null ? 'neon_job_durations' : undefined;
 
   if (duration1 === null || duration2 === null) {
     const clipRows = await sql`
@@ -735,8 +811,66 @@ export async function recoverExistingMuxAssetMirror(
         ) {
           duration1 = e1;
           duration2 = Number((e2 - s2).toFixed(6));
-          durationSource = 'mux_asset_episodes';
+          durationSource = 'neon_asset_episodes';
         }
+      }
+    }
+  }
+
+  if (duration1 === null || duration2 === null) {
+    const historicalRows = await sql`
+      SELECT id, video_1_duration, video_2_duration
+      FROM public.mux_mirror_jobs
+      WHERE id <> ${String(job.id)}
+        AND video_1_duration IS NOT NULL
+        AND video_2_duration IS NOT NULL
+        AND (
+          mux_asset_id = ${assetInfo.assetId}
+          OR mux_playback_id = ${resolvedPlaybackId}
+          OR (episode_id_1 = ${String(job.episode_id_1)} AND episode_id_2 = ${String(job.episode_id_2)})
+        )
+      ORDER BY created_at DESC
+      LIMIT 5
+    `;
+    if (Array.isArray(historicalRows)) {
+      for (const hist of historicalRows) {
+        if (!hist || String(hist.id) === String(job.id)) continue;
+        const hd1 = parseStrictPositiveDuration(hist.video_1_duration, 'hist_video_1_duration');
+        const hd2 = parseStrictPositiveDuration(hist.video_2_duration, 'hist_video_2_duration');
+        if (hd1 !== null && hd2 !== null) {
+          duration1 = hd1;
+          duration2 = hd2;
+          durationSource = 'neon_historical_job';
+          break;
+        }
+      }
+    }
+  }
+
+  if (duration1 === null || duration2 === null) {
+    const episodeUrlRows = await sql`
+      SELECT id, video_url
+      FROM public.player_episodes
+      WHERE id IN (${String(job.episode_id_1)}, ${String(job.episode_id_2)})
+    `;
+    if (Array.isArray(episodeUrlRows)) {
+      const ep1Row = episodeUrlRows.find((r: any) => String(r.id) === String(job.episode_id_1));
+      const ep2Row = episodeUrlRows.find((r: any) => String(r.id) === String(job.episode_id_2));
+      const p1 = ep1Row?.video_url ? parseMuxHlsClipParams(String(ep1Row.video_url)) : null;
+      const p2 = ep2Row?.video_url ? parseMuxHlsClipParams(String(ep2Row.video_url)) : null;
+      if (
+        p1 &&
+        p2 &&
+        p1.playbackId === resolvedPlaybackId &&
+        p2.playbackId === resolvedPlaybackId &&
+        p1.startTime === 0 &&
+        p1.endTime > 0 &&
+        p2.startTime === p1.endTime &&
+        p2.endTime > p2.startTime
+      ) {
+        duration1 = p1.endTime;
+        duration2 = Number((p2.endTime - p2.startTime).toFixed(6));
+        durationSource = 'neon_player_episodes';
       }
     }
   }
@@ -745,8 +879,8 @@ export async function recoverExistingMuxAssetMirror(
     const u1 = typeof job.source_url_1 === 'string' ? job.source_url_1.trim() : '';
     const u2 = typeof job.source_url_2 === 'string' ? job.source_url_2.trim() : '';
     const missingUrls: string[] = [];
-    if (!u1) missingUrls.push('source_url_1');
-    if (!u2) missingUrls.push('source_url_2');
+    if (duration1 === null && !u1) missingUrls.push('source_url_1');
+    if (duration2 === null && !u2) missingUrls.push('source_url_2');
 
     if (missingUrls.length > 0) {
       return {
@@ -763,15 +897,34 @@ export async function recoverExistingMuxAssetMirror(
       };
     }
 
-    assertSafeExternalUrl(u1);
-    assertSafeExternalUrl(u2);
-
-    const probed1 = duration1 ?? (await probeSourceDurationFn(u1));
-    const probed2 = duration2 ?? (await probeSourceDurationFn(u2));
-    duration1 = parseStrictPositiveDuration(probed1, 'probed_duration_1');
-    duration2 = parseStrictPositiveDuration(probed2, 'probed_duration_2');
-    if (duration1 !== null && duration2 !== null) {
-      durationSource = 'source_probe';
+    try {
+      if (duration1 === null) {
+        assertSafeExternalUrl(u1);
+        const probed1 = await probeSourceDurationFn(u1);
+        duration1 = parseStrictPositiveDuration(probed1, 'probed_duration_1');
+      }
+      if (duration2 === null) {
+        assertSafeExternalUrl(u2);
+        const probed2 = await probeSourceDurationFn(u2);
+        duration2 = parseStrictPositiveDuration(probed2, 'probed_duration_2');
+      }
+      if (duration1 !== null && duration2 !== null) {
+        durationSource = 'source_probe';
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        persisted: false,
+        dryRun,
+        jobId: String(job.id),
+        muxAssetId: assetInfo.assetId,
+        playbackId: resolvedPlaybackId,
+        assetStatus: assetInfo.status,
+        assetDuration,
+        missingData: ['probe de mídia válido das fontes originais'],
+        error: msg,
+      };
     }
   }
 
@@ -793,6 +946,8 @@ export async function recoverExistingMuxAssetMirror(
       error: `Não há metadados suficientes para reconstruir os dois intervalos com segurança (faltando: ${missingData.join(', ')}).`,
     };
   }
+
+  const avoidedSourceDownload = durationSource !== 'source_probe';
 
   // 4. Validar compatibilidade com assetDuration e gerar os dois links distintos
   let validated: ValidatedMuxMirrorClips;
@@ -820,6 +975,7 @@ export async function recoverExistingMuxAssetMirror(
       duration1,
       duration2,
       durationSource,
+      avoidedSourceDownload,
       missingData: ['compatibilidade entre durações dos episódios e duração real do asset Mux'],
       error: msg,
     };
@@ -841,6 +997,7 @@ export async function recoverExistingMuxAssetMirror(
       hls2: validated.hls2,
       intervals: validated.intervals,
       durationSource,
+      avoidedSourceDownload,
     };
   }
 
@@ -1010,6 +1167,7 @@ export async function recoverExistingMuxAssetMirror(
     hls2: validated.hls2,
     intervals: validated.intervals,
     durationSource,
+    avoidedSourceDownload,
   };
 }
 
