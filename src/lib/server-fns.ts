@@ -79,6 +79,7 @@ import {
   diagnoseVideoSource,
   type SourceTestInput,
 } from '@/lib/source-diagnostics';
+import { assertValidMuxJobSourceUrl } from '@/lib/mux-source-url';
 import { assertSafeExternalUrl } from '@/lib/ssrf';
 import { resolveUpstreamReferer } from '@/lib/stream-proxy';
 import type {
@@ -1033,15 +1034,14 @@ export const adminStartMuxMirrorFn = createServerFn({ method: 'POST' })
           return { ok: false, error: 'Selecione dois episódios distintos para o espelhamento.' };
         }
 
-        const url1Check = assertSafeExternalUrl(data.sourceUrl1);
-        const url2Check = assertSafeExternalUrl(data.sourceUrl2);
-        await Promise.all([url1Check, url2Check]);
+        const validatedUrl1 = assertValidMuxJobSourceUrl(data.sourceUrl1, 'URL Original do Vídeo 1');
+        const validatedUrl2 = assertValidMuxJobSourceUrl(data.sourceUrl2, 'URL Original do Vídeo 2');
 
         const { jobId, isExisting, jobStatus } = await createMuxMirrorJobDb(
           data.episodeId1,
           data.episodeId2,
-          data.sourceUrl1,
-          data.sourceUrl2
+          validatedUrl1,
+          validatedUrl2
         );
 
         if (isExisting && ['pending', 'locked', 'downloading', 'concatenating', 'uploading'].includes(jobStatus)) {

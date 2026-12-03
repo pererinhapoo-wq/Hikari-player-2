@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { inspectMuxSourceUrl } from './mux-source-url';
 import { assertSafeExternalUrl } from './ssrf';
 import {
   buildMuxHlsUrl,
@@ -560,6 +561,8 @@ export interface RecoverExistingMuxAssetOptions {
   jobId?: string;
   dryRun?: boolean;
   toleranceSeconds?: number;
+  requireAllowedMediaHost?: boolean;
+  extraAllowedHosts?: readonly string[];
   getAssetByPlaybackIdFn?: (playbackId: string) => Promise<MuxAssetStatusResponse>;
   getAssetStatusFn?: (assetId: string) => Promise<MuxAssetStatusResponse>;
   probeSourceDurationFn?: (sourceUrl: string) => Promise<number>;
@@ -601,6 +604,8 @@ export async function recoverExistingMuxAssetMirror(
     jobId: inputJobId,
     dryRun = false,
     toleranceSeconds,
+    requireAllowedMediaHost = false,
+    extraAllowedHosts,
     getAssetByPlaybackIdFn = getMuxAssetByPlaybackId,
     getAssetStatusFn = checkMuxAssetStatus,
     probeSourceDurationFn,
@@ -875,14 +880,28 @@ export async function recoverExistingMuxAssetMirror(
     }
   }
 
-  if ((duration1 === null || duration2 === null) && probeSourceDurationFn) {
+  if (duration1 === null || duration2 === null) {
     const u1 = typeof job.source_url_1 === 'string' ? job.source_url_1.trim() : '';
     const u2 = typeof job.source_url_2 === 'string' ? job.source_url_2.trim() : '';
-    const missingUrls: string[] = [];
-    if (duration1 === null && !u1) missingUrls.push('source_url_1');
-    if (duration2 === null && !u2) missingUrls.push('source_url_2');
 
-    if (missingUrls.length > 0) {
+    const checkUrl1 =
+      duration1 === null && u1
+        ? inspectMuxSourceUrl(u1, { requireAllowedMediaHost, extraAllowedHosts })
+        : null;
+    const checkUrl2 =
+      duration2 === null && u2
+        ? inspectMuxSourceUrl(u2, { requireAllowedMediaHost, extraAllowedHosts })
+        : null;
+
+    const wrapperOrInvalidErrors: string[] = [];
+    if (checkUrl1 && !checkUrl1.ok) {
+      wrapperOrInvalidErrors.push(`source_url_1: ${checkUrl1.error}`);
+    }
+    if (checkUrl2 && !checkUrl2.ok) {
+      wrapperOrInvalidErrors.push(`source_url_2: ${checkUrl2.error}`);
+    }
+
+    if (wrapperOrInvalidErrors.length > 0) {
       return {
         ok: false,
         persisted: false,
@@ -892,39 +911,60 @@ export async function recoverExistingMuxAssetMirror(
         playbackId: resolvedPlaybackId,
         assetStatus: assetInfo.status,
         assetDuration,
-        missingData: missingUrls,
-        error: `Dados insuficientes para recuperar intervalos com segurança: ausente(s) ${missingUrls.join(', ')}.`,
+        missingData: ['fontes diretas válidas de mídia'],
+        error: `Durações ausentes no Neon e são necessárias fontes diretas válidas para prosseguir sem re-upload (${wrapperOrInvalidErrors.join(' | ')}).`,
       };
     }
 
-    try {
-      if (duration1 === null) {
-        assertSafeExternalUrl(u1);
-        const probed1 = await probeSourceDurationFn(u1);
-        duration1 = parseStrictPositiveDuration(probed1, 'probed_duration_1');
+    if (probeSourceDurationFn) {
+      const missingUrls: string[] = [];
+      if (duration1 === null && !u1) missingUrls.push('source_url_1');
+      if (duration2 === null && !u2) missingUrls.push('source_url_2');
+
+      if (missingUrls.length > 0) {
+        return {
+          ok: false,
+          persisted: false,
+          dryRun,
+          jobId: String(job.id),
+          muxAssetId: assetInfo.assetId,
+          playbackId: resolvedPlaybackId,
+          assetStatus: assetInfo.status,
+          assetDuration,
+          missingData: missingUrls,
+          error: `Dados insuficientes para recuperar intervalos com segurança: ausente(s) ${missingUrls.join(', ')}. São necessárias fontes diretas válidas.`,
+        };
       }
-      if (duration2 === null) {
-        assertSafeExternalUrl(u2);
-        const probed2 = await probeSourceDurationFn(u2);
-        duration2 = parseStrictPositiveDuration(probed2, 'probed_duration_2');
+
+      try {
+        if (duration1 === null) {
+          assertSafeExternalUrl(u1);
+          const probed1 = await probeSourceDurationFn(u1);
+          duration1 = parseStrictPositiveDuration(probed1, 'probed_duration_1');
+        }
+        if (duration2 === null) {
+          assertSafeExternalUrl(u2);
+          const probed2 = await probeSourceDurationFn(u2);
+          duration2 = parseStrictPositiveDuration(probed2, 'probed_duration_2');
+        }
+        if (duration1 !== null && duration2 !== null) {
+          durationSource = 'source_probe';
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          persisted: false,
+          dryRun,
+          jobId: String(job.id),
+          muxAssetId: assetInfo.assetId,
+          playbackId: resolvedPlaybackId,
+          assetStatus: assetInfo.status,
+          assetDuration,
+          missingData: ['probe de mídia válido das fontes originais'],
+          error: msg,
+        };
       }
-      if (duration1 !== null && duration2 !== null) {
-        durationSource = 'source_probe';
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        persisted: false,
-        dryRun,
-        jobId: String(job.id),
-        muxAssetId: assetInfo.assetId,
-        playbackId: resolvedPlaybackId,
-        assetStatus: assetInfo.status,
-        assetDuration,
-        missingData: ['probe de mídia válido das fontes originais'],
-        error: msg,
-      };
     }
   }
 

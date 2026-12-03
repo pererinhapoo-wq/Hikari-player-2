@@ -52,10 +52,13 @@ async function main() {
       playbackId: jobId ? undefined : playbackId,
       jobId,
       dryRun,
+      requireAllowedMediaHost: true,
       probeSourceDurationFn: async (sourceUrl: string) => {
         idx++;
         const tempFile = path.join(tmpDir, `source_${idx}.mp4`);
-        const downloadMeta = await downloadToFile(sourceUrl, tempFile);
+        const downloadMeta = await downloadToFile(sourceUrl, tempFile, {
+          requireAllowedMediaHost: true,
+        });
         const probe = await probeVideo(tempFile, { downloadMeta });
         return probe.duration;
       },

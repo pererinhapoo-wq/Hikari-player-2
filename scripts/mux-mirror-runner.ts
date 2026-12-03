@@ -7,6 +7,11 @@ import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
+import {
+  inspectMuxSourceUrl,
+  isAllowedMuxMediaHost,
+  isGoogleRedirectWrapperUrl,
+} from '../src/lib/mux-source-url';
 import { assertSafeExternalUrl } from '../src/lib/ssrf';
 import {
   createMuxDirectUpload,
@@ -58,6 +63,8 @@ export interface DownloadToFileOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   validateMp4Signature?: boolean;
+  requireAllowedMediaHost?: boolean;
+  extraAllowedHosts?: readonly string[];
 }
 
 export interface ProbeVideoOptions {
@@ -335,8 +342,37 @@ export async function downloadToFile(
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const maxRedirects = Math.max(0, options.maxRedirects ?? 5);
   const validateMp4Signature = options.validateMp4Signature !== false;
+  const requireAllowedMediaHost = options.requireAllowedMediaHost ?? false;
 
-  let currentUrl = assertSafeExternalUrl(url).toString();
+  const initialInspection = inspectMuxSourceUrl(url, {
+    requireAllowedMediaHost,
+    extraAllowedHosts: options.extraAllowedHosts,
+  });
+
+  if (initialInspection.isGoogleRedirectWrapper) {
+    throw new Error(
+      formatDownloadError({
+        stage: 'google_redirect_wrapper',
+        sanitizedUrl: initialInspection.sanitizedUrl,
+        reason:
+          initialInspection.error ||
+          'URL intermediária do Google (google.com/url) não pode ser baixada como arquivo de vídeo.',
+      })
+    );
+  }
+
+  if (!initialInspection.ok) {
+    throw new Error(
+      formatDownloadError({
+        stage: initialInspection.reasonCode,
+        sanitizedUrl: initialInspection.sanitizedUrl,
+        reason: initialInspection.error || 'URL de origem rejeitada na validação inicial.',
+      })
+    );
+  }
+
+  let currentUrl = assertSafeExternalUrl(initialInspection.preservedOriginalUrl).toString();
+  const initialHostname = new URL(currentUrl).hostname.toLowerCase().replace(/\.+$/, '');
   let sanitizedUrl = sanitizeUrlForLog(currentUrl);
   let redirectCount = 0;
   let res: Response;
@@ -388,7 +424,51 @@ export async function downloadToFile(
         );
       }
       const resolvedNext = new URL(location, currentUrl).toString();
-      currentUrl = assertSafeExternalUrl(resolvedNext).toString();
+      let safeNextUrl: URL;
+      try {
+        safeNextUrl = assertSafeExternalUrl(resolvedNext);
+      } catch (err) {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect_ssrf',
+            sanitizedUrl: sanitizeUrlForLog(resolvedNext),
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: err instanceof Error ? err.message : 'Redirecionamento bloqueado por validação SSRF.',
+          })
+        );
+      }
+
+      if (isGoogleRedirectWrapperUrl(safeNextUrl.toString())) {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect_google_wrapper',
+            sanitizedUrl: sanitizeUrlForLog(safeNextUrl.toString()),
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: 'Redirecionamento para wrapper google.com/url bloqueado.',
+          })
+        );
+      }
+
+      const nextHost = safeNextUrl.hostname.toLowerCase().replace(/\.+$/, '');
+      const nextHostAllowed = requireAllowedMediaHost
+        ? isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts)
+        : nextHost === initialHostname || isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts);
+
+      if (!nextHostAllowed) {
+        throw new Error(
+          formatDownloadError({
+            stage: 'http_redirect_untrusted_host',
+            sanitizedUrl: sanitizeUrlForLog(safeNextUrl.toString()),
+            httpStatus: res.status,
+            contentType: res.headers.get('content-type'),
+            reason: `Redirecionamento para domínio não confiável (${nextHost}) bloqueado.`,
+          })
+        );
+      }
+
+      currentUrl = safeNextUrl.toString();
       sanitizedUrl = sanitizeUrlForLog(currentUrl);
       continue;
     }
@@ -1205,11 +1285,11 @@ async function main() {
   try {
     // 1. Download Video 1
     await updateProgress('downloading', 15);
-    const dl1 = await downloadToFile(job.source_url_1, f1);
+    const dl1 = await downloadToFile(job.source_url_1, f1, { requireAllowedMediaHost: true });
 
     // 2. Download Video 2
     await updateProgress('downloading', 30);
-    const dl2 = await downloadToFile(job.source_url_2, f2);
+    const dl2 = await downloadToFile(job.source_url_2, f2, { requireAllowedMediaHost: true });
 
     // 3. Probe videos
     await updateProgress('concatenating', 40);

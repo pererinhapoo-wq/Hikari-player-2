@@ -25,6 +25,7 @@ import {
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
 import { buildValidatedMuxJobView, type MuxJobStatusView } from '@/lib/mux-clipping';
+import { assertValidMuxJobSourceUrl } from '@/lib/mux-source-url';
 
 export interface PlayerEpisode {
   id: string;
@@ -2336,19 +2337,36 @@ export async function createMuxMirrorJobDb(
   episodeId1: string,
   episodeId2: string,
   sourceUrl1: string,
-  sourceUrl2: string
-): Promise<{ jobId: string; isExisting: boolean; jobStatus: string }> {
-  const sql = getSql();
+  sourceUrl2: string,
+  options?: {
+    sqlOverride?: any;
+    requireAllowedMediaHost?: boolean;
+    extraAllowedHosts?: readonly string[];
+  }
+): Promise<{
+  jobId: string;
+  isExisting: boolean;
+  jobStatus: string;
+  preservedUrls: { sourceUrl1: string; sourceUrl2: string };
+}> {
   let e1 = episodeId1.trim();
   let e2 = episodeId2.trim();
-  let u1 = sourceUrl1.trim();
-  let u2 = sourceUrl2.trim();
+  let u1 = assertValidMuxJobSourceUrl(sourceUrl1, 'source_url_1', {
+    requireAllowedMediaHost: options?.requireAllowedMediaHost,
+    extraAllowedHosts: options?.extraAllowedHosts,
+  });
+  let u2 = assertValidMuxJobSourceUrl(sourceUrl2, 'source_url_2', {
+    requireAllowedMediaHost: options?.requireAllowedMediaHost,
+    extraAllowedHosts: options?.extraAllowedHosts,
+  });
 
   // Stable pair identity regardless of order
   if (e1 > e2) {
     const tmpE = e1; e1 = e2; e2 = tmpE;
     const tmpU = u1; u1 = u2; u2 = tmpU;
   }
+
+  const sql = options?.sqlOverride ?? getSql();
 
   const idempotencyKey = crypto
     .createHash('sha256')
@@ -2369,6 +2387,7 @@ export async function createMuxMirrorJobDb(
       jobId: String(activeRows[0].id),
       isExisting: true,
       jobStatus: String(activeRows[0].status),
+      preservedUrls: { sourceUrl1: u1, sourceUrl2: u2 },
     };
   }
 
@@ -2388,7 +2407,12 @@ export async function createMuxMirrorJobDb(
 
   const jobId = String((rows[0] as any).id);
   const jobStatus = String((rows[0] as any).status);
-  return { jobId, isExisting: false, jobStatus };
+  return {
+    jobId,
+    isExisting: false,
+    jobStatus,
+    preservedUrls: { sourceUrl1: u1, sourceUrl2: u2 },
+  };
 }
 
 export async function updateJobStatusToFailedDb(jobId: string, errorMessage: string): Promise<void> {
