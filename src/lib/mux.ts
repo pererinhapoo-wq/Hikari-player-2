@@ -257,11 +257,302 @@ export async function checkMuxAssetStatus(assetId: string): Promise<MuxAssetStat
   }
 }
 
+export interface MuxEpisodeClipIntervals {
+  duration1: number;
+  duration2: number;
+  totalDuration: number;
+  episode1Start: number;
+  episode1End: number;
+  episode2Start: number;
+  episode2End: number;
+}
+
+export interface ValidatedMuxMirrorClips {
+  intervals: MuxEpisodeClipIntervals;
+  hls1: string;
+  hls2: string;
+}
+
+export interface CommitMuxMirrorCompletionOptions {
+  sql: any;
+  jobId: string;
+  episodeId1: string;
+  episodeId2: string;
+  leaseToken: string;
+  muxAssetId: string;
+  playbackId: string;
+  assetStatus: string;
+  duration1: number;
+  duration2: number;
+  combinedDuration: number;
+  assetDuration?: number;
+  toleranceSeconds?: number;
+}
+
+export function computeDurationToleranceSeconds(expectedTotalDuration: number, customToleranceSeconds?: number): number {
+  if (customToleranceSeconds !== undefined) {
+    if (!Number.isFinite(customToleranceSeconds) || customToleranceSeconds < 0) {
+      throw new Error(`Tolerância de duração inválida: ${customToleranceSeconds}`);
+    }
+    return customToleranceSeconds;
+  }
+  return Math.max(2.0, Math.min(15.0, expectedTotalDuration * 0.02));
+}
+
+export function validateConcatenatedDuration(
+  duration1: number,
+  duration2: number,
+  combinedDuration: number,
+  toleranceSeconds?: number
+): { expectedTotal: number; combinedDuration: number; diffSeconds: number; toleranceSeconds: number } {
+  if (!Number.isFinite(duration1) || duration1 <= 0) {
+    throw new Error(`Duração inválida para o episódio 1: ${duration1}`);
+  }
+  if (!Number.isFinite(duration2) || duration2 <= 0) {
+    throw new Error(`Duração inválida para o episódio 2: ${duration2}`);
+  }
+  if (!Number.isFinite(combinedDuration) || combinedDuration <= 0) {
+    throw new Error(`Duração inválida para o vídeo concatenado: ${combinedDuration}`);
+  }
+
+  const expectedTotal = Number((duration1 + duration2).toFixed(6));
+  const effectiveTolerance = computeDurationToleranceSeconds(expectedTotal, toleranceSeconds);
+  const diffSeconds = Math.abs(combinedDuration - expectedTotal);
+
+  if (diffSeconds > effectiveTolerance) {
+    throw new Error(
+      `Divergência significativa na duração concatenada: esperado ${expectedTotal}s (${duration1}s + ${duration2}s), obtido ${combinedDuration}s (diferença ${diffSeconds.toFixed(3)}s > tolerância ${effectiveTolerance.toFixed(3)}s).`
+    );
+  }
+
+  return {
+    expectedTotal,
+    combinedDuration,
+    diffSeconds,
+    toleranceSeconds: effectiveTolerance,
+  };
+}
+
+export function computeMuxEpisodeClipIntervals(
+  duration1: number,
+  duration2: number,
+  assetDuration?: number,
+  toleranceSeconds?: number
+): MuxEpisodeClipIntervals {
+  if (!Number.isFinite(duration1) || duration1 <= 0) {
+    throw new Error(`Duração inválida para o episódio 1 ao calcular intervalos: ${duration1}`);
+  }
+  if (!Number.isFinite(duration2) || duration2 <= 0) {
+    throw new Error(`Duração inválida para o episódio 2 ao calcular intervalos: ${duration2}`);
+  }
+
+  const episode1Start = 0;
+  const episode1End = duration1;
+  const episode2Start = duration1;
+  const episode2End = Number((duration1 + duration2).toFixed(6));
+
+  if (!(episode1End > episode1Start)) {
+    throw new Error(`Intervalo inválido para o episódio 1: [${episode1Start}, ${episode1End}]`);
+  }
+  if (!(episode2End > episode2Start)) {
+    throw new Error(`Intervalo inválido para o episódio 2: [${episode2Start}, ${episode2End}]`);
+  }
+  if (episode2Start !== episode1End) {
+    throw new Error(`Inconsistência de fronteira entre episódios: ep1End=${episode1End}, ep2Start=${episode2Start}`);
+  }
+
+  if (assetDuration !== undefined) {
+    if (!Number.isFinite(assetDuration) || assetDuration <= 0) {
+      throw new Error(`Duração real do asset inválida ao validar intervalos: ${assetDuration}`);
+    }
+    const effectiveTolerance = computeDurationToleranceSeconds(episode2End, toleranceSeconds);
+    if (episode2End - assetDuration > effectiveTolerance) {
+      throw new Error(
+        `Intervalo do episódio 2 (${episode2End}s) ultrapassa a duração real do asset (${assetDuration}s) além da tolerância (${effectiveTolerance.toFixed(3)}s).`
+      );
+    }
+    if (Math.abs(assetDuration - episode2End) > effectiveTolerance) {
+      throw new Error(
+        `Duração real do asset (${assetDuration}s) diverge da soma esperada dos episódios (${episode2End}s) além da tolerância (${effectiveTolerance.toFixed(3)}s).`
+      );
+    }
+  }
+
+  return {
+    duration1,
+    duration2,
+    totalDuration: episode2End,
+    episode1Start,
+    episode1End,
+    episode2Start,
+    episode2End,
+  };
+}
+
 export function buildMuxHlsUrl(playbackId: string, startTime: number, endTime: number): string {
+  if (typeof playbackId !== 'string') {
+    throw new Error('Playback ID do Mux inválido (não é string).');
+  }
   const cleanId = playbackId.trim();
-  const start = Math.max(0, Number(startTime) || 0);
-  const end = Math.max(start, Number(endTime) || 0);
-  return `https://stream.mux.com/${cleanId}.m3u8?asset_start_time=${start}&asset_end_time=${end}`;
+  if (!cleanId || !/^[A-Za-z0-9_-]+$/.test(cleanId)) {
+    throw new Error(`Playback ID do Mux vazio ou inválido: "${playbackId}"`);
+  }
+
+  if (typeof startTime !== 'number' || !Number.isFinite(startTime)) {
+    throw new Error(`asset_start_time inválido (não numérico/finito): ${String(startTime)}`);
+  }
+  if (typeof endTime !== 'number' || !Number.isFinite(endTime)) {
+    throw new Error(`asset_end_time inválido (não numérico/finito): ${String(endTime)}`);
+  }
+  if (startTime < 0) {
+    throw new Error(`asset_start_time não pode ser negativo: ${startTime}`);
+  }
+  if (endTime <= 0) {
+    throw new Error(`asset_end_time deve ser maior que zero: ${endTime}`);
+  }
+  if (endTime <= startTime) {
+    throw new Error(
+      `Intervalo inválido para Instant Clipping Mux: asset_end_time (${endTime}) deve ser maior que asset_start_time (${startTime}).`
+    );
+  }
+
+  return `https://stream.mux.com/${cleanId}.m3u8?asset_start_time=${startTime}&asset_end_time=${endTime}`;
+}
+
+export function buildValidatedMuxMirrorClips(params: {
+  playbackId: string;
+  assetStatus: string;
+  duration1: number;
+  duration2: number;
+  combinedDuration: number;
+  assetDuration?: number;
+  toleranceSeconds?: number;
+}): ValidatedMuxMirrorClips {
+  if (params.assetStatus !== 'ready') {
+    throw new Error(`Asset Mux não está pronto para publicação (status="${params.assetStatus}").`);
+  }
+
+  validateConcatenatedDuration(params.duration1, params.duration2, params.combinedDuration, params.toleranceSeconds);
+
+  const referenceAssetDuration = params.assetDuration ?? params.combinedDuration;
+  const intervals = computeMuxEpisodeClipIntervals(
+    params.duration1,
+    params.duration2,
+    referenceAssetDuration,
+    params.toleranceSeconds
+  );
+
+  const hls1 = buildMuxHlsUrl(params.playbackId, intervals.episode1Start, intervals.episode1End);
+  const hls2 = buildMuxHlsUrl(params.playbackId, intervals.episode2Start, intervals.episode2End);
+
+  if (hls1 === hls2) {
+    throw new Error('Falha de validação: os dois episódios geraram exatamente o mesmo link HLS.');
+  }
+
+  return { intervals, hls1, hls2 };
+}
+
+export async function commitMuxMirrorCompletion(
+  options: CommitMuxMirrorCompletionOptions
+): Promise<ValidatedMuxMirrorClips> {
+  const {
+    sql,
+    jobId,
+    episodeId1,
+    episodeId2,
+    leaseToken,
+    muxAssetId,
+    playbackId,
+    assetStatus,
+    duration1,
+    duration2,
+    combinedDuration,
+    assetDuration,
+    toleranceSeconds,
+  } = options;
+
+  if (!muxAssetId || !muxAssetId.trim()) {
+    throw new Error('mux_asset_id ausente ao concluir espelhamento.');
+  }
+  if (!episodeId1 || !episodeId2 || episodeId1 === episodeId2) {
+    throw new Error('IDs dos dois episódios inválidos ou duplicados ao concluir espelhamento.');
+  }
+
+  // Validação completa ANTES de abrir transação ou tocar nos registros de episódios/job no Neon
+  const validated = buildValidatedMuxMirrorClips({
+    playbackId,
+    assetStatus,
+    duration1,
+    duration2,
+    combinedDuration,
+    assetDuration,
+    toleranceSeconds,
+  });
+
+  const { intervals, hls1, hls2 } = validated;
+
+  const txResults = await sql.transaction((sqlTx: any) => [
+    sqlTx`
+      INSERT INTO public.mux_assets (mux_asset_id, mux_playback_id, status, duration_seconds)
+      SELECT ${muxAssetId}, ${playbackId}, 'ready', ${intervals.totalDuration}
+      WHERE EXISTS (
+        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+      )
+      ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', duration_seconds = ${intervals.totalDuration}, updated_at = now()
+    `,
+    sqlTx`
+      INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
+      SELECT ${muxAssetId}, ${episodeId1}, ${intervals.episode1Start}, ${intervals.episode1End}
+      WHERE EXISTS (
+        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+      )
+      ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${intervals.episode1Start}, clip_end_seconds = ${intervals.episode1End}
+    `,
+    sqlTx`
+      INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
+      SELECT ${muxAssetId}, ${episodeId2}, ${intervals.episode2Start}, ${intervals.episode2End}
+      WHERE EXISTS (
+        SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+      )
+      ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${intervals.episode2Start}, clip_end_seconds = ${intervals.episode2End}
+    `,
+    sqlTx`
+      UPDATE public.player_episodes
+      SET video_url = ${hls1}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
+      WHERE id = ${episodeId1}
+        AND EXISTS (
+          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+        )
+    `,
+    sqlTx`
+      UPDATE public.player_episodes
+      SET video_url = ${hls2}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
+      WHERE id = ${episodeId2}
+        AND EXISTS (
+          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+        )
+    `,
+    sqlTx`
+      UPDATE public.mux_mirror_jobs
+      SET status = 'ready',
+          progress_percent = 100,
+          video_1_duration = ${intervals.duration1},
+          video_2_duration = ${intervals.duration2},
+          mux_asset_id = ${muxAssetId},
+          mux_playback_id = ${playbackId},
+          completed_at = now(),
+          updated_at = now()
+      WHERE id = ${jobId} AND worker_lease_token = ${leaseToken}
+      RETURNING id
+    `,
+  ]);
+
+  const compRes = txResults[5];
+  if (!Array.isArray(compRes) || compRes.length === 0) {
+    throw new MuxFencingTokenError('Fencing token violation ao concluir job.');
+  }
+
+  return validated;
 }
 
 /**

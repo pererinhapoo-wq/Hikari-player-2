@@ -3,17 +3,41 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
 import { assertSafeExternalUrl } from '../src/lib/ssrf';
 import {
   createMuxDirectUpload,
   checkMuxAssetStatus,
   checkMuxUploadStatus,
-  buildMuxHlsUrl,
   uploadToMuxResumable,
+  validateConcatenatedDuration,
+  commitMuxMirrorCompletion,
 } from '../src/lib/mux';
 
 const execFileAsync = promisify(execFile);
+
+export interface VideoProbeResult {
+  duration: number;
+  videoCodec: string;
+  audioCodec: string;
+  width: number;
+  height: number;
+  fps: number;
+  sampleRate: number;
+}
+
+export interface DownloadToFileOptions {
+  fetchFn?: typeof fetch;
+  createWriteStream?: (destPath: string) => Writable;
+  timeoutMs?: number;
+}
+
+export interface ProbeVideoOptions {
+  execFn?: (file: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
+}
 
 function getDb() {
   const url = (process.env.DATABASE_URL || '').trim();
@@ -23,71 +47,227 @@ function getDb() {
   return neon(url);
 }
 
-async function downloadToFile(url: string, destPath: string): Promise<void> {
-  const validated = await assertSafeExternalUrl(url);
-  const res = await fetch(validated.toString(), {
+export async function downloadToFile(
+  url: string,
+  destPath: string,
+  options: DownloadToFileOptions = {}
+): Promise<{ bytesWritten: number; expectedBytes: number | null }> {
+  const validated = assertSafeExternalUrl(url);
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const res = await fetchFn(validated.toString(), {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       Accept: '*/*',
     },
+    ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
   });
 
   if (!res.ok || !res.body) {
     throw new Error(`Falha ao baixar vídeo da origem (HTTP ${res.status})`);
   }
 
-  const fileStream = fs.createWriteStream(destPath);
-  const reader = res.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        fileStream.write(value);
-      }
+  const contentLengthHeader = res.headers.get('content-length');
+  const contentEncoding = res.headers.get('content-encoding');
+  let expectedBytes: number | null = null;
+  if (contentLengthHeader !== null && contentLengthHeader.trim() !== '') {
+    const parsedLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(parsedLength) || parsedLength <= 0) {
+      throw new Error(`Cabeçalho Content-Length inválido ou vazio recebido no download: "${contentLengthHeader}"`);
     }
-  } finally {
-    fileStream.end();
+    if (!contentEncoding) {
+      expectedBytes = parsedLength;
+    }
+  }
+
+  const nodeReadable = Readable.fromWeb(res.body as any);
+  const fileStream = options.createWriteStream
+    ? options.createWriteStream(destPath)
+    : fs.createWriteStream(destPath);
+
+  let writeFinished = false;
+  fileStream.once('finish', () => {
+    writeFinished = true;
+  });
+
+  try {
+    await pipeline(nodeReadable, fileStream);
+
+    if (!writeFinished) {
+      throw new Error(`WriteStream encerrou sem confirmar evento "finish" para ${destPath}.`);
+    }
+
+    if (!fs.existsSync(destPath)) {
+      throw new Error(`Arquivo de destino não encontrado após download: ${destPath}`);
+    }
+
+    const stats = fs.statSync(destPath);
+    if (!Number.isSafeInteger(stats.size) || stats.size <= 0) {
+      throw new Error(`Arquivo baixado está vazio (0 bytes): ${destPath}`);
+    }
+
+    if (expectedBytes !== null && stats.size !== expectedBytes) {
+      throw new Error(
+        `Download incompleto para ${destPath}: esperado ${expectedBytes} bytes, gravado ${stats.size} bytes.`
+      );
+    }
+
+    return { bytesWritten: stats.size, expectedBytes };
+  } catch (err) {
+    try {
+      if (fs.existsSync(destPath)) {
+        fs.unlinkSync(destPath);
+      }
+    } catch {}
+    throw err;
   }
 }
 
-async function probeVideo(filePath: string): Promise<{ duration: number; videoCodec: string; audioCodec: string; width: number; height: number; fps: number; sampleRate: number }> {
+function parseHmsDurationTag(raw: string): number | null {
+  const m = raw.trim().match(/^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/);
+  if (!m) return null;
+  const hours = Number(m[1]);
+  const minutes = Number(m[2]);
+  const seconds = Number(m[3]);
+  const total = hours * 3600 + minutes * 60 + seconds;
+  return Number.isFinite(total) ? total : null;
+}
+
+function parseStrictFfprobeDuration(raw: unknown, label: string): number | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toUpperCase() === 'N/A') {
+      return null;
+    }
+    const hms = parseHmsDurationTag(trimmed);
+    if (hms !== null) {
+      if (hms < 0) {
+        throw new Error(`Duração negativa em ${label}: "${trimmed}"`);
+      }
+      return hms;
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num < 0) {
+      throw new Error(`Duração inválida em ${label} retornada pelo ffprobe: "${trimmed}"`);
+    }
+    return num;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw new Error(`Duração numérica inválida em ${label} retornada pelo ffprobe: ${raw}`);
+    }
+    return raw;
+  }
+  throw new Error(`Tipo inesperado de duração em ${label}: ${typeof raw}`);
+}
+
+export async function probeVideo(
+  filePath: string,
+  options: ProbeVideoOptions = {}
+): Promise<VideoProbeResult> {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Arquivo não encontrado para inspeção com ffprobe: ${filePath}`);
+  }
+  const fileStats = fs.statSync(filePath);
+  if (fileStats.size <= 0) {
+    throw new Error(`Arquivo vazio (0 bytes) não pode ser inspecionado pelo ffprobe: ${filePath}`);
+  }
+
+  const execFn = options.execFn ?? execFileAsync;
+  let stdout = '';
+
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
-      '-v', 'quiet',
+    const result = await execFn('ffprobe', [
+      '-v', 'error',
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
       filePath,
     ]);
+    stdout = result.stdout ?? '';
+    if (result.stderr && result.stderr.trim()) {
+      console.warn(`[ffprobe stderr] ${filePath}: ${result.stderr.trim()}`);
+    }
+  } catch (err: any) {
+    const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+    const exitCode = err?.code !== undefined ? ` (código ${String(err.code)})` : '';
+    if (stderr) {
+      console.error(`[ffprobe error]${exitCode} ${filePath}: ${stderr}`);
+    }
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Falha ao executar ffprobe${exitCode} em "${filePath}": ${stderr || baseMsg}`
+    );
+  }
 
-    const data = JSON.parse(stdout);
-    const format = data.format || {};
-    const duration = Number(format.duration || 0);
+  let data: any;
+  try {
+    data = JSON.parse(stdout);
+  } catch (err) {
+    throw new Error(
+      `Saída JSON inválida do ffprobe para "${filePath}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
 
-    const vStream = (data.streams || []).find((s: any) => s.codec_type === 'video') || {};
-    const aStream = (data.streams || []).find((s: any) => s.codec_type === 'audio') || {};
+  const streams: any[] = Array.isArray(data?.streams) ? data.streams : [];
+  const videoStreams = streams.filter((s) => s?.codec_type === 'video');
+  const vStream = videoStreams[0];
+  if (!vStream) {
+    throw new Error(`Nenhum stream de vídeo válido encontrado pelo ffprobe em "${filePath}".`);
+  }
 
-    let fps = 24;
-    if (vStream.r_frame_rate) {
-      const parts = vStream.r_frame_rate.split('/');
-      if (parts.length === 2 && Number(parts[1]) > 0) {
-        fps = Number(parts[0]) / Number(parts[1]);
+  const aStream = streams.find((s) => s?.codec_type === 'audio') || {};
+  const format = data?.format || {};
+
+  const formatDuration = parseStrictFfprobeDuration(format.duration, 'format.duration');
+  let duration: number | null = formatDuration !== null && formatDuration > 0 ? formatDuration : null;
+
+  if (duration === null) {
+    for (const vs of videoStreams) {
+      const streamDur = parseStrictFfprobeDuration(vs?.duration, 'video_stream.duration');
+      if (streamDur !== null && streamDur > 0) {
+        duration = streamDur;
+        break;
+      }
+      const tagDur = parseStrictFfprobeDuration(
+        vs?.tags?.DURATION ?? vs?.tags?.duration,
+        'video_stream.tags.DURATION'
+      );
+      if (tagDur !== null && tagDur > 0) {
+        duration = tagDur;
+        break;
       }
     }
-
-    return {
-      duration,
-      videoCodec: vStream.codec_name || 'unknown',
-      audioCodec: aStream.codec_name || 'unknown',
-      width: Number(vStream.width || 0),
-      height: Number(vStream.height || 0),
-      fps,
-      sampleRate: Number(aStream.sample_rate || 44100),
-    };
-  } catch (err) {
-    throw new Error(`Falha ao inspecionar vídeo com ffprobe: ${err instanceof Error ? err.message : String(err)}`);
   }
+
+  if (duration === null || !Number.isFinite(duration) || duration <= 0) {
+    throw new Error(
+      `Não foi possível determinar duração válida (> 0) via ffprobe para "${filePath}" (format.duration=${String(format.duration)}, video_stream.duration=${String(vStream.duration)}).`
+    );
+  }
+
+  let fps = 24;
+  if (typeof vStream.r_frame_rate === 'string') {
+    const parts = vStream.r_frame_rate.split('/');
+    if (parts.length === 2 && Number(parts[1]) > 0) {
+      const parsedFps = Number(parts[0]) / Number(parts[1]);
+      if (Number.isFinite(parsedFps) && parsedFps > 0) {
+        fps = parsedFps;
+      }
+    }
+  }
+
+  return {
+    duration,
+    videoCodec: vStream.codec_name || 'unknown',
+    audioCodec: aStream.codec_name || 'unknown',
+    width: Number(vStream.width || 0),
+    height: Number(vStream.height || 0),
+    fps,
+    sampleRate: Number(aStream.sample_rate || 44100),
+  };
 }
 
 async function concatVideos(file1: string, file2: string, outPath: string, probe1: any, probe2: any): Promise<void> {
@@ -214,8 +394,13 @@ async function main() {
     const p1 = await probeVideo(f1);
     const p2 = await probeVideo(f2);
 
-    // 4. Concatenate
+    // 4. Concatenate and validate combined duration before uploading
     await concatVideos(f1, f2, outF, p1, p2);
+    const combinedProbe = await probeVideo(outF);
+    const concatValidation = validateConcatenatedDuration(p1.duration, p2.duration, combinedProbe.duration);
+    console.info(
+      `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
+    );
 
     // 5. Upload to Mux with early persistence and idempotent recovery
     await updateProgress('uploading', 50);
@@ -347,6 +532,8 @@ async function main() {
     await updateProgress('uploading', 80);
     let playbackId = '';
     let muxAssetId = '';
+    let muxAssetStatus = '';
+    let muxAssetDuration: number | undefined = undefined;
     let maxPolls = 60;
     while (maxPolls > 0) {
       await new Promise((r) => setTimeout(r, 5000));
@@ -354,6 +541,8 @@ async function main() {
       if (statusRes.ok && statusRes.status === 'ready' && statusRes.playbackId && statusRes.assetId) {
         playbackId = statusRes.playbackId;
         muxAssetId = statusRes.assetId;
+        muxAssetStatus = statusRes.status;
+        muxAssetDuration = statusRes.duration;
         break;
       }
       if (statusRes.status === 'errored') {
@@ -362,78 +551,29 @@ async function main() {
       maxPolls--;
     }
 
-    if (!playbackId || !muxAssetId) {
+    if (!playbackId || !muxAssetId || muxAssetStatus !== 'ready') {
       throw new Error('Timeout aguardando processamento do asset no Mux.');
     }
 
-    const dur1 = p1.duration;
-    const durTotal = dur1 + p2.duration;
-    const hls1 = buildMuxHlsUrl(playbackId, 0, dur1);
-    const hls2 = buildMuxHlsUrl(playbackId, dur1, durTotal);
+    // 7. Validate intervals, build HLS clip URLs and save to database transactionally
+    const committed = await commitMuxMirrorCompletion({
+      sql,
+      jobId: job.id,
+      episodeId1: job.episode_id_1,
+      episodeId2: job.episode_id_2,
+      leaseToken,
+      muxAssetId,
+      playbackId,
+      assetStatus: muxAssetStatus,
+      duration1: p1.duration,
+      duration2: p2.duration,
+      combinedDuration: combinedProbe.duration,
+      assetDuration: muxAssetDuration,
+    });
 
-    // 7. Save to database transactionally using Neon HTTP transaction + fencing token guards
-    const txResults = await sql.transaction((sqlTx) => [
-      sqlTx`
-        INSERT INTO public.mux_assets (mux_asset_id, mux_playback_id, status, duration_seconds)
-        SELECT ${muxAssetId}, ${playbackId}, 'ready', ${durTotal}
-        WHERE EXISTS (
-          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-        )
-        ON CONFLICT (mux_asset_id) DO UPDATE SET status = 'ready', duration_seconds = ${durTotal}, updated_at = now()
-      `,
-      sqlTx`
-        INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
-        SELECT ${muxAssetId}, ${job.episode_id_1}, 0, ${dur1}
-        WHERE EXISTS (
-          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-        )
-        ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = 0, clip_end_seconds = ${dur1}
-      `,
-      sqlTx`
-        INSERT INTO public.mux_asset_episodes (mux_asset_id, player_episode_id, clip_start_seconds, clip_end_seconds)
-        SELECT ${muxAssetId}, ${job.episode_id_2}, ${dur1}, ${durTotal}
-        WHERE EXISTS (
-          SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-        )
-        ON CONFLICT (mux_asset_id, player_episode_id) DO UPDATE SET clip_start_seconds = ${dur1}, clip_end_seconds = ${durTotal}
-      `,
-      sqlTx`
-        UPDATE public.player_episodes
-        SET video_url = ${hls1}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
-        WHERE id = ${job.episode_id_1}
-          AND EXISTS (
-            SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-          )
-      `,
-      sqlTx`
-        UPDATE public.player_episodes
-        SET video_url = ${hls2}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = now()
-        WHERE id = ${job.episode_id_2}
-          AND EXISTS (
-            SELECT 1 FROM public.mux_mirror_jobs WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-          )
-      `,
-      sqlTx`
-        UPDATE public.mux_mirror_jobs
-        SET status = 'ready',
-            progress_percent = 100,
-            video_1_duration = ${dur1},
-            video_2_duration = ${p2.duration},
-            mux_asset_id = ${muxAssetId},
-            mux_playback_id = ${playbackId},
-            completed_at = now(),
-            updated_at = now()
-        WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-        RETURNING id
-      `,
-    ]);
-
-    const compRes = txResults[5];
-    if (!Array.isArray(compRes) || compRes.length === 0) {
-      throw new Error('Fencing token violation ao concluir job.');
-    }
-
-    console.info('Mux mirror job completed successfully.');
+    console.info(
+      `Mux mirror job completed successfully. ep1=[${committed.intervals.episode1Start}, ${committed.intervals.episode1End}], ep2=[${committed.intervals.episode2Start}, ${committed.intervals.episode2End}].`
+    );
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error('Mux mirror job failed:', errorMsg);
@@ -454,7 +594,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('Fatal runner error:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error('Fatal runner error:', err);
+    process.exit(1);
+  });
+}
