@@ -21,12 +21,27 @@ const execFileAsync = promisify(execFile);
 
 export interface VideoProbeResult {
   duration: number;
+  formatDuration: number | null;
+  videoDuration: number | null;
+  audioDuration: number | null;
+  startTime: number;
+  videoStartTime: number;
+  audioStartTime: number | null;
   videoCodec: string;
   audioCodec: string;
+  hasAudio: boolean;
   width: number;
   height: number;
   fps: number;
+  rFrameRate: string;
+  avgFrameRate: string;
+  timeBase: string;
+  nbFrames: number | null;
+  pixFmt: string;
+  profile: string;
+  sampleAspectRatio: string;
   sampleRate: number;
+  channels: number;
 }
 
 export interface DownloadToFileOptions {
@@ -36,6 +51,11 @@ export interface DownloadToFileOptions {
 }
 
 export interface ProbeVideoOptions {
+  execFn?: (file: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
+}
+
+export interface ConcatVideosOptions {
+  allowStreamCopy?: boolean;
   execFn?: (file: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
 }
 
@@ -163,6 +183,45 @@ function parseStrictFfprobeDuration(raw: unknown, label: string): number | null 
   throw new Error(`Tipo inesperado de duração em ${label}: ${typeof raw}`);
 }
 
+function parseOptionalStartTime(raw: unknown, label: string): number {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toUpperCase() === 'N/A') return 0;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`start_time inválido em ${label}: "${trimmed}"`);
+    }
+    return parsed;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) {
+      throw new Error(`start_time numérico inválido em ${label}: ${raw}`);
+    }
+    return raw;
+  }
+  return 0;
+}
+
+function parseFrameRateRatio(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split('/');
+  if (parts.length !== 2) return null;
+  const num = Number(parts[0]);
+  const den = Number(parts[1]);
+  if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return null;
+  const fps = num / den;
+  return Number.isFinite(fps) && fps > 0 ? fps : null;
+}
+
+function parseOptionalPositiveInt(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed || trimmed.toUpperCase() === 'N/A') return null;
+  const num = Number(trimmed);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
 export async function probeVideo(
   filePath: string,
   options: ProbeVideoOptions = {}
@@ -218,99 +277,392 @@ export async function probeVideo(
     throw new Error(`Nenhum stream de vídeo válido encontrado pelo ffprobe em "${filePath}".`);
   }
 
-  const aStream = streams.find((s) => s?.codec_type === 'audio') || {};
+  const aStream = streams.find((s) => s?.codec_type === 'audio');
+  const hasAudio = Boolean(aStream);
   const format = data?.format || {};
 
   const formatDuration = parseStrictFfprobeDuration(format.duration, 'format.duration');
-  let duration: number | null = formatDuration !== null && formatDuration > 0 ? formatDuration : null;
 
-  if (duration === null) {
-    for (const vs of videoStreams) {
-      const streamDur = parseStrictFfprobeDuration(vs?.duration, 'video_stream.duration');
-      if (streamDur !== null && streamDur > 0) {
-        duration = streamDur;
-        break;
-      }
-      const tagDur = parseStrictFfprobeDuration(
-        vs?.tags?.DURATION ?? vs?.tags?.duration,
-        'video_stream.tags.DURATION'
-      );
-      if (tagDur !== null && tagDur > 0) {
-        duration = tagDur;
-        break;
-      }
+  let videoDuration: number | null = null;
+  for (const vs of videoStreams) {
+    const streamDur = parseStrictFfprobeDuration(vs?.duration, 'video_stream.duration');
+    if (streamDur !== null) {
+      videoDuration = streamDur;
+      break;
+    }
+    const tagDur = parseStrictFfprobeDuration(
+      vs?.tags?.DURATION ?? vs?.tags?.duration,
+      'video_stream.tags.DURATION'
+    );
+    if (tagDur !== null) {
+      videoDuration = tagDur;
+      break;
     }
   }
 
+  let audioDuration: number | null = null;
+  if (aStream) {
+    audioDuration =
+      parseStrictFfprobeDuration(aStream.duration, 'audio_stream.duration') ??
+      parseStrictFfprobeDuration(aStream?.tags?.DURATION ?? aStream?.tags?.duration, 'audio_stream.tags.DURATION');
+  }
+
+  // Nunca aceitar duração 0 quando explicitamente presente em qualquer referência principal
+  if (videoDuration === 0) {
+    throw new Error(
+      `Não foi possível determinar duração válida (> 0) via ffprobe para "${filePath}" (video_stream.duration=0).`
+    );
+  }
+  if (formatDuration === 0 && (videoDuration === null || videoDuration <= 0)) {
+    throw new Error(
+      `Não foi possível determinar duração válida (> 0) via ffprobe para "${filePath}" (format.duration=0).`
+    );
+  }
+  if (hasAudio && audioDuration === 0) {
+    throw new Error(
+      `Não foi possível determinar duração válida (> 0) do stream de áudio via ffprobe para "${filePath}" (audio_stream.duration=0).`
+    );
+  }
+
+  const effectiveFormatDuration = formatDuration !== null && formatDuration > 0 ? formatDuration : null;
+  const effectiveVideoDuration = videoDuration !== null && videoDuration > 0 ? videoDuration : null;
+
+  // Comparar duração do contêiner com a duração do stream de vídeo quando ambos existem
+  if (effectiveFormatDuration !== null && effectiveVideoDuration !== null) {
+    const maxRef = Math.max(effectiveFormatDuration, effectiveVideoDuration);
+    const allowedStreamDiff = Math.max(1.5, Math.min(10.0, maxRef * 0.05));
+    const containerVsVideoDiff = Math.abs(effectiveFormatDuration - effectiveVideoDuration);
+    if (containerVsVideoDiff > allowedStreamDiff) {
+      throw new Error(
+        `Divergência crítica entre duração do contêiner (format.duration=${effectiveFormatDuration}s) e do stream de vídeo (video_stream.duration=${effectiveVideoDuration}s) em "${filePath}" (diferença ${containerVsVideoDiff.toFixed(3)}s > ${allowedStreamDiff.toFixed(3)}s).`
+      );
+    }
+  }
+
+  const duration = effectiveVideoDuration ?? effectiveFormatDuration;
   if (duration === null || !Number.isFinite(duration) || duration <= 0) {
     throw new Error(
       `Não foi possível determinar duração válida (> 0) via ffprobe para "${filePath}" (format.duration=${String(format.duration)}, video_stream.duration=${String(vStream.duration)}).`
     );
   }
 
+  const startTime = parseOptionalStartTime(format.start_time, 'format.start_time');
+  const videoStartTime = parseOptionalStartTime(vStream.start_time, 'video_stream.start_time');
+  const audioStartTime = hasAudio ? parseOptionalStartTime(aStream.start_time, 'audio_stream.start_time') : null;
+
+  const rFrameRate = typeof vStream.r_frame_rate === 'string' && vStream.r_frame_rate.trim() ? vStream.r_frame_rate.trim() : '0/0';
+  const avgFrameRate = typeof vStream.avg_frame_rate === 'string' && vStream.avg_frame_rate.trim() ? vStream.avg_frame_rate.trim() : '0/0';
+  const rFps = parseFrameRateRatio(rFrameRate);
+  const avgFps = parseFrameRateRatio(avgFrameRate);
+
   let fps = 24;
-  if (typeof vStream.r_frame_rate === 'string') {
-    const parts = vStream.r_frame_rate.split('/');
-    if (parts.length === 2 && Number(parts[1]) > 0) {
-      const parsedFps = Number(parts[0]) / Number(parts[1]);
-      if (Number.isFinite(parsedFps) && parsedFps > 0) {
-        fps = parsedFps;
-      }
-    }
+  if (avgFps !== null && avgFps >= 1 && avgFps <= 120) {
+    fps = rFps !== null && rFps >= 1 && rFps <= 120 && Math.abs(rFps - avgFps) < 0.05 ? rFps : avgFps;
+  } else if (rFps !== null && rFps >= 1 && rFps <= 120) {
+    fps = rFps;
   }
 
-  return {
+  const timeBase = typeof vStream.time_base === 'string' && vStream.time_base.trim() ? vStream.time_base.trim() : 'unknown';
+  const nbFrames = parseOptionalPositiveInt(vStream.nb_frames);
+  const pixFmt = typeof vStream.pix_fmt === 'string' && vStream.pix_fmt.trim() ? vStream.pix_fmt.trim() : 'unknown';
+  const profile = typeof vStream.profile === 'string' && vStream.profile.trim() ? vStream.profile.trim() : 'unknown';
+  const sampleAspectRatio =
+    typeof vStream.sample_aspect_ratio === 'string' && vStream.sample_aspect_ratio.trim() && vStream.sample_aspect_ratio.trim() !== '0:1'
+      ? vStream.sample_aspect_ratio.trim()
+      : '1:1';
+
+  const parsedSampleRate = hasAudio ? Number(aStream.sample_rate || 44100) : 0;
+  const sampleRate = hasAudio && Number.isFinite(parsedSampleRate) && parsedSampleRate > 0 ? parsedSampleRate : 0;
+  const parsedChannels = hasAudio ? Number(aStream.channels || 0) : 0;
+  const channels = hasAudio && Number.isSafeInteger(parsedChannels) && parsedChannels > 0 ? parsedChannels : 0;
+
+  const result: VideoProbeResult = {
     duration,
+    formatDuration: effectiveFormatDuration,
+    videoDuration: effectiveVideoDuration,
+    audioDuration: audioDuration !== null && audioDuration > 0 ? audioDuration : null,
+    startTime,
+    videoStartTime,
+    audioStartTime,
     videoCodec: vStream.codec_name || 'unknown',
-    audioCodec: aStream.codec_name || 'unknown',
+    audioCodec: hasAudio ? aStream.codec_name || 'unknown' : 'none',
+    hasAudio,
     width: Number(vStream.width || 0),
     height: Number(vStream.height || 0),
     fps,
-    sampleRate: Number(aStream.sample_rate || 44100),
+    rFrameRate,
+    avgFrameRate,
+    timeBase,
+    nbFrames,
+    pixFmt,
+    profile,
+    sampleAspectRatio,
+    sampleRate,
+    channels,
   };
+
+  console.info(
+    `[ffprobe] ${path.basename(filePath)} | formatDur=${result.formatDuration ?? 'n/a'}s | videoDur=${result.videoDuration ?? 'n/a'}s | audioDur=${result.audioDuration ?? 'n/a'}s | start=${result.startTime}s | ${result.width}x${result.height} SAR=${result.sampleAspectRatio} pix_fmt=${result.pixFmt} profile=${result.profile} | fps=${result.fps.toFixed(3)} (r=${result.rFrameRate}, avg=${result.avgFrameRate}) tbn=${result.timeBase} frames=${result.nbFrames ?? 'n/a'} | audio=${result.hasAudio ? `${result.audioCodec} ${result.sampleRate}Hz ${result.channels}ch` : 'none'}`
+  );
+
+  return result;
 }
 
-async function concatVideos(file1: string, file2: string, outPath: string, probe1: any, probe2: any): Promise<void> {
-  const canCopy =
-    probe1.videoCodec === probe2.videoCodec &&
-    probe1.audioCodec === probe2.audioCodec &&
-    probe1.width === probe2.width &&
-    probe1.height === probe2.height;
+export function canUseSafeStreamCopy(
+  p1: VideoProbeResult,
+  p2: VideoProbeResult
+): { eligible: boolean; reasons: string[] } {
+  const reasons: string[] = [];
 
-  if (canCopy) {
-    const listPath = path.join('/tmp', `concat_${crypto.randomBytes(4).toString('hex')}.txt`);
-    fs.writeFileSync(listPath, `file '${file1}'\nfile '${file2}'\n`);
-    try {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', listPath,
-        '-c', 'copy',
-        outPath,
-      ]);
-      return;
-    } finally {
-      if (fs.existsSync(listPath)) fs.unlinkSync(listPath);
+  if (p1.videoCodec === 'unknown' || p1.videoCodec !== p2.videoCodec) {
+    reasons.push(`videoCodec incompatível (${p1.videoCodec} vs ${p2.videoCodec})`);
+  }
+  if (p1.width <= 0 || p1.height <= 0 || p1.width !== p2.width || p1.height !== p2.height) {
+    reasons.push(`resolução incompatível (${p1.width}x${p1.height} vs ${p2.width}x${p2.height})`);
+  }
+  if (p1.pixFmt === 'unknown' || p1.pixFmt !== p2.pixFmt) {
+    reasons.push(`pix_fmt incompatível (${p1.pixFmt} vs ${p2.pixFmt})`);
+  }
+  if (p1.profile === 'unknown' || p1.profile !== p2.profile) {
+    reasons.push(`profile incompatível (${p1.profile} vs ${p2.profile})`);
+  }
+  if (p1.sampleAspectRatio !== p2.sampleAspectRatio) {
+    reasons.push(`SAR incompatível (${p1.sampleAspectRatio} vs ${p2.sampleAspectRatio})`);
+  }
+  if (p1.timeBase === 'unknown' || p1.timeBase !== p2.timeBase) {
+    reasons.push(`time_base incompatível (${p1.timeBase} vs ${p2.timeBase})`);
+  }
+  if (p1.rFrameRate === '0/0' || p1.rFrameRate !== p2.rFrameRate) {
+    reasons.push(`r_frame_rate incompatível (${p1.rFrameRate} vs ${p2.rFrameRate})`);
+  }
+  if (p1.avgFrameRate === '0/0' || p1.avgFrameRate !== p2.avgFrameRate) {
+    reasons.push(`avg_frame_rate incompatível / possível VFR (${p1.avgFrameRate} vs ${p2.avgFrameRate})`);
+  }
+  if (Math.abs(p1.fps - p2.fps) > 0.001) {
+    reasons.push(`fps incompatível (${p1.fps} vs ${p2.fps})`);
+  }
+  if (Math.abs(p1.startTime) > 0.05 || Math.abs(p2.startTime) > 0.05 || Math.abs(p1.videoStartTime) > 0.05 || Math.abs(p2.videoStartTime) > 0.05) {
+    reasons.push(`start_time não-zero (f1=${p1.startTime}/${p1.videoStartTime}, f2=${p2.startTime}/${p2.videoStartTime})`);
+  }
+  if (p1.hasAudio !== p2.hasAudio) {
+    reasons.push(`presença de áudio divergente (${p1.hasAudio} vs ${p2.hasAudio})`);
+  } else if (p1.hasAudio) {
+    if (p1.audioCodec === 'unknown' || p1.audioCodec !== p2.audioCodec) {
+      reasons.push(`audioCodec incompatível (${p1.audioCodec} vs ${p2.audioCodec})`);
+    }
+    if (p1.sampleRate <= 0 || p1.sampleRate !== p2.sampleRate) {
+      reasons.push(`sample_rate incompatível (${p1.sampleRate} vs ${p2.sampleRate})`);
+    }
+    if (p1.channels <= 0 || p1.channels !== p2.channels) {
+      reasons.push(`canais incompatíveis (${p1.channels} vs ${p2.channels})`);
+    }
+    if (Math.abs(p1.audioStartTime ?? 0) > 0.05 || Math.abs(p2.audioStartTime ?? 0) > 0.05) {
+      reasons.push(`audio start_time não-zero (${p1.audioStartTime} vs ${p2.audioStartTime})`);
     }
   }
 
-  // Fallback transcoding for incompatible formats
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-i', file1,
-    '-i', file2,
-    '-filter_complex',
-    '[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[outv][outa]',
-    '-map', '[outv]',
-    '-map', '[outa]',
-    '-c:v', 'libx264',
-    '-preset', 'fast',
-    '-crf', '23',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    outPath,
-  ]);
+  return { eligible: reasons.length === 0, reasons };
+}
+
+function makeEvenDimension(val: number, fallback: number): number {
+  const base = Number.isFinite(val) && val >= 2 ? Math.round(val) : fallback;
+  return base % 2 === 0 ? base : base + 1;
+}
+
+export function buildNormalizedConcatArgs(
+  file1: string,
+  file2: string,
+  outPath: string,
+  probe1: VideoProbeResult,
+  probe2: VideoProbeResult
+): { args: string[]; targetFps: number; targetWidth: number; targetHeight: number; hasOutputAudio: boolean; targetSampleRate: number } {
+  const targetWidth = makeEvenDimension(Math.max(probe1.width, probe2.width), 1280);
+  const targetHeight = makeEvenDimension(Math.max(probe1.height, probe2.height), 720);
+
+  const rawMaxFps = Math.max(probe1.fps || 24, probe2.fps || 24);
+  const targetFps = Math.max(24, Math.min(60, Number(rawMaxFps.toFixed(3))));
+  const gopSize = Math.max(24, Math.round(targetFps * 2));
+
+  const videoFilterFor = (idx: 0 | 1, label: string) =>
+    `[${idx}:v]setpts=PTS-STARTPTS,fps=${targetFps},scale='if(gt(sar,0),max(2,trunc(iw*sar/2)*2),iw)':ih,setsar=1,scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[${label}]`;
+
+  const hasOutputAudio = probe1.hasAudio || probe2.hasAudio;
+  const targetSampleRate =
+    probe1.sampleRate === 48000 || probe2.sampleRate === 48000 ? 48000 : 44100;
+
+  const filterParts: string[] = [
+    videoFilterFor(0, 'v0'),
+    videoFilterFor(1, 'v1'),
+  ];
+
+  const args: string[] = ['-y', '-i', file1, '-i', file2];
+
+  if (hasOutputAudio) {
+    if (probe1.hasAudio) {
+      filterParts.push(
+        `[0:a]aresample=${targetSampleRate}:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=${targetSampleRate}:channel_layouts=stereo,asetpts=PTS-STARTPTS[a0]`
+      );
+    } else {
+      filterParts.push(
+        `anullsrc=channel_layout=stereo:sample_rate=${targetSampleRate},atrim=duration=${probe1.duration},asetpts=PTS-STARTPTS[a0]`
+      );
+    }
+
+    if (probe2.hasAudio) {
+      filterParts.push(
+        `[1:a]aresample=${targetSampleRate}:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=${targetSampleRate}:channel_layouts=stereo,asetpts=PTS-STARTPTS[a1]`
+      );
+    } else {
+      filterParts.push(
+        `anullsrc=channel_layout=stereo:sample_rate=${targetSampleRate},atrim=duration=${probe2.duration},asetpts=PTS-STARTPTS[a1]`
+      );
+    }
+
+    filterParts.push('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]');
+    args.push(
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[outv]',
+      '-map', '[outa]',
+      '-vsync', 'cfr',
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '23',
+      '-g', String(gopSize),
+      '-keyint_min', String(gopSize),
+      '-sc_threshold', '0',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-movflags', '+faststart',
+      outPath
+    );
+  } else {
+    filterParts.push('[v0][v1]concat=n=2:v=1:a=0[outv]');
+    args.push(
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[outv]',
+      '-an',
+      '-vsync', 'cfr',
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '23',
+      '-g', String(gopSize),
+      '-keyint_min', String(gopSize),
+      '-sc_threshold', '0',
+      '-movflags', '+faststart',
+      outPath
+    );
+  }
+
+  return { args, targetFps, targetWidth, targetHeight, hasOutputAudio, targetSampleRate };
+}
+
+export async function concatVideos(
+  file1: string,
+  file2: string,
+  outPath: string,
+  probe1: VideoProbeResult,
+  probe2: VideoProbeResult,
+  options: ConcatVideosOptions = {}
+): Promise<{ mode: 'normalized_transcode' | 'stream_copy' }> {
+  const execFn = options.execFn ?? execFileAsync;
+
+  if (options.allowStreamCopy === true) {
+    const eligibility = canUseSafeStreamCopy(probe1, probe2);
+    if (eligibility.eligible) {
+      const listPath = path.join(path.dirname(outPath), `concat_${crypto.randomBytes(4).toString('hex')}.txt`);
+      fs.writeFileSync(listPath, `file '${file1}'\nfile '${file2}'\n`);
+      try {
+        console.info('[Mux Mirror] Stream copy seguro aprovado após compatibilidade completa.');
+        await execFn('ffmpeg', [
+          '-y',
+          '-f', 'concat',
+          '-safe', '0',
+          '-i', listPath,
+          '-c', 'copy',
+          '-movflags', '+faststart',
+          outPath,
+        ]);
+        return { mode: 'stream_copy' };
+      } finally {
+        if (fs.existsSync(listPath)) fs.unlinkSync(listPath);
+      }
+    }
+    console.info(`[Mux Mirror] Stream copy recusado (${eligibility.reasons.join('; ')}). Executando transcodificação normalizada.`);
+  }
+
+  const normalized = buildNormalizedConcatArgs(file1, file2, outPath, probe1, probe2);
+  console.info(
+    `[Mux Mirror] Executando concatenação normalizada (${normalized.targetWidth}x${normalized.targetHeight} @ ${normalized.targetFps}fps, audio=${normalized.hasOutputAudio ? `${normalized.targetSampleRate}Hz stereo` : 'none'}).`
+  );
+
+  try {
+    await execFn('ffmpeg', normalized.args);
+  } catch (err: any) {
+    const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Falha na concatenação FFmpeg normalizada: ${stderr || baseMsg}`);
+  }
+
+  return { mode: 'normalized_transcode' };
+}
+
+export function validateConcatenatedOutput(
+  probe1: VideoProbeResult,
+  probe2: VideoProbeResult,
+  combinedProbe: VideoProbeResult,
+  toleranceSeconds?: number
+): { expectedTotal: number; combinedDuration: number; diffSeconds: number; toleranceSeconds: number } {
+  const expectedTotal = Number((probe1.duration + probe2.duration).toFixed(6));
+
+  // 1. Verificar integridade de start_time no arquivo final (evita offset residual que distorce clipping no Mux)
+  if (Math.abs(combinedProbe.startTime) > 0.25 || Math.abs(combinedProbe.videoStartTime) > 0.25) {
+    throw new Error(
+      `Arquivo concatenado possui start_time inválido (format=${combinedProbe.startTime}s, video=${combinedProbe.videoStartTime}s).`
+    );
+  }
+
+  // 2. Validar duração do stream de vídeo final contra a soma das durações reais dos dois vídeos
+  const videoCheck = validateConcatenatedDuration(
+    probe1.duration,
+    probe2.duration,
+    combinedProbe.videoDuration ?? combinedProbe.duration,
+    toleranceSeconds
+  );
+
+  // 3. Validar também a duração do contêiner final quando disponível
+  if (combinedProbe.formatDuration !== null) {
+    validateConcatenatedDuration(
+      probe1.duration,
+      probe2.duration,
+      combinedProbe.formatDuration,
+      toleranceSeconds
+    );
+  }
+
+  // 4. Quando houver áudio na saída, validar que a duração da faixa de áudio acompanha a soma esperada
+  if (combinedProbe.hasAudio && combinedProbe.audioDuration !== null) {
+    validateConcatenatedDuration(
+      probe1.duration,
+      probe2.duration,
+      combinedProbe.audioDuration,
+      toleranceSeconds
+    );
+  }
+
+  // 5. Verificar coerência de frames quando nbFrames está disponível (detecta perda severa de frames)
+  if (combinedProbe.nbFrames !== null && combinedProbe.fps > 0) {
+    const expectedFrames = expectedTotal * combinedProbe.fps;
+    const minAcceptableFrames = Math.floor(
+      Math.max(1, (expectedTotal - videoCheck.toleranceSeconds) * combinedProbe.fps * 0.9)
+    );
+    if (combinedProbe.nbFrames < minAcceptableFrames) {
+      throw new Error(
+        `Contagem de frames insuficiente no arquivo concatenado: obtido ${combinedProbe.nbFrames}, esperado ~${Math.round(expectedFrames)} (mínimo ${minAcceptableFrames}).`
+      );
+    }
+  }
+
+  return videoCheck;
 }
 
 async function main() {
@@ -397,7 +749,7 @@ async function main() {
     // 4. Concatenate and validate combined duration before uploading
     await concatVideos(f1, f2, outF, p1, p2);
     const combinedProbe = await probeVideo(outF);
-    const concatValidation = validateConcatenatedDuration(p1.duration, p2.duration, combinedProbe.duration);
+    const concatValidation = validateConcatenatedOutput(p1, p2, combinedProbe);
     console.info(
       `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
     );
