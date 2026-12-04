@@ -390,3 +390,461 @@ export function assertValidMuxJobSourceUrl(
   }
   return inspection.preservedOriginalUrl;
 }
+
+export interface SanitizedOriginXmlError {
+  isXml: boolean;
+  code: string | null;
+  message: string | null;
+  isExpired: boolean;
+}
+
+export function sanitizeOriginErrorText(raw: string, maxLen = 240): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+
+  // Redact URLs with query strings and sensitive signing/token parameters
+  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return parsed.search ? `${parsed.origin}${parsed.pathname}?[redacted]` : `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return '[url-redacted]';
+    }
+  });
+  text = text.replace(
+    /((?:X-Amz-(?:Signature|Credential|Security-Token|Date|Algorithm|SignedHeaders|Expires)|AWSAccessKeyId|Signature|Authorization|token|sig|secret|password)\s*[=:]\s*)[^\s&"',<>]+/gi,
+    '$1[redacted]'
+  );
+
+  return text.length > maxLen ? `${text.slice(0, maxLen).trimEnd()}...` : text;
+}
+
+export function parseSanitizedXmlOriginError(rawBody: string): SanitizedOriginXmlError {
+  const sample = typeof rawBody === 'string' ? rawBody.slice(0, 8192).trim() : '';
+  if (!sample) {
+    return { isXml: false, code: null, message: null, isExpired: false };
+  }
+
+  const looksLikeXml =
+    /^<\?xml/i.test(sample) ||
+    /<Error[\s>]/i.test(sample) ||
+    (/<Code[\s>]/i.test(sample) && /<Message[\s>]/i.test(sample));
+
+  if (!looksLikeXml) {
+    return { isXml: false, code: null, message: null, isExpired: false };
+  }
+
+  const codeMatch = sample.match(/<Code>\s*([^<]{1,120})\s*<\/Code>/i);
+  const msgMatch = sample.match(/<Message>\s*([^<]{1,600})\s*<\/Message>/i);
+
+  const code = codeMatch?.[1] ? sanitizeOriginErrorText(codeMatch[1], 80) : null;
+  const message = msgMatch?.[1] ? sanitizeOriginErrorText(msgMatch[1], 240) : null;
+
+  const expiredByCode = Boolean(
+    code && /^(ExpiredToken|RequestExpired|XAmzExpired|TokenExpired|ExpiredPresignedUrl)$/i.test(code)
+  );
+  const expiredByMessage = Boolean(
+    message &&
+      /(request has expired|url has expired|presigned url.*expired|expired token|x-amz-expires.*expired|signature.*expired|link.*expirad)/i.test(
+        message
+      )
+  );
+
+  return {
+    isXml: true,
+    code,
+    message,
+    isExpired: expiredByCode || expiredByMessage,
+  };
+}
+
+export function inspectPresignedUrlExpiry(
+  rawUrl: string,
+  nowMs = Date.now()
+): {
+  hasExpiryParams: boolean;
+  expired: boolean;
+  expiresAtIso?: string;
+} {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const amzDate = parsed.searchParams.get('X-Amz-Date')?.trim();
+    const amzExpires = parsed.searchParams.get('X-Amz-Expires')?.trim();
+
+    if (amzDate && amzExpires) {
+      const m = amzDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+      const ttlSeconds = Number(amzExpires);
+      if (m && Number.isFinite(ttlSeconds) && ttlSeconds >= 0) {
+        const issuedMs = Date.UTC(
+          Number(m[1]),
+          Number(m[2]) - 1,
+          Number(m[3]),
+          Number(m[4]),
+          Number(m[5]),
+          Number(m[6])
+        );
+        const expiresAtMs = issuedMs + ttlSeconds * 1000;
+        return {
+          hasExpiryParams: true,
+          expired: nowMs >= expiresAtMs,
+          expiresAtIso: new Date(expiresAtMs).toISOString(),
+        };
+      }
+    }
+  } catch {
+    // Ignore malformed URL here; inspectMuxSourceUrl handles validation
+  }
+
+  return { hasExpiryParams: false, expired: false };
+}
+
+export interface PreflightMuxSourceResult {
+  ok: boolean;
+  sanitizedUrl: string;
+  stage?: string;
+  httpStatus?: number;
+  contentType?: string | null;
+  totalBytes?: number | null;
+  xmlCode?: string | null;
+  transientNetworkFailure?: boolean;
+  error?: string;
+}
+
+export async function preflightMuxSourceUrl(
+  rawUrl: string,
+  options: {
+    fetchFn?: typeof fetch;
+    timeoutMs?: number;
+    maxRedirects?: number;
+    requireAllowedMediaHost?: boolean;
+    extraAllowedHosts?: readonly string[];
+    nowMs?: number;
+  } = {}
+): Promise<PreflightMuxSourceResult> {
+  const inspection = inspectMuxSourceUrl(rawUrl, {
+    requireAllowedMediaHost: options.requireAllowedMediaHost ?? true,
+    extraAllowedHosts: options.extraAllowedHosts,
+  });
+
+  if (!inspection.ok) {
+    return {
+      ok: false,
+      sanitizedUrl: inspection.sanitizedUrl,
+      stage: inspection.reasonCode,
+      error: inspection.error || 'URL de origem inválida.',
+    };
+  }
+
+  const expiry = inspectPresignedUrlExpiry(inspection.preservedOriginalUrl, options.nowMs);
+  if (expiry.expired) {
+    return {
+      ok: false,
+      sanitizedUrl: inspection.sanitizedUrl,
+      stage: 'r2_url_expired',
+      error: `URL temporária já expirada (expiração em ${expiry.expiresAtIso}). Gere e informe uma nova URL de origem válida.`,
+    };
+  }
+
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const timeoutMs = Math.max(500, options.timeoutMs ?? 8000);
+  const maxRedirects = Math.max(0, options.maxRedirects ?? 5);
+  const requireAllowedMediaHost = options.requireAllowedMediaHost ?? true;
+
+  let currentUrl = inspection.preservedOriginalUrl;
+  const initialHostname = new URL(currentUrl).hostname.toLowerCase().replace(/\.+$/, '');
+  let sanitizedUrl = inspection.sanitizedUrl;
+  let redirectCount = 0;
+  let res: Response;
+
+  while (true) {
+    try {
+      res = await fetchFn(currentUrl, {
+        method: 'GET',
+        headers: {
+          Range: 'bytes=0-511',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          Accept: '*/*',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'network_error',
+        transientNetworkFailure: true,
+        error: err instanceof Error ? err.message : 'Falha de rede ao consultar URL de origem.',
+      };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        return {
+          ok: false,
+          sanitizedUrl,
+          stage: 'http_redirect',
+          httpStatus: res.status,
+          error: `Redirecionamento HTTP ${res.status} sem cabeçalho Location.`,
+        };
+      }
+      redirectCount++;
+      if (redirectCount > maxRedirects) {
+        return {
+          ok: false,
+          sanitizedUrl,
+          stage: 'http_redirect',
+          httpStatus: res.status,
+          error: `Limite máximo de redirecionamentos (${maxRedirects}) excedido.`,
+        };
+      }
+
+      const resolvedNext = new URL(location, currentUrl).toString();
+      let safeNextUrl: URL;
+      try {
+        safeNextUrl = assertSafeExternalUrl(resolvedNext);
+      } catch (err) {
+        return {
+          ok: false,
+          sanitizedUrl: sanitizeMuxSourceUrlForLog(resolvedNext),
+          stage: 'http_redirect_ssrf',
+          httpStatus: res.status,
+          error: err instanceof Error ? err.message : 'Redirecionamento bloqueado por validação SSRF.',
+        };
+      }
+
+      if (isGoogleRedirectWrapperUrl(safeNextUrl.toString())) {
+        return {
+          ok: false,
+          sanitizedUrl: sanitizeMuxSourceUrlForLog(safeNextUrl.toString()),
+          stage: 'http_redirect_google_wrapper',
+          httpStatus: res.status,
+          error: 'Redirecionamento para wrapper google.com/url bloqueado.',
+        };
+      }
+
+      const nextHost = safeNextUrl.hostname.toLowerCase().replace(/\.+$/, '');
+      if (isHttpsRequiredForMuxHost(nextHost) && safeNextUrl.protocol.toLowerCase() !== 'https:') {
+        return {
+          ok: false,
+          sanitizedUrl: sanitizeMuxSourceUrlForLog(safeNextUrl.toString()),
+          stage: 'http_redirect_https_required',
+          httpStatus: res.status,
+          error: `Redirecionamento para ${nextHost} sem HTTPS (TLS) bloqueado.`,
+        };
+      }
+
+      const nextHostAllowed = requireAllowedMediaHost
+        ? isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts)
+        : nextHost === initialHostname || isAllowedMuxMediaHost(nextHost, options.extraAllowedHosts);
+
+      if (!nextHostAllowed) {
+        return {
+          ok: false,
+          sanitizedUrl: sanitizeMuxSourceUrlForLog(safeNextUrl.toString()),
+          stage: 'http_redirect_untrusted_host',
+          httpStatus: res.status,
+          error: `Redirecionamento para domínio não confiável (${nextHost}) bloqueado.`,
+        };
+      }
+
+      currentUrl = safeNextUrl.toString();
+      sanitizedUrl = sanitizeMuxSourceUrlForLog(currentUrl);
+      continue;
+    }
+
+    break;
+  }
+
+  const contentTypeHeader = res.headers.get('content-type');
+  const contentType = contentTypeHeader ? contentTypeHeader.split(';')[0]!.trim().toLowerCase() : null;
+
+  if (res.status < 200 || res.status >= 300) {
+    let snippet = '';
+    try {
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalRead = 0;
+        while (totalRead < 8192) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          totalRead += value.byteLength;
+        }
+        try {
+          await reader.cancel();
+        } catch {}
+        snippet = Buffer.concat(chunks).toString('utf8');
+      }
+    } catch {}
+
+    const xmlErr = parseSanitizedXmlOriginError(snippet);
+    if (xmlErr.isExpired) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'r2_url_expired',
+        httpStatus: res.status,
+        contentType,
+        xmlCode: xmlErr.code,
+        error: `URL temporária expirada na origem (HTTP ${res.status}${xmlErr.code ? `, XML ${xmlErr.code}` : ''}). Gere e informe uma nova URL válida.${xmlErr.message ? ` Detalhe: ${xmlErr.message}` : ''}`,
+      };
+    }
+
+    if (xmlErr.isXml) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'http_status_xml',
+        httpStatus: res.status,
+        contentType,
+        xmlCode: xmlErr.code,
+        error: `Origem recusou a URL com HTTP ${res.status} (${xmlErr.code ?? 'erro XML'}${xmlErr.message ? `: ${xmlErr.message}` : ''}). Verifique a URL ou forneça uma nova URL válida.`,
+      };
+    }
+
+    return {
+      ok: false,
+      sanitizedUrl,
+      stage: 'http_status',
+      httpStatus: res.status,
+      contentType,
+      error: `Origem retornou HTTP ${res.status} ao validar a URL (${sanitizedUrl}). Se a URL temporária expirou ou foi recusada, informe uma nova URL válida.`,
+    };
+  }
+
+  if (
+    contentType &&
+    (contentType.includes('html') ||
+      contentType.includes('xml') ||
+      contentType.includes('json') ||
+      contentType.startsWith('text/') ||
+      contentType.includes('javascript'))
+  ) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      sanitizedUrl,
+      stage: 'content_type_validation',
+      httpStatus: res.status,
+      contentType,
+      error: `Content-Type incompatível com vídeo (${contentType}). Forneça uma URL direta de arquivo MP4 válida.`,
+    };
+  }
+
+  let totalBytes: number | null = null;
+  const contentRangeHeader = res.headers.get('content-range');
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentRangeHeader) {
+    const crMatch = contentRangeHeader.match(/\/(\d+)\s*$/);
+    if (crMatch?.[1]) {
+      const parsedTotal = Number(crMatch[1]);
+      if (Number.isSafeInteger(parsedTotal)) {
+        totalBytes = parsedTotal;
+      }
+    }
+  } else if (contentLengthHeader && contentLengthHeader.trim()) {
+    const parsedLength = Number(contentLengthHeader.trim());
+    if (Number.isSafeInteger(parsedLength)) {
+      totalBytes = parsedLength;
+    }
+  }
+
+  if (totalBytes !== null && totalBytes <= 0) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return {
+      ok: false,
+      sanitizedUrl,
+      stage: 'empty_file_check',
+      httpStatus: res.status,
+      contentType,
+      totalBytes,
+      error: 'Arquivo de origem está vazio (0 bytes). Forneça uma URL válida.',
+    };
+  }
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalRead = 0;
+    try {
+      while (totalRead < 512) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        totalRead += value.byteLength;
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+
+    const sample = Buffer.concat(chunks).subarray(0, 512);
+    if (sample.length === 0) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'empty_file_check',
+        httpStatus: res.status,
+        contentType,
+        totalBytes: 0,
+        error: 'Arquivo de origem retornou 0 bytes. Forneça uma URL válida.',
+      };
+    }
+
+    const headText = sample.toString('utf8').replace(/^\uFEFF/, '').trimStart().toLowerCase();
+    if (
+      headText.startsWith('<!doctype html') ||
+      headText.startsWith('<html') ||
+      headText.startsWith('<?xml') ||
+      headText.startsWith('<error') ||
+      (headText.startsWith('{') && (headText.includes('"error"') || headText.includes('"message"')))
+    ) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'magic_bytes_non_media',
+        httpStatus: res.status,
+        contentType,
+        totalBytes,
+        error: 'Origem retornou conteúdo HTML/XML/JSON em vez de arquivo MP4. Forneça uma nova URL válida.',
+      };
+    }
+
+    const hasFtyp =
+      sample.length >= 12 &&
+      sample.subarray(4, 8).toString('ascii') === 'ftyp' &&
+      sample.readUInt32BE(0) >= 8;
+    if (!hasFtyp) {
+      return {
+        ok: false,
+        sanitizedUrl,
+        stage: 'mp4_signature_validation',
+        httpStatus: res.status,
+        contentType,
+        totalBytes,
+        error: 'Assinatura MP4 "ftyp" ausente no início do arquivo. Forneça uma URL MP4 direta válida.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    sanitizedUrl,
+    httpStatus: res.status,
+    contentType,
+    totalBytes,
+  };
+}

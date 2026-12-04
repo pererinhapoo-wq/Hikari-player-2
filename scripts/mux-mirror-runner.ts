@@ -9,15 +9,18 @@ import { fileURLToPath } from 'node:url';
 import { neon } from '@neondatabase/serverless';
 import {
   inspectMuxSourceUrl,
+  inspectPresignedUrlExpiry,
   isAllowedMuxMediaHost,
   isGoogleRedirectWrapperUrl,
   isHttpsRequiredForMuxHost,
+  parseSanitizedXmlOriginError,
 } from '../src/lib/mux-source-url';
 import { assertSafeExternalUrl } from '../src/lib/ssrf';
 import {
   createMuxDirectUpload,
   checkMuxAssetStatus,
   checkMuxUploadStatus,
+  parseStrictPositiveDuration,
   uploadToMuxResumable,
   validateConcatenatedDuration,
   commitMuxMirrorCompletion,
@@ -335,6 +338,32 @@ function formatDownloadError(params: {
   );
 }
 
+async function readBoundedErrorBody(res: Response, maxBytes = 8192): Promise<string> {
+  try {
+    if (!res.body) {
+      return '';
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+    return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 export async function downloadToFile(
   url: string,
   destPath: string,
@@ -368,6 +397,17 @@ export async function downloadToFile(
         stage: initialInspection.reasonCode,
         sanitizedUrl: initialInspection.sanitizedUrl,
         reason: initialInspection.error || 'URL de origem rejeitada na validação inicial.',
+      })
+    );
+  }
+
+  const expiry = inspectPresignedUrlExpiry(initialInspection.preservedOriginalUrl);
+  if (expiry.expired) {
+    throw new Error(
+      formatDownloadError({
+        stage: 'r2_url_expired',
+        sanitizedUrl: initialInspection.sanitizedUrl,
+        reason: `URL temporária expirada antes do download (vencida em ${expiry.expiresAtIso}). É necessário fornecer uma nova URL de origem válida.`,
       })
     );
   }
@@ -494,15 +534,50 @@ export async function downloadToFile(
   const contentEncoding = res.headers.get('content-encoding');
 
   if (res.status < 200 || res.status >= 300 || !res.body) {
+    const errorSnippet = res.body ? await readBoundedErrorBody(res, 8192) : '';
+    const xmlErr = parseSanitizedXmlOriginError(errorSnippet);
+    const parsedExpected = contentLengthHeader ? Number(contentLengthHeader) || null : null;
+
+    if (xmlErr.isExpired) {
+      throw new Error(
+        formatDownloadError({
+          stage: 'r2_url_expired',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes: parsedExpected,
+          receivedBytes: 0,
+          reason: `URL temporária expirada na origem (HTTP ${res.status}${xmlErr.code ? `, XML ${xmlErr.code}` : ''}). Forneça uma nova URL de origem válida.${xmlErr.message ? ` Detalhe: ${xmlErr.message}` : ''}`,
+        })
+      );
+    }
+
+    if (xmlErr.isXml) {
+      throw new Error(
+        formatDownloadError({
+          stage: 'http_status_xml',
+          sanitizedUrl,
+          httpStatus: res.status,
+          contentType: contentTypeHeader,
+          expectedBytes: parsedExpected,
+          receivedBytes: 0,
+          reason: `Origem retornou HTTP ${res.status} com XML (${xmlErr.code ?? 'erro XML'}${xmlErr.message ? `: ${xmlErr.message}` : ''}). Verifique a URL ou forneça uma nova URL válida.`,
+        })
+      );
+    }
+
     throw new Error(
       formatDownloadError({
         stage: 'http_status',
         sanitizedUrl,
         httpStatus: res.status,
         contentType: contentTypeHeader,
-        expectedBytes: contentLengthHeader ? Number(contentLengthHeader) || null : null,
+        expectedBytes: parsedExpected,
         receivedBytes: 0,
-        reason: `Origem retornou HTTP ${res.status}.`,
+        reason:
+          res.status === 403
+            ? 'Origem retornou HTTP 403 (acesso recusado ou URL temporária expirada). Forneça uma nova URL válida.'
+            : `Origem retornou HTTP ${res.status}.`,
       })
     );
   }
@@ -1228,6 +1303,338 @@ export function validateConcatenatedOutput(
   return videoCheck;
 }
 
+export interface ExecuteMuxMirrorJobOptions {
+  sql: any;
+  job: any;
+  leaseToken: string;
+  tmpDir?: string;
+  downloadFn?: typeof downloadToFile;
+  probeFn?: typeof probeVideo;
+  concatFn?: typeof concatVideos;
+  checkUploadStatusFn?: typeof checkMuxUploadStatus;
+  createDirectUploadFn?: typeof createMuxDirectUpload;
+  uploadResumableFn?: typeof uploadToMuxResumable;
+  checkAssetStatusFn?: typeof checkMuxAssetStatus;
+  commitCompletionFn?: typeof commitMuxMirrorCompletion;
+  pollIntervalMs?: number;
+}
+
+export async function executeMuxMirrorJob(options: ExecuteMuxMirrorJobOptions): Promise<{
+  muxAssetId: string;
+  playbackId: string;
+  hls1: string;
+  hls2: string;
+  skippedDownload: boolean;
+}> {
+  const {
+    sql,
+    job,
+    leaseToken,
+    downloadFn = downloadToFile,
+    probeFn = probeVideo,
+    concatFn = concatVideos,
+    checkUploadStatusFn = checkMuxUploadStatus,
+    createDirectUploadFn = createMuxDirectUpload,
+    uploadResumableFn = uploadToMuxResumable,
+    checkAssetStatusFn = checkMuxAssetStatus,
+    commitCompletionFn = commitMuxMirrorCompletion,
+    pollIntervalMs = 5000,
+  } = options;
+
+  const ownsTmpDir = !options.tmpDir;
+  const tmpDir = options.tmpDir ?? fs.mkdtempSync(path.join('/tmp', 'mux_mirror_'));
+  const f1 = path.join(tmpDir, 'v1.mp4');
+  const f2 = path.join(tmpDir, 'v2.mp4');
+  const outF = path.join(tmpDir, 'combined.mp4');
+
+  const updateProgress = async (status: string, progress: number) => {
+    const res = await sql`
+      UPDATE public.mux_mirror_jobs
+      SET status = ${status},
+          progress_percent = ${progress},
+          heartbeat_at = now(),
+          updated_at = now()
+      WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+      RETURNING id
+    `;
+    if (!Array.isArray(res) || res.length === 0) {
+      throw new Error('Fencing token violation: lease perdida ou expirada para este runner.');
+    }
+  };
+
+  try {
+    // 0. Antes de baixar URLs temporárias, verificar se já existe asset Mux ou upload concluído
+    let existingAssetId = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';
+    let uploadId = job.mux_upload_id ? String(job.mux_upload_id).trim() : '';
+    let uploadUrl = '';
+    let isFreshUpload = false;
+
+    if (!existingAssetId && uploadId) {
+      console.info(`[Mux Mirror] Encontrado mux_upload_id persistido (${uploadId}). Verificando status antes de baixar...`);
+      const uploadStatusRes = await checkUploadStatusFn(uploadId);
+      if (uploadStatusRes.ok) {
+        if (uploadStatusRes.status === 'asset_created' && uploadStatusRes.assetId) {
+          existingAssetId = uploadStatusRes.assetId;
+          const persistAssetRes = await sql`
+            UPDATE public.mux_mirror_jobs
+            SET mux_asset_id = ${existingAssetId},
+                mux_upload_status = 'asset_created',
+                mux_upload_completed_at = COALESCE(mux_upload_completed_at, now()),
+                heartbeat_at = now(),
+                updated_at = now()
+            WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+            RETURNING id
+          `;
+          if (!Array.isArray(persistAssetRes) || persistAssetRes.length === 0) {
+            throw new Error('Fencing token violation ao salvar asset_id recuperado.');
+          }
+        } else if (['errored', 'cancelled', 'timed_out'].includes(uploadStatusRes.status ?? '')) {
+          uploadId = '';
+        } else {
+          uploadUrl = uploadStatusRes.uploadUrl || '';
+          isFreshUpload = false;
+        }
+      } else if (uploadStatusRes.httpStatus === 404 || uploadStatusRes.httpStatus === 410) {
+        uploadId = '';
+      } else {
+        throw new Error(uploadStatusRes.error || `Falha ao consultar status do upload existente (${uploadId}) no Mux.`);
+      }
+    }
+
+    let duration1 = parseStrictPositiveDuration(job.video_1_duration, 'video_1_duration');
+    let duration2 = parseStrictPositiveDuration(job.video_2_duration, 'video_2_duration');
+
+    if (existingAssetId && (duration1 === null || duration2 === null)) {
+      const clipRows = await sql`
+        SELECT player_episode_id, clip_start_seconds, clip_end_seconds
+        FROM public.mux_asset_episodes
+        WHERE mux_asset_id = ${existingAssetId}
+      `;
+      if (Array.isArray(clipRows)) {
+        const c1 = clipRows.find((r: any) => String(r.player_episode_id) === String(job.episode_id_1));
+        const c2 = clipRows.find((r: any) => String(r.player_episode_id) === String(job.episode_id_2));
+        if (c1 && c2) {
+          const s1 = Number(c1.clip_start_seconds);
+          const e1 = Number(c1.clip_end_seconds);
+          const s2 = Number(c2.clip_start_seconds);
+          const e2 = Number(c2.clip_end_seconds);
+          if (Number.isFinite(s1) && Number.isFinite(e1) && Number.isFinite(s2) && Number.isFinite(e2) && s1 === 0 && e1 > 0 && s2 === e1 && e2 > s2) {
+            duration1 = e1;
+            duration2 = Number((e2 - s2).toFixed(6));
+          }
+        }
+      }
+    }
+
+    let skippedDownload = false;
+    let combinedDurationForCommit =
+      duration1 !== null && duration2 !== null ? Number((duration1 + duration2).toFixed(6)) : 0;
+
+    if (existingAssetId && duration1 !== null && duration2 !== null) {
+      skippedDownload = true;
+      console.info(
+        `[Mux Mirror] Asset Mux existente (${existingAssetId}) e durações já persistidos. Pulando download, concatenação e reenvio.`
+      );
+    } else {
+      // 1 & 2. Download paralelo das duas fontes imediatamente para reduzir risco de expiração da URL R2
+      await updateProgress('downloading', 15);
+      const [dl1, dl2] = await Promise.all([
+        downloadFn(job.source_url_1, f1, { requireAllowedMediaHost: true }),
+        downloadFn(job.source_url_2, f2, { requireAllowedMediaHost: true }),
+      ]);
+
+      // 3. Probe paralelo dos dois vídeos e persistência antecipada das durações
+      await updateProgress('concatenating', 40);
+      const [p1, p2] = await Promise.all([
+        probeFn(f1, { downloadMeta: dl1 }),
+        probeFn(f2, { downloadMeta: dl2 }),
+      ]);
+
+      duration1 = p1.duration;
+      duration2 = p2.duration;
+      combinedDurationForCommit = Number((p1.duration + p2.duration).toFixed(6));
+
+      await sql`
+        UPDATE public.mux_mirror_jobs
+        SET video_1_duration = ${duration1},
+            video_2_duration = ${duration2},
+            heartbeat_at = now(),
+            updated_at = now()
+        WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+      `;
+
+      if (!existingAssetId) {
+        await concatFn(f1, f2, outF, p1, p2);
+        const combinedProbe = await probeFn(outF);
+        const concatValidation = validateConcatenatedOutput(p1, p2, combinedProbe);
+        combinedDurationForCommit = combinedProbe.duration;
+        console.info(
+          `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
+        );
+      } else {
+        console.info(
+          `[Mux Mirror] Asset Mux existente (${existingAssetId}) detectado. Pulando concatenação e reenvio.`
+        );
+      }
+    }
+
+    // 5. Upload to Mux with early persistence and idempotent recovery
+    await updateProgress('uploading', 50);
+    let assetIdForPolling = existingAssetId;
+
+    if (assetIdForPolling) {
+      console.info(`[Mux Mirror] Encontrado mux_asset_id persistido (${assetIdForPolling}). Pulando envio de bytes.`);
+    } else {
+      if (!uploadId) {
+        const uploadRes = await createDirectUploadFn(job.id);
+        if (!uploadRes.ok || !uploadRes.uploadId || !uploadRes.uploadUrl) {
+          throw new Error(uploadRes.error || 'Falha ao gerar URL de upload direto no Mux.');
+        }
+        uploadId = uploadRes.uploadId;
+        uploadUrl = uploadRes.uploadUrl;
+        isFreshUpload = true;
+
+        // EARLY PERSISTENCE of mux_upload_id BEFORE sending bytes, protected by fencing token
+        const persistRes = await sql`
+          UPDATE public.mux_mirror_jobs
+          SET mux_upload_id = ${uploadId},
+              mux_upload_status = 'waiting',
+              mux_upload_offset = 0,
+              mux_upload_created_at = COALESCE(mux_upload_created_at, now()),
+              heartbeat_at = now(),
+              updated_at = now()
+          WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+          RETURNING id
+        `;
+        if (!Array.isArray(persistRes) || persistRes.length === 0) {
+          throw new Error('Fencing token violation: lease perdida antes de iniciar upload dos bytes.');
+        }
+      }
+
+      if (!uploadUrl) {
+        const statusRes2 = await checkUploadStatusFn(uploadId);
+        uploadUrl = statusRes2.uploadUrl || '';
+        if (!uploadUrl) {
+          throw new Error(statusRes2.error || 'Não foi possível obter a URL de upload direto do Mux.');
+        }
+      }
+
+      await updateProgress('uploading', 60);
+      await uploadResumableFn({
+        filePath: outF,
+        uploadUrl,
+        jobId: job.id,
+        leaseToken,
+        sql,
+        isFreshUpload,
+      });
+
+      // Poll Direct Upload until Mux creates the corresponding Asset ID
+      let uploadPollAttempts = 30;
+      while (uploadPollAttempts > 0) {
+        const uploadCheck = await checkUploadStatusFn(uploadId);
+        if (uploadCheck.ok && uploadCheck.status === 'asset_created' && uploadCheck.assetId) {
+          assetIdForPolling = uploadCheck.assetId;
+          break;
+        }
+        if (uploadCheck.ok && ['errored', 'cancelled', 'timed_out'].includes(uploadCheck.status ?? '')) {
+          throw new Error(`Mux falhou ao finalizar Direct Upload (${uploadCheck.status}): ${uploadCheck.error || 'erro desconhecido'}`);
+        }
+        uploadPollAttempts--;
+        if (uploadPollAttempts > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(2000, pollIntervalMs)));
+        }
+      }
+
+      if (!assetIdForPolling) {
+        throw new Error(`Timeout aguardando criação do asset a partir do Direct Upload (${uploadId}) no Mux.`);
+      }
+
+      const compUploadRes = await sql`
+        UPDATE public.mux_mirror_jobs
+        SET mux_asset_id = ${assetIdForPolling},
+            mux_upload_status = 'asset_created',
+            mux_upload_completed_at = COALESCE(mux_upload_completed_at, now()),
+            heartbeat_at = now(),
+            updated_at = now()
+        WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
+        RETURNING id
+      `;
+      if (!Array.isArray(compUploadRes) || compUploadRes.length === 0) {
+        throw new Error('Fencing token violation ao concluir upload e registrar mux_asset_id.');
+      }
+    }
+
+    // 6. Poll Mux asset status
+    await updateProgress('uploading', 80);
+    let playbackId = '';
+    let muxAssetId = '';
+    let muxAssetStatus = '';
+    let muxAssetDuration: number | undefined = undefined;
+    let maxPolls = 60;
+    while (maxPolls > 0) {
+      const statusRes = await checkAssetStatusFn(assetIdForPolling);
+      if (statusRes.ok && statusRes.status === 'ready' && statusRes.playbackId && statusRes.assetId) {
+        if (typeof statusRes.duration !== 'number' || !Number.isFinite(statusRes.duration) || statusRes.duration <= 0) {
+          throw new Error(
+            `Asset Mux (${statusRes.assetId}) está ready mas retornou duração inválida: ${String(statusRes.duration)}.`
+          );
+        }
+        playbackId = statusRes.playbackId;
+        muxAssetId = statusRes.assetId;
+        muxAssetStatus = statusRes.status;
+        muxAssetDuration = statusRes.duration;
+        break;
+      }
+      if (statusRes.status === 'errored') {
+        throw new Error(`Mux reportou erro de processamento no asset: ${statusRes.error || 'erro desconhecido'}`);
+      }
+      maxPolls--;
+      if (maxPolls > 0) {
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+    }
+
+    if (!playbackId || !muxAssetId || muxAssetStatus !== 'ready' || !muxAssetDuration) {
+      throw new Error('Timeout ou metadados incompletos aguardando processamento do asset no Mux.');
+    }
+
+    // 7. Validate intervals, build HLS clip URLs and save to database transactionally
+    const committed = await commitCompletionFn({
+      sql,
+      jobId: job.id,
+      episodeId1: job.episode_id_1,
+      episodeId2: job.episode_id_2,
+      leaseToken,
+      muxAssetId,
+      playbackId,
+      assetStatus: muxAssetStatus,
+      duration1: duration1!,
+      duration2: duration2!,
+      combinedDuration: combinedDurationForCommit,
+      assetDuration: muxAssetDuration,
+    });
+
+    console.info(
+      `Mux mirror job completed successfully. ep1=[${committed.intervals.episode1Start}, ${committed.intervals.episode1End}], ep2=[${committed.intervals.episode2Start}, ${committed.intervals.episode2End}].`
+    );
+
+    return {
+      muxAssetId,
+      playbackId,
+      hls1: committed.hls1,
+      hls2: committed.hls2,
+      skippedDownload,
+    };
+  } finally {
+    if (ownsTmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 async function main() {
   const jobId = (process.env.JOB_ID || '').trim();
   if (!jobId) {
@@ -1275,237 +1682,12 @@ async function main() {
   }
 
   const job = rows[0] as any;
-  const tmpDir = fs.mkdtempSync(path.join('/tmp', 'mux_mirror_'));
-  const f1 = path.join(tmpDir, 'v1.mp4');
-  const f2 = path.join(tmpDir, 'v2.mp4');
-  const outF = path.join(tmpDir, 'combined.mp4');
-
-  const updateProgress = async (status: string, progress: number) => {
-    const res = await sql`
-      UPDATE public.mux_mirror_jobs
-      SET status = ${status},
-          progress_percent = ${progress},
-          heartbeat_at = now(),
-          updated_at = now()
-      WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-      RETURNING id
-    `;
-    if (!Array.isArray(res) || res.length === 0) {
-      throw new Error('Fencing token violation: lease perdida ou expirada para este runner.');
-    }
-  };
-
   try {
-    // 1. Download Video 1
-    await updateProgress('downloading', 15);
-    const dl1 = await downloadToFile(job.source_url_1, f1, { requireAllowedMediaHost: true });
-
-    // 2. Download Video 2
-    await updateProgress('downloading', 30);
-    const dl2 = await downloadToFile(job.source_url_2, f2, { requireAllowedMediaHost: true });
-
-    // 3. Probe videos
-    await updateProgress('concatenating', 40);
-    const p1 = await probeVideo(f1, { downloadMeta: dl1 });
-    const p2 = await probeVideo(f2, { downloadMeta: dl2 });
-
-    // 4. Concatenate and validate combined duration before uploading (pula concatenação se asset Mux já existir)
-    const existingAssetId = job.mux_asset_id ? String(job.mux_asset_id).trim() : '';
-    let combinedDurationForCommit = Number((p1.duration + p2.duration).toFixed(6));
-
-    if (!existingAssetId) {
-      await concatVideos(f1, f2, outF, p1, p2);
-      const combinedProbe = await probeVideo(outF);
-      const concatValidation = validateConcatenatedOutput(p1, p2, combinedProbe);
-      combinedDurationForCommit = combinedProbe.duration;
-      console.info(
-        `[Mux Mirror] Concatenação validada: ep1=${p1.duration}s, ep2=${p2.duration}s, concatenado=${combinedProbe.duration}s (dif=${concatValidation.diffSeconds.toFixed(3)}s, tol=${concatValidation.toleranceSeconds.toFixed(3)}s).`
-      );
-    } else {
-      console.info(
-        `[Mux Mirror] Asset Mux existente (${existingAssetId}) detectado. Pulando concatenação e reenvio.`
-      );
-    }
-
-    // 5. Upload to Mux with early persistence and idempotent recovery
-    await updateProgress('uploading', 50);
-
-    let uploadId = job.mux_upload_id ? String(job.mux_upload_id).trim() : '';
-    let uploadUrl = '';
-    let assetIdForPolling = existingAssetId;
-    let isFreshUpload = false;
-
-    if (assetIdForPolling) {
-      console.info(`[Mux Mirror] Encontrado mux_asset_id persistido (${assetIdForPolling}). Pulando envio de bytes.`);
-    } else if (uploadId) {
-      console.info(`[Mux Mirror] Encontrado mux_upload_id persistido (${uploadId}). Verificando status no Mux...`);
-      const uploadStatusRes = await checkMuxUploadStatus(uploadId);
-      if (uploadStatusRes.ok) {
-        if (uploadStatusRes.status === 'asset_created' && uploadStatusRes.assetId) {
-          console.info(`[Mux Mirror] Upload anterior já concluído no Mux. Asset ID recuperado: ${uploadStatusRes.assetId}`);
-          assetIdForPolling = uploadStatusRes.assetId;
-          const persistAssetRes = await sql`
-            UPDATE public.mux_mirror_jobs
-            SET mux_asset_id = ${assetIdForPolling},
-                mux_upload_status = 'asset_created',
-                mux_upload_completed_at = COALESCE(mux_upload_completed_at, now()),
-                heartbeat_at = now(),
-                updated_at = now()
-            WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-            RETURNING id
-          `;
-          if (!Array.isArray(persistAssetRes) || persistAssetRes.length === 0) {
-            throw new Error('Fencing token violation ao salvar asset_id recuperado.');
-          }
-        } else if (['errored', 'cancelled', 'timed_out'].includes(uploadStatusRes.status ?? '')) {
-          console.warn(`[Mux Mirror] Upload anterior falhou com status: ${uploadStatusRes.status}. Criando novo Direct Upload...`);
-          uploadId = '';
-        } else {
-          uploadUrl = uploadStatusRes.uploadUrl || '';
-          isFreshUpload = false;
-        }
-      } else if (uploadStatusRes.httpStatus === 404 || uploadStatusRes.httpStatus === 410) {
-        console.warn(`[Mux Mirror] Upload anterior (${uploadId}) não encontrado/expirado no Mux (HTTP ${uploadStatusRes.httpStatus}). Criando novo Direct Upload...`);
-        uploadId = '';
-      } else {
-        throw new Error(uploadStatusRes.error || `Falha ao consultar status do upload existente (${uploadId}) no Mux.`);
-      }
-    }
-
-    if (!assetIdForPolling) {
-      if (!uploadId) {
-        const uploadRes = await createMuxDirectUpload(job.id);
-        if (!uploadRes.ok || !uploadRes.uploadId || !uploadRes.uploadUrl) {
-          throw new Error(uploadRes.error || 'Falha ao gerar URL de upload direto no Mux.');
-        }
-        uploadId = uploadRes.uploadId;
-        uploadUrl = uploadRes.uploadUrl;
-        isFreshUpload = true;
-
-        // EARLY PERSISTENCE of mux_upload_id BEFORE sending bytes, protected by fencing token
-        const persistRes = await sql`
-          UPDATE public.mux_mirror_jobs
-          SET mux_upload_id = ${uploadId},
-              mux_upload_status = 'waiting',
-              mux_upload_offset = 0,
-              mux_upload_created_at = COALESCE(mux_upload_created_at, now()),
-              heartbeat_at = now(),
-              updated_at = now()
-          WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-          RETURNING id
-        `;
-        if (!Array.isArray(persistRes) || persistRes.length === 0) {
-          throw new Error('Fencing token violation: lease perdida antes de iniciar upload dos bytes.');
-        }
-      }
-
-      if (!uploadUrl) {
-        const statusRes2 = await checkMuxUploadStatus(uploadId);
-        uploadUrl = statusRes2.uploadUrl || '';
-        if (!uploadUrl) {
-          throw new Error(statusRes2.error || 'Não foi possível obter a URL de upload direto do Mux.');
-        }
-      }
-
-      await updateProgress('uploading', 60);
-      await uploadToMuxResumable({
-        filePath: outF,
-        uploadUrl,
-        jobId: job.id,
-        leaseToken,
-        sql,
-        isFreshUpload,
-      });
-
-      // Poll Direct Upload until Mux creates the corresponding Asset ID
-      let uploadPollAttempts = 30;
-      while (uploadPollAttempts > 0) {
-        const uploadCheck = await checkMuxUploadStatus(uploadId);
-        if (uploadCheck.ok && uploadCheck.status === 'asset_created' && uploadCheck.assetId) {
-          assetIdForPolling = uploadCheck.assetId;
-          break;
-        }
-        if (uploadCheck.ok && ['errored', 'cancelled', 'timed_out'].includes(uploadCheck.status ?? '')) {
-          throw new Error(`Mux falhou ao finalizar Direct Upload (${uploadCheck.status}): ${uploadCheck.error || 'erro desconhecido'}`);
-        }
-        uploadPollAttempts--;
-        if (uploadPollAttempts > 0) {
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-      }
-
-      if (!assetIdForPolling) {
-        throw new Error(`Timeout aguardando criação do asset a partir do Direct Upload (${uploadId}) no Mux.`);
-      }
-
-      const compUploadRes = await sql`
-        UPDATE public.mux_mirror_jobs
-        SET mux_asset_id = ${assetIdForPolling},
-            mux_upload_status = 'asset_created',
-            mux_upload_completed_at = COALESCE(mux_upload_completed_at, now()),
-            heartbeat_at = now(),
-            updated_at = now()
-        WHERE id = ${job.id} AND worker_lease_token = ${leaseToken}
-        RETURNING id
-      `;
-      if (!Array.isArray(compUploadRes) || compUploadRes.length === 0) {
-        throw new Error('Fencing token violation ao concluir upload e registrar mux_asset_id.');
-      }
-    }
-
-    // 6. Poll Mux asset status
-    await updateProgress('uploading', 80);
-    let playbackId = '';
-    let muxAssetId = '';
-    let muxAssetStatus = '';
-    let muxAssetDuration: number | undefined = undefined;
-    let maxPolls = 60;
-    while (maxPolls > 0) {
-      const statusRes = await checkMuxAssetStatus(assetIdForPolling);
-      if (statusRes.ok && statusRes.status === 'ready' && statusRes.playbackId && statusRes.assetId) {
-        if (typeof statusRes.duration !== 'number' || !Number.isFinite(statusRes.duration) || statusRes.duration <= 0) {
-          throw new Error(
-            `Asset Mux (${statusRes.assetId}) está ready mas retornou duração inválida: ${String(statusRes.duration)}.`
-          );
-        }
-        playbackId = statusRes.playbackId;
-        muxAssetId = statusRes.assetId;
-        muxAssetStatus = statusRes.status;
-        muxAssetDuration = statusRes.duration;
-        break;
-      }
-      if (statusRes.status === 'errored') {
-        throw new Error(`Mux reportou erro de processamento no asset: ${statusRes.error || 'erro desconhecido'}`);
-      }
-      maxPolls--;
-      if (maxPolls > 0) {
-        await new Promise((r) => setTimeout(r, 5000));
-      }
-    }
-
-    if (!playbackId || !muxAssetId || muxAssetStatus !== 'ready' || !muxAssetDuration) {
-      throw new Error('Timeout ou metadados incompletos aguardando processamento do asset no Mux.');
-    }
-
-    // 7. Validate intervals, build HLS clip URLs and save to database transactionally
-    const committed = await commitMuxMirrorCompletion({
+    await executeMuxMirrorJob({
       sql,
-      jobId: job.id,
-      episodeId1: job.episode_id_1,
-      episodeId2: job.episode_id_2,
+      job,
       leaseToken,
-      muxAssetId,
-      playbackId,
-      assetStatus: muxAssetStatus,
-      duration1: p1.duration,
-      duration2: p2.duration,
-      combinedDuration: combinedDurationForCommit,
-      assetDuration: muxAssetDuration,
     });
-
-    console.info(
-      `Mux mirror job completed successfully. ep1=[${committed.intervals.episode1Start}, ${committed.intervals.episode1End}], ep2=[${committed.intervals.episode2Start}, ${committed.intervals.episode2End}].`
-    );
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error('Mux mirror job failed:', errorMsg);
@@ -1519,10 +1701,6 @@ async function main() {
       `;
     } catch {}
     process.exit(1);
-  } finally {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
   }
 }
 

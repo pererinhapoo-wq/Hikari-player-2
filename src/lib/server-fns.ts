@@ -79,7 +79,11 @@ import {
   diagnoseVideoSource,
   type SourceTestInput,
 } from '@/lib/source-diagnostics';
-import { assertValidMuxJobSourceUrl } from '@/lib/mux-source-url';
+import {
+  assertValidMuxJobSourceUrl,
+  preflightMuxSourceUrl,
+  type PreflightMuxSourceResult,
+} from '@/lib/mux-source-url';
 import { assertSafeExternalUrl } from '@/lib/ssrf';
 import { resolveUpstreamReferer } from '@/lib/stream-proxy';
 import type {
@@ -1012,6 +1016,92 @@ export const adminClearPlaybackDiagnosticsFn = createServerFn({ method: 'POST' }
   }
 );
 
+export interface StartMuxMirrorDeps {
+  preflightUrl?: (
+    url: string,
+    options?: { requireAllowedMediaHost?: boolean }
+  ) => Promise<PreflightMuxSourceResult>;
+  createJob?: typeof createMuxMirrorJobDb;
+  triggerWorkflow?: typeof triggerMuxMirrorWorkflow;
+  markJobFailed?: typeof updateJobStatusToFailedDb;
+}
+
+export async function startMuxMirrorServer(
+  data: {
+    episodeId1: string;
+    episodeId2: string;
+    sourceUrl1: string;
+    sourceUrl2: string;
+  },
+  deps: StartMuxMirrorDeps = {}
+): Promise<{ ok: true; jobId: string } | { ok: false; error: string }> {
+  const episodeId1 = typeof data?.episodeId1 === 'string' ? data.episodeId1.trim() : '';
+  const episodeId2 = typeof data?.episodeId2 === 'string' ? data.episodeId2.trim() : '';
+  const sourceUrl1 = typeof data?.sourceUrl1 === 'string' ? data.sourceUrl1.trim() : '';
+  const sourceUrl2 = typeof data?.sourceUrl2 === 'string' ? data.sourceUrl2.trim() : '';
+
+  if (!episodeId1 || !episodeId2 || !sourceUrl1 || !sourceUrl2) {
+    return { ok: false, error: 'Preencha os dois episódios e ambas as URLs de origem.' };
+  }
+
+  if (episodeId1 === episodeId2) {
+    return { ok: false, error: 'Selecione dois episódios distintos para o espelhamento.' };
+  }
+
+  const validatedUrl1 = assertValidMuxJobSourceUrl(sourceUrl1, 'URL Original do Vídeo 1');
+  const validatedUrl2 = assertValidMuxJobSourceUrl(sourceUrl2, 'URL Original do Vídeo 2');
+
+  const preflight =
+    deps.preflightUrl ??
+    ((url: string, opts?: { requireAllowedMediaHost?: boolean }) =>
+      preflightMuxSourceUrl(url, opts));
+
+  // Valida ambas as URLs imediatamente em paralelo antes de enfileirar no GitHub Actions
+  const [check1, check2] = await Promise.all([
+    preflight(validatedUrl1, { requireAllowedMediaHost: true }),
+    preflight(validatedUrl2, { requireAllowedMediaHost: true }),
+  ]);
+
+  if (!check1.ok && !check1.transientNetworkFailure) {
+    return {
+      ok: false,
+      error: `URL Original do Vídeo 1: ${check1.error || 'URL recusada ou inválida.'}`,
+    };
+  }
+  if (!check2.ok && !check2.transientNetworkFailure) {
+    return {
+      ok: false,
+      error: `URL Original do Vídeo 2: ${check2.error || 'URL recusada ou inválida.'}`,
+    };
+  }
+
+  const createJob = deps.createJob ?? createMuxMirrorJobDb;
+  const triggerWorkflow = deps.triggerWorkflow ?? triggerMuxMirrorWorkflow;
+  const markFailed = deps.markJobFailed ?? updateJobStatusToFailedDb;
+
+  const { jobId, isExisting, jobStatus } = await createJob(
+    episodeId1,
+    episodeId2,
+    validatedUrl1,
+    validatedUrl2
+  );
+
+  if (isExisting && ['pending', 'locked', 'downloading', 'concatenating', 'uploading'].includes(jobStatus)) {
+    return { ok: true, jobId };
+  }
+
+  const dispatchRes = await triggerWorkflow(jobId);
+  if (!dispatchRes.ok) {
+    await markFailed(jobId, dispatchRes.error || 'Falha ao acionar GitHub Actions.');
+    return {
+      ok: false,
+      error: dispatchRes.error || 'Falha ao acionar o GitHub Actions para processamento.',
+    };
+  }
+
+  return { ok: true, jobId };
+}
+
 export const adminStartMuxMirrorFn = createServerFn({ method: 'POST' })
   .validator((data: { episodeId1: string; episodeId2: string; sourceUrl1: string; sourceUrl2: string }) => ({
     episodeId1: typeof data?.episodeId1 === 'string' ? data.episodeId1.trim() : '',
@@ -1025,36 +1115,7 @@ export const adminStartMuxMirrorFn = createServerFn({ method: 'POST' })
     }): Promise<{ ok: true; jobId: string } | { ok: false; error: string }> => {
       try {
         requireAdminSession();
-
-        if (!data.episodeId1 || !data.episodeId2 || !data.sourceUrl1 || !data.sourceUrl2) {
-          return { ok: false, error: 'Preencha os dois episódios e ambas as URLs de origem.' };
-        }
-
-        if (data.episodeId1 === data.episodeId2) {
-          return { ok: false, error: 'Selecione dois episódios distintos para o espelhamento.' };
-        }
-
-        const validatedUrl1 = assertValidMuxJobSourceUrl(data.sourceUrl1, 'URL Original do Vídeo 1');
-        const validatedUrl2 = assertValidMuxJobSourceUrl(data.sourceUrl2, 'URL Original do Vídeo 2');
-
-        const { jobId, isExisting, jobStatus } = await createMuxMirrorJobDb(
-          data.episodeId1,
-          data.episodeId2,
-          validatedUrl1,
-          validatedUrl2
-        );
-
-        if (isExisting && ['pending', 'locked', 'downloading', 'concatenating', 'uploading'].includes(jobStatus)) {
-          return { ok: true, jobId };
-        }
-
-        const dispatchRes = await triggerMuxMirrorWorkflow(jobId);
-        if (!dispatchRes.ok) {
-          await updateJobStatusToFailedDb(jobId, dispatchRes.error || 'Falha ao acionar GitHub Actions.');
-          return { ok: false, error: dispatchRes.error || 'Falha ao acionar o GitHub Actions para processamento.' };
-        }
-
-        return { ok: true, jobId };
+        return await startMuxMirrorServer(data);
       } catch (err) {
         if (err instanceof ServerAuthError) {
           trySetResponseStatus(err.status);

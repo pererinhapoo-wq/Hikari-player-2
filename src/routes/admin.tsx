@@ -5013,7 +5013,7 @@ function AdminPage() {
                 ) : (
                   <form onSubmit={handleStartMuxMirror} className="space-y-4">
                     <p className="text-xs text-slate-300">
-                      Selecione dois episódios existentes no Hikari Player e informe as URLs originais de vídeo. O GitHub Actions fará o download, unificação e upload ao Mux em segundo plano.
+                      Selecione dois episódios existentes no Hikari Player e informe URLs diretas válidas (incluindo links temporários do R2). As URLs são validadas imediatamente ao enviar e baixadas em paralelo pelo runner do GitHub Actions para gerar links HLS independentes no Mux.
                     </p>
 
                     <div className="space-y-3">
