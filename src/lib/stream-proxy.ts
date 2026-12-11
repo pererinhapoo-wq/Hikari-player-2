@@ -153,6 +153,8 @@ function resolveUpstreamRefererMatch(
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
 
   const rules = new Map<string, string>([
+    ['animeflix.blog', 'https://animeflix.blog/'],
+    ['www.animeflix.blog', 'https://animeflix.blog/'],
     ['maximaimg.online', maximaimgReferer?.trim() || DEFAULT_ANITUBE_BIZ_REFERER],
     ['mywallpaper-4k-image.net', DEFAULT_ANITUBE_BIZ_REFERER],
     ['anitube22.vip', DEFAULT_COEMPREGOS_REFERER],
@@ -430,12 +432,27 @@ function hasEnoughBytesToDecide(prefix: Uint8Array): boolean {
 
 function resolveBinaryContentType(contentType: string, targetUrl?: URL): string {
   const lowerCt = contentType.toLowerCase();
-  if (targetUrl && targetUrl.pathname.toLowerCase().endsWith('.webp')) {
-    if (!lowerCt || lowerCt.startsWith('image/') || lowerCt === 'application/octet-stream') {
-      return 'video/mp2t';
+  if (targetUrl) {
+    const path = targetUrl.pathname.toLowerCase();
+    if (path.endsWith('.mp4') || path.endsWith('.m4v')) {
+      return 'video/mp4';
+    }
+    if (path.endsWith('.webm')) {
+      return 'video/webm';
+    }
+    if (path.endsWith('.m3u8')) {
+      return 'application/vnd.apple.mpegurl';
+    }
+    if (path.endsWith('.webp')) {
+      if (!lowerCt || lowerCt.startsWith('image/') || lowerCt === 'application/octet-stream') {
+        return 'video/mp2t';
+      }
     }
   }
-  return contentType || 'application/octet-stream';
+  if (!lowerCt || lowerCt === 'application/octet-stream' || lowerCt === 'binary/octet-stream') {
+    return 'video/mp4';
+  }
+  return contentType || 'video/mp4';
 }
 
 const MAX_EXPIRABLE_BINARY_CACHE_SECONDS = 30;

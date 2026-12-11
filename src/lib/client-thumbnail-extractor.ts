@@ -525,7 +525,7 @@ async function runSingleCaptureAttempt(params: {
 
     const duration = await waitForVideoMetadata(
       video,
-      mode === 'hls' ? 35000 : 18000,
+      mode === 'hls' ? 35000 : 30000,
       mode,
       signal,
       registerExternalReject
