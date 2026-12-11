@@ -38,7 +38,7 @@ export function isDirectMediaUrl(rawUrl: string): boolean {
 export function isBlockedBlobHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
   if (!lower) return false;
-  return lower === 'public.blob.vercel-storage.com' || (lower.endsWith('.blob.vercel-storage.com') && lower.length > '.blob.vercel-storage.com'.length);
+  return lower === 'public.blob.vercel-storage.com' || lower.includes('vercel-storage.com');
 }
 
 export function isBlockedBlobUrl(rawUrl: string | null | undefined): boolean {
@@ -383,7 +383,6 @@ export function normalizeVideoSource(
   if (!urlCheck.valid || !urlCheck.normalizedUrl) return null;
 
   const resolvedUrl = urlCheck.normalizedUrl;
-  if (isBlockedBlobUrl(resolvedUrl)) return null;
 
   let kind = detectSourceKind(resolvedUrl, explicitKind);
   let provider = 'direct';
