@@ -959,6 +959,7 @@ export function EpisodePlayer({
       }
       void video.play();
       setIsPlaying(true);
+      scheduleHideControls();
     } else {
       video.pause();
       setIsPlaying(false);
@@ -1222,7 +1223,7 @@ export function EpisodePlayer({
         return;
       }
 
-      // Touch gestures: single tap toggles controls (never play/pause); double tap seeks or toggles fullscreen
+      // Touch gestures: single tap toggles play/pause; double tap seeks or toggles fullscreen
       const rect = e.currentTarget.getBoundingClientRect();
       const ratio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
       const region: 'left' | 'center' | 'right' =
@@ -1264,18 +1265,10 @@ export function EpisodePlayer({
           return;
         }
 
-        if (controlsVisibleRef.current) {
-          clearHideControlsTimer();
-          setControlsVisible(false);
-        } else {
-          setControlsVisible(true);
-          if (videoRef.current && !videoRef.current.paused) {
-            scheduleHideControls();
-          }
-        }
+        togglePlayPause();
       }, 250);
     },
-    [clearHideControlsTimer, scheduleHideControls, handleAccumulativeSeek, toggleFullscreen, togglePlayPause]
+    [scheduleHideControls, handleAccumulativeSeek, toggleFullscreen, togglePlayPause]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -1872,12 +1865,12 @@ export function EpisodePlayer({
               className="w-full h-full object-contain bg-black"
             />
 
-            {/* Interactive gesture layer (mouse click = Play/Pause; touch single-tap = controls; double-tap = seek/fullscreen) */}
+            {/* Interactive gesture layer (mouse click / touch single-tap = Play/Pause; double-tap = seek/fullscreen) */}
             <div
               onPointerDown={handleStagePointerDown}
               onPointerUp={handleStagePointerUp}
               onPointerCancel={handleStagePointerCancel}
-              className="absolute inset-0 z-10 cursor-pointer"
+              className="absolute inset-0 z-10 cursor-pointer touch-manipulation"
             />
 
             {/* Seek feedback indicator */}
