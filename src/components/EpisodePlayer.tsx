@@ -1343,37 +1343,11 @@ export function EpisodePlayer({
         }
       };
 
-      // Mouse / pen click does not need double-tap gesture handling
-      if (e.pointerType !== 'touch') {
-        toggleStageControls();
-        return;
-      }
-
-      // Touch gestures: check for double tap (left/right seek or center fullscreen)
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
-      const region: 'left' | 'center' | 'right' =
-        ratio < 0.35 ? 'left' : ratio > 0.65 ? 'right' : 'center';
-
-      const now = Date.now();
-      const lastTap = lastTouchTapRef.current;
-
-      if (lastTap && now - lastTap.time <= 250 && lastTap.region === region) {
-        lastTouchTapRef.current = null;
-        if (region === 'left') {
-          handleAccumulativeSeek('left');
-        } else if (region === 'right') {
-          handleAccumulativeSeek('right');
-        } else {
-          void toggleFullscreen();
-        }
-        return;
-      }
-
-      lastTouchTapRef.current = { time: now, region };
+      // Qualquer toque ou clique na imagem alterna a barra de controles.
+      // Não executar seek, fullscreen ou reprodução nesse evento.
       toggleStageControls();
     },
-    [clearHideControlsTimer, reportActivity, handleAccumulativeSeek, toggleFullscreen]
+    [clearHideControlsTimer, reportActivity]
   );
 
   const handleStagePointerCancel = useCallback(() => {
