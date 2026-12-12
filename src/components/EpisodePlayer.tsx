@@ -82,7 +82,6 @@ export function EpisodePlayer({
   const hasCompletedRunRef = useRef(false);
   const isBufferingRef = useRef(false);
   const pendingHlsRecoveryRef = useRef<'network' | 'media' | null>(null);
-  const hideControlsTimerRef = useRef<number | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const seekFeedbackTimerRef = useRef<number | null>(null);
   const seekSequenceRef = useRef<{
@@ -194,43 +193,15 @@ export function EpisodePlayer({
     }
   }, []);
 
-  const clearHideControlsTimer = useCallback(() => {
-    if (hideControlsTimerRef.current !== null) {
-      window.clearTimeout(hideControlsTimerRef.current);
-      hideControlsTimerRef.current = null;
+  const reportActivity = useCallback(() => {
+    const player = videoJsPlayerRef.current;
+    if (player) {
+      player.userActive(true);
+      player.reportUserActivity();
+    } else {
+      setControlsVisible(true);
     }
   }, []);
-
-  const hasAutoHideBlocker = useCallback(() => {
-    return (
-      speedMenuOpenRef.current ||
-      isSeekingRef.current ||
-      isAdjustingVolumeRef.current ||
-      isHoveringControlsRef.current
-    );
-  }, []);
-
-  const scheduleHideControls = useCallback(() => {
-    clearHideControlsTimer();
-    setControlsVisible(true);
-    if (hasAutoHideBlocker()) {
-      return;
-    }
-    hideControlsTimerRef.current = window.setTimeout(() => {
-      hideControlsTimerRef.current = null;
-      if (!isMountedRef.current) return;
-      if (
-        videoRef.current &&
-        !videoRef.current.paused &&
-        !speedMenuOpenRef.current &&
-        !isSeekingRef.current &&
-        !isAdjustingVolumeRef.current &&
-        !isHoveringControlsRef.current
-      ) {
-        setControlsVisible(false);
-      }
-    }, 3000);
-  }, [clearHideControlsTimer, hasAutoHideBlocker]);
 
   const clearIframeLoadTimer = useCallback(() => {
     if (iframeLoadTimerRef.current !== null) {
@@ -314,7 +285,6 @@ export function EpisodePlayer({
       } catch {
         // Ignore cleanup errors
       }
-      clearHideControlsTimer();
       clearIframeLoadTimer();
       if (singleTapTimerRef.current !== null) {
         window.clearTimeout(singleTapTimerRef.current);
@@ -389,7 +359,7 @@ export function EpisodePlayer({
     };
   }, [hasStarted, resolvedRuntime]);
 
-  // Keep controls visible during active interactions and restart 3s timer when finished
+  // Keep controls visible during active interactions
   useEffect(() => {
     if (!hasStarted || resolvedRuntime?.mode === 'iframe') return;
 
@@ -400,13 +370,9 @@ export function EpisodePlayer({
       isAdjustingVolume ||
       isHoveringControls
     ) {
-      clearHideControlsTimer();
+      reportActivity();
       setControlsVisible(true);
       return;
-    }
-
-    if (controlsVisibleRef.current) {
-      scheduleHideControls();
     }
   }, [
     hasStarted,
@@ -416,8 +382,7 @@ export function EpisodePlayer({
     isSeeking,
     isAdjustingVolume,
     isHoveringControls,
-    clearHideControlsTimer,
-    scheduleHideControls,
+    reportActivity,
   ]);
 
   // Ensure volume-slider interaction lock never sticks if pointer is released outside slider
@@ -1024,14 +989,14 @@ export function EpisodePlayer({
       }
       void video.play();
       setIsPlaying(true);
-      scheduleHideControls();
+      reportActivity();
     } else {
       video.pause();
       setIsPlaying(false);
-      clearHideControlsTimer();
       setControlsVisible(true);
+      reportActivity();
     }
-  }, [clearHideControlsTimer, scheduleHideControls]);
+  }, [reportActivity]);
 
   const seekBy = useCallback(
     (deltaSeconds: number) => {
@@ -1040,9 +1005,9 @@ export function EpisodePlayer({
       const target = Math.max(0, Math.min(video.duration, video.currentTime + deltaSeconds));
       video.currentTime = target;
       setCurrentTime(target);
-      scheduleHideControls();
+      reportActivity();
     },
-    [scheduleHideControls]
+    [reportActivity]
   );
 
   const handleSkipOpening = useCallback(() => {
@@ -1061,8 +1026,8 @@ export function EpisodePlayer({
     const targetTime = Math.min(openingEndSeconds, maxTime);
     video.currentTime = targetTime;
     setCurrentTime(targetTime);
-    scheduleHideControls();
-  }, [openingEndSeconds, scheduleHideControls]);
+    reportActivity();
+  }, [openingEndSeconds, reportActivity]);
 
   const toggleMute = useCallback(() => {
     const video = videoRef.current;
@@ -1070,8 +1035,8 @@ export function EpisodePlayer({
     const nextMuted = !video.muted;
     video.muted = nextMuted;
     setIsMuted(nextMuted);
-    scheduleHideControls();
-  }, [scheduleHideControls]);
+    reportActivity();
+  }, [reportActivity]);
 
   const changeVolume = useCallback(
     (nextVol: number) => {
@@ -1083,9 +1048,9 @@ export function EpisodePlayer({
       }
       setVolume(clamped);
       setIsMuted(clamped === 0);
-      scheduleHideControls();
+      reportActivity();
     },
-    [scheduleHideControls]
+    [reportActivity]
   );
 
   const changePlaybackRate = useCallback(
@@ -1095,9 +1060,9 @@ export function EpisodePlayer({
         videoRef.current.playbackRate = rate;
       }
       setSpeedMenuOpen(false);
-      scheduleHideControls();
+      reportActivity();
     },
-    [scheduleHideControls]
+    [reportActivity]
   );
 
   const toggleFullscreen = useCallback(async () => {
@@ -1118,8 +1083,8 @@ export function EpisodePlayer({
         video.webkitEnterFullscreen();
       }
     }
-    scheduleHideControls();
-  }, [scheduleHideControls]);
+    reportActivity();
+  }, [reportActivity]);
 
   const handleAccumulativeSeek = useCallback((side: 'left' | 'right') => {
     const video = videoRef.current;
