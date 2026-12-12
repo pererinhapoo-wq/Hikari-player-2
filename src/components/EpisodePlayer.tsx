@@ -1309,8 +1309,7 @@ export function EpisodePlayer({
       x: e.clientX,
       y: e.clientY,
     };
-    reportActivity();
-  }, [reportActivity]);
+  }, []);
 
   const handleStagePointerUp = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1323,15 +1322,30 @@ export function EpisodePlayer({
         return;
       }
 
-      // Always show / keep controls visible immediately on tap/click
-      reportActivity();
-
       if (speedMenuOpenRef.current) {
         setSpeedMenuOpen(false);
       }
 
+      const toggleStageControls = () => {
+        if (controlsVisibleRef.current) {
+          controlsVisibleRef.current = false;
+          clearHideControlsTimer();
+          setControlsVisible(false);
+          const player = videoJsPlayerRef.current;
+          if (player) {
+            try {
+              player.userActive(false);
+            } catch {}
+          }
+        } else {
+          controlsVisibleRef.current = true;
+          reportActivity();
+        }
+      };
+
       // Mouse / pen click does not need double-tap gesture handling
       if (e.pointerType !== 'touch') {
+        toggleStageControls();
         return;
       }
 
@@ -1357,8 +1371,9 @@ export function EpisodePlayer({
       }
 
       lastTouchTapRef.current = { time: now, region };
+      toggleStageControls();
     },
-    [reportActivity, handleAccumulativeSeek, toggleFullscreen]
+    [clearHideControlsTimer, reportActivity, handleAccumulativeSeek, toggleFullscreen]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -1942,12 +1957,11 @@ export function EpisodePlayer({
               className="w-full h-full object-contain bg-black"
             />
 
-            {/* Interactive gesture layer (mouse click / touch single-tap = Play/Pause; double-tap = seek/fullscreen) */}
+            {/* Interactive gesture layer (tap/click = toggle controls visibility; double-tap = seek/fullscreen) */}
             <div
               onPointerDown={handleStagePointerDown}
               onPointerUp={handleStagePointerUp}
               onPointerCancel={handleStagePointerCancel}
-              onClick={reportActivity}
               className="absolute inset-0 z-10 cursor-pointer touch-manipulation"
             />
 
