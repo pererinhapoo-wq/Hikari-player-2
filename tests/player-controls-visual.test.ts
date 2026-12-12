@@ -20,39 +20,34 @@ describe('Hikari Player — Ajustes Visuais dos Controles de Reprodução', () =
     expect(playerSource).toContain('hover:bg-[#9333ea]');
   });
 
-  it('2. Exibe indicador central animado de Play/Pause branco sincronizado com a visibilidade dos controles', () => {
-    // Lógica robusta de verificação do estado real de reprodução e visibilidade dos controles
-    expect(playerSource).toContain('const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;');
-    expect(playerSource).toContain('const isActuallyPlaying = isPlaying && !isVideoPaused;');
+  it('2. Remove o indicador central animado sobre o vídeo preservando play/pause inferior, feedback de 10s e Video.js', () => {
+    // Indicador central animado ⏸/▶ removido da área do vídeo
+    expect(playerSource).not.toContain('const showCenterPlaybackIndicator =');
+    expect(playerSource).not.toContain('key="center-playback-indicator"');
+    expect(playerSource).not.toContain('key="indicator-play"');
+    expect(playerSource).not.toContain('key="indicator-pause"');
+
+    // Preserva o botão de play/pause dos controles inferiores
+    expect(playerSource).toContain('togglePlayPause');
+    expect(playerSource).toContain('aria-label={isPlaying ? \'Pausar\' : \'Reproduzir\'}');
+    expect(playerSource).toMatch(/<Pause\s+className="w-4\s+h-4\s+sm:w-5\s+sm:h-5\s+fill-current"\s*\/>/);
+    expect(playerSource).toMatch(/<Play\s+className="w-4\s+h-4\s+sm:w-5\s+sm:h-5\s+fill-current"\s*\/>/);
+
+    // Preserva os indicadores de avançar e retroceder 10 segundos
+    expect(playerSource).toContain('seekFeedback');
+    expect(playerSource).toContain('seekFeedback.side === \'left\' ? `−${seekFeedback.seconds}s` : `+${seekFeedback.seconds}s`');
+
+    // Preserva a visibilidade dos controles via Video.js e overlay
     expect(playerSource).toContain('const isControlsOverlayVisible =');
-    expect(playerSource).toContain('const showCenterPlaybackIndicator =');
-    expect(playerSource).toContain('isControlsOverlayVisible');
-
-    // Indicador central único, sem fundo ou círculo roxo, sem bloqueio de cliques/gestos e com transição suave entre ▶ e ⏸
-    expect(playerSource).toMatch(/\{showCenterPlaybackIndicator\s*&&\s*\(\s*<motion\.div[\s\S]*?key="center-playback-indicator"/);
-    expect(playerSource).toContain('pointer-events-auto absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2');
-    expect(playerSource).toContain('togglePlayPause()');
-    expect(playerSource).toContain('key="indicator-play"');
-    expect(playerSource).toContain('key="indicator-pause"');
-    expect(playerSource).toMatch(/<motion\.svg[\s\S]*?key="indicator-play"[\s\S]*?viewBox="0 0 24 24"/);
-    expect(playerSource).toMatch(/<motion\.svg[\s\S]*?key="indicator-pause"[\s\S]*?viewBox="0 0 24 24"[\s\S]*?<rect x="6" y="4" width="4" height="16" rx="1"/);
-    expect(playerSource).toMatch(/<rect x="14" y="4" width="4" height="16" rx="1"/);
-
-    // Sincronização de eventos reais do elemento <video>
-    expect(playerSource).toContain('onPlaying={() => {');
-    expect(playerSource).toContain('onEnded={() => {');
-    expect(playerSource).toContain('onWaiting={() => {');
-
-    // Reinício a partir do 0 caso o vídeo tenha terminado
-    expect(playerSource).toContain('video.currentTime = 0;');
+    expect(playerSource).toContain('reportActivity');
+    expect(playerSource).toContain("player.on('useractive'");
+    expect(playerSource).toContain("player.on('userinactive'");
   });
 
-  it('3. Garante que o botão central nunca fica sobreposto aos controles inferiores', () => {
+  it('3. Garante que os controles inferiores preservam camada z-30 e transição de visibilidade', () => {
     // Barra inferior com z-30 para sobrepor com segurança qualquer elemento de fundo
     expect(playerSource).toMatch(/className=\{`[^`]*bottom-2[^`]*z-30[^`]*rounded-xl\s+sm:rounded-2xl/);
-
-    // Botão central posicionado com transform translate para alinhamento geométrico perfeito
-    expect(playerSource).toContain('top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2');
+    expect(playerSource).toContain('isControlsOverlayVisible');
   });
 
   it('4. Reduz as dimensões do botão de velocidade e do texto', () => {

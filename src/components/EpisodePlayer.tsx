@@ -1439,19 +1439,8 @@ export function EpisodePlayer({
 
   const displayedTime = scrubTime ?? currentTime;
 
-  const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;
-  const isActuallyPlaying = isPlaying && !isVideoPaused;
-
   const isControlsOverlayVisible =
     controlsVisible || speedMenuOpen || isSeeking || isAdjustingVolume;
-
-  const showCenterPlaybackIndicator =
-    hasStarted &&
-    resolvedRuntime &&
-    resolvedRuntime.mode !== 'iframe' &&
-    !fatalError &&
-    !isLoadingSource &&
-    isControlsOverlayVisible;
 
   const showSkipOpening = isOpeningSkipVisible({
     currentTime,
@@ -1906,107 +1895,6 @@ export function EpisodePlayer({
               </div>
             )}
 
-            {/* Animated Play/Pause state indicator synchronized with controls visibility */}
-            <AnimatePresence>
-              {showCenterPlaybackIndicator && (
-                <motion.div
-                  key="center-playback-indicator"
-                  initial={
-                    prefersReducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, scale: 0.9 }
-                  }
-                  animate={
-                    prefersReducedMotion
-                      ? { opacity: 1 }
-                      : { opacity: 1, scale: 1 }
-                  }
-                  exit={
-                    prefersReducedMotion
-                      ? { opacity: 0 }
-                      : { opacity: 0, scale: 0.9 }
-                  }
-                  transition={
-                    prefersReducedMotion
-                      ? { duration: 0.01 }
-                      : { duration: 0.18, ease: 'easeOut' }
-                  }
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    togglePlayPause();
-                  }}
-                  role="button"
-                  aria-label={isActuallyPlaying ? 'Pausar' : 'Reproduzir'}
-                  className="pointer-events-auto absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 p-3 sm:p-4 rounded-full bg-black/30 hover:bg-black/50 active:scale-95 backdrop-blur-sm border border-white/10 flex items-center justify-center text-white select-none shadow-lg transition-transform duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]"
-                >
-                  <AnimatePresence mode="wait" initial={false}>
-                    {isActuallyPlaying ? (
-                      <motion.svg
-                        key="indicator-play"
-                        viewBox="0 0 24 24"
-                        className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
-                        aria-hidden="true"
-                        initial={
-                          prefersReducedMotion
-                            ? { opacity: 0 }
-                            : { opacity: 0, scale: 0.85 }
-                        }
-                        animate={
-                          prefersReducedMotion
-                            ? { opacity: 1 }
-                            : { opacity: 1, scale: 1 }
-                        }
-                        exit={
-                          prefersReducedMotion
-                            ? { opacity: 0 }
-                            : { opacity: 0, scale: 0.85 }
-                        }
-                        transition={
-                          prefersReducedMotion
-                            ? { duration: 0.01 }
-                            : { duration: 0.12, ease: 'easeOut' }
-                        }
-                      >
-                        <path
-                          d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.68-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z"
-                          fill="currentColor"
-                        />
-                      </motion.svg>
-                    ) : (
-                      <motion.svg
-                        key="indicator-pause"
-                        viewBox="0 0 24 24"
-                        className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
-                        aria-hidden="true"
-                        initial={
-                          prefersReducedMotion
-                            ? { opacity: 0 }
-                            : { opacity: 0, scale: 0.85 }
-                        }
-                        animate={
-                          prefersReducedMotion
-                            ? { opacity: 1 }
-                            : { opacity: 1, scale: 1 }
-                        }
-                        exit={
-                          prefersReducedMotion
-                            ? { opacity: 0 }
-                            : { opacity: 0, scale: 0.85 }
-                        }
-                        transition={
-                          prefersReducedMotion
-                            ? { duration: 0.01 }
-                            : { duration: 0.12, ease: 'easeOut' }
-                        }
-                      >
-                        <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" />
-                        <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" />
-                      </motion.svg>
-                    )}
-                  </AnimatePresence>
-                </motion.div>
-              )}
-            </AnimatePresence>
 
             {/* Skip Opening button (HTML5 / HLS playback only) */}
             <AnimatePresence>
