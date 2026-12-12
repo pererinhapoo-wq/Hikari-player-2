@@ -1326,6 +1326,14 @@ export function EpisodePlayer({
         setSpeedMenuOpen(false);
       }
 
+      const container = containerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const x = e.clientX - rect.left;
+      const region: 'left' | 'center' | 'right' =
+        x < rect.width * 0.35 ? 'left' : x > rect.width * 0.65 ? 'right' : 'center';
+
       const toggleStageControls = () => {
         if (controlsVisibleRef.current) {
           controlsVisibleRef.current = false;
@@ -1343,11 +1351,47 @@ export function EpisodePlayer({
         }
       };
 
-      // Qualquer toque ou clique na imagem alterna a barra de controles.
-      // Não executar seek, fullscreen ou reprodução nesse evento.
-      toggleStageControls();
+      if (region === 'center') {
+        if (singleTapTimerRef.current !== null) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        toggleStageControls();
+        return;
+      }
+
+      // Left or Right region (side taps for double-tap seek)
+      const now = Date.now();
+      const seq = seekSequenceRef.current;
+      const DOUBLE_TAP_WINDOW = 400;
+
+      if (seq && seq.side === region && (now - seq.lastTapTime) <= DOUBLE_TAP_WINDOW) {
+        if (singleTapTimerRef.current !== null) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        handleAccumulativeSeek(region);
+      } else {
+        if (singleTapTimerRef.current !== null) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        const video = videoRef.current;
+        seekSequenceRef.current = {
+          side: region,
+          baseTime: video ? video.currentTime : 0,
+          count: 0,
+          lastTapTime: now,
+        };
+
+        singleTapTimerRef.current = window.setTimeout(() => {
+          singleTapTimerRef.current = null;
+          seekSequenceRef.current = null;
+          toggleStageControls();
+        }, DOUBLE_TAP_WINDOW);
+      }
     },
-    [clearHideControlsTimer, reportActivity]
+    [clearHideControlsTimer, handleAccumulativeSeek, reportActivity]
   );
 
   const handleStagePointerCancel = useCallback(() => {
