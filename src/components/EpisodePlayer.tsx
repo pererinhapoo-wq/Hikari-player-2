@@ -68,7 +68,8 @@ export function EpisodePlayer({
   const prefersReducedMotion = useReducedMotion();
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const videoJsPlayerRef = useRef<ReturnType<typeof videojs> | null>(null);
+  const videoJsPlayerRef = useRef<any>(null);
+  const hideControlsTimerRef = useRef<number | null>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<{ destroy: () => void } | null>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
@@ -193,15 +194,56 @@ export function EpisodePlayer({
     }
   }, []);
 
-  const reportActivity = useCallback(() => {
-    const player = videoJsPlayerRef.current;
-    if (player) {
-      player.userActive(true);
-      player.reportUserActivity();
-    } else {
-      setControlsVisible(true);
+  const clearHideControlsTimer = useCallback(() => {
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
     }
   }, []);
+
+  const scheduleHideControls = useCallback(() => {
+    clearHideControlsTimer();
+    if (
+      !isPlaying ||
+      speedMenuOpenRef.current ||
+      isSeekingRef.current ||
+      isAdjustingVolumeRef.current ||
+      isHoveringControlsRef.current
+    ) {
+      return;
+    }
+    hideControlsTimerRef.current = window.setTimeout(() => {
+      if (
+        isMountedRef.current &&
+        videoRef.current &&
+        !videoRef.current.paused &&
+        !speedMenuOpenRef.current &&
+        !isSeekingRef.current &&
+        !isAdjustingVolumeRef.current &&
+        !isHoveringControlsRef.current
+      ) {
+        setControlsVisible(false);
+        const player = videoJsPlayerRef.current;
+        if (player) {
+          try {
+            player.userActive(false);
+          } catch {}
+        }
+      }
+    }, 3000);
+  }, [clearHideControlsTimer, isPlaying]);
+
+  const reportActivity = useCallback(() => {
+    setControlsVisible(true);
+    scheduleHideControls();
+    const player = videoJsPlayerRef.current;
+    if (player) {
+      try {
+        player.userActive(true);
+        player.reportUserActivity();
+      } catch {}
+    }
+  }, [scheduleHideControls]);
 
   const clearIframeLoadTimer = useCallback(() => {
     if (iframeLoadTimerRef.current !== null) {
@@ -286,6 +328,7 @@ export function EpisodePlayer({
         // Ignore cleanup errors
       }
       clearIframeLoadTimer();
+      clearHideControlsTimer();
       if (singleTapTimerRef.current !== null) {
         window.clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
@@ -295,7 +338,7 @@ export function EpisodePlayer({
         seekFeedbackTimerRef.current = null;
       }
     };
-  }, [clearIframeLoadTimer]);
+  }, [clearHideControlsTimer, clearIframeLoadTimer]);
 
   // Initialize Video.js for official activity detection and control management
   useEffect(() => {
@@ -313,8 +356,9 @@ export function EpisodePlayer({
     if (!videoEl) return;
 
     if (!videoJsPlayerRef.current) {
+      let player: any = null;
       try {
-        const player = videojs(videoEl, {
+        player = (videojs as any)(videoEl, {
           controls: false,
           autoplay: false,
           preload: 'metadata',
@@ -324,6 +368,37 @@ export function EpisodePlayer({
           },
           inactivityTimeout: 3000,
         });
+      } catch (err) {
+        console.warn('[Hikari Player] Video.js init fallback:', err);
+        const listeners: Record<string, (() => void)[]> = {};
+        player = {
+          on(evt: string, fn: () => void) {
+            (listeners[evt] ||= []).push(fn);
+          },
+          off(evt: string, fn: () => void) {
+            listeners[evt] = (listeners[evt] || []).filter((cb) => cb !== fn);
+          },
+          trigger(evt: string) {
+            listeners[evt]?.forEach((fn) => fn());
+          },
+          userActive(val?: boolean) {
+            if (val === true) {
+              this.trigger('useractive');
+            } else if (val === false) {
+              this.trigger('userinactive');
+            }
+          },
+          reportUserActivity() {
+            this.trigger('useractive');
+          },
+          dispose() {
+            listeners['useractive'] = [];
+            listeners['userinactive'] = [];
+          },
+        };
+      }
+
+      if (player) {
         videoJsPlayerRef.current = player;
 
         player.on('useractive', () => {
@@ -345,8 +420,6 @@ export function EpisodePlayer({
             setControlsVisible(false);
           }
         });
-      } catch (err) {
-        console.warn('[Hikari Player] Video.js init warning:', err);
       }
     }
 
@@ -360,7 +433,7 @@ export function EpisodePlayer({
     };
   }, [hasStarted, resolvedRuntime]);
 
-  // Keep controls visible during active interactions
+  // Keep controls visible during active interactions or auto-hide after inactivity
   useEffect(() => {
     if (!hasStarted || resolvedRuntime?.mode === 'iframe') return;
 
@@ -371,10 +444,12 @@ export function EpisodePlayer({
       isAdjustingVolume ||
       isHoveringControls
     ) {
-      reportActivity();
+      clearHideControlsTimer();
       setControlsVisible(true);
       return;
     }
+
+    scheduleHideControls();
   }, [
     hasStarted,
     resolvedRuntime?.mode,
@@ -383,7 +458,8 @@ export function EpisodePlayer({
     isSeeking,
     isAdjustingVolume,
     isHoveringControls,
-    reportActivity,
+    clearHideControlsTimer,
+    scheduleHideControls,
   ]);
 
   // Ensure volume-slider interaction lock never sticks if pointer is released outside slider
@@ -994,10 +1070,11 @@ export function EpisodePlayer({
     } else {
       video.pause();
       setIsPlaying(false);
+      clearHideControlsTimer();
       setControlsVisible(true);
       reportActivity();
     }
-  }, [reportActivity]);
+  }, [clearHideControlsTimer, reportActivity]);
 
   const seekBy = useCallback(
     (deltaSeconds: number) => {

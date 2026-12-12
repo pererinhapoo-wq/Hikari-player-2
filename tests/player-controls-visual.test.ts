@@ -89,4 +89,22 @@ describe('Hikari Player — Ajustes Visuais dos Controles de Reprodução', () =
     expect(playerSource).toContain('handleScrubberPointerDown');
     expect(playerSource).toContain('handleSkipOpening');
   });
+
+  it('8. Restaura comportamento de toque na área do vídeo e ocultação automática após inatividade', () => {
+    // Timer de inatividade restaura 3000ms e controle unificado
+    expect(playerSource).toContain('scheduleHideControls');
+    expect(playerSource).toContain('clearHideControlsTimer');
+    expect(playerSource).toContain('hideControlsTimerRef');
+
+    // Ao interagir com a imagem do vídeo, setControlsVisible(true) e scheduleHideControls são acionados imediatamente
+    expect(playerSource).toMatch(/const reportActivity = useCallback\(\(\) => \{\s*setControlsVisible\(true\);\s*scheduleHideControls\(\);/);
+
+    // O toque na área do vídeo nunca alterna reprodução/pausa
+    expect(playerSource).toContain('onPointerDown={handleStagePointerDown}');
+    expect(playerSource).toContain('onPointerUp={handleStagePointerUp}');
+    expect(playerSource).toContain('onClick={reportActivity}');
+
+    // Quando pausado, o timer é limpo e os controles permanecem visíveis
+    expect(playerSource).toMatch(/if\s*\(\s*!isPlaying[\s\S]*?\)\s*\{\s*clearHideControlsTimer\(\);\s*setControlsVisible\(true\);/);
+  });
 });
