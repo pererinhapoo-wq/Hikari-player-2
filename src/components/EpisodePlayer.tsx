@@ -1436,15 +1436,16 @@ export function EpisodePlayer({
   const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;
   const isActuallyPlaying = isPlaying && !isVideoPaused;
 
-  const showPauseIndicator =
+  const isControlsOverlayVisible =
+    controlsVisible || speedMenuOpen || isSeeking || isAdjustingVolume;
+
+  const showCenterPlaybackIndicator =
     hasStarted &&
     resolvedRuntime &&
     resolvedRuntime.mode !== 'iframe' &&
     !fatalError &&
     !isLoadingSource &&
-    !isActuallyPlaying &&
-    isVideoPaused &&
-    controlsVisible;
+    isControlsOverlayVisible;
 
   const showSkipOpening = isOpeningSkipVisible({
     currentTime,
@@ -1900,38 +1901,100 @@ export function EpisodePlayer({
               </div>
             )}
 
-            {/* Visual pause indicator synchronized with controls */}
+            {/* Animated Play/Pause state indicator synchronized with controls visibility */}
             <AnimatePresence>
-              {showPauseIndicator && (
-                <motion.button
-                  key="center-pause-indicator"
-                  type="button"
-                  initial={{ opacity: 0, scale: 0.94 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.94 }}
-                  transition={{ duration: 0.15, ease: 'easeOut' }}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onPointerUp={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    togglePlayPause();
-                  }}
-                  aria-label={videoRef.current?.ended ? 'Reiniciar reprodução' : 'Continuar reprodução'}
-                  className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex items-center justify-center p-2 text-white cursor-pointer select-none focus-visible:outline-none"
+              {showCenterPlaybackIndicator && (
+                <motion.div
+                  key="center-playback-indicator"
+                  initial={
+                    prefersReducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, scale: 0.9 }
+                  }
+                  animate={
+                    prefersReducedMotion
+                      ? { opacity: 1 }
+                      : { opacity: 1, scale: 1 }
+                  }
+                  exit={
+                    prefersReducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, scale: 0.9 }
+                  }
+                  transition={
+                    prefersReducedMotion
+                      ? { duration: 0.01 }
+                      : { duration: 0.18, ease: 'easeOut' }
+                  }
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex items-center justify-center text-white select-none"
                 >
-                  {videoRef.current?.ended ? (
-                    <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.6)]" />
-                  ) : (
-                    <svg
-                      viewBox="0 0 24 24"
-                      className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.6)]"
-                      aria-hidden="true"
-                    >
-                      <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" />
-                      <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" />
-                    </svg>
-                  )}
-                </motion.button>
+                  <AnimatePresence mode="wait" initial={false}>
+                    {isActuallyPlaying ? (
+                      <motion.svg
+                        key="indicator-play"
+                        viewBox="0 0 24 24"
+                        className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
+                        aria-hidden="true"
+                        initial={
+                          prefersReducedMotion
+                            ? { opacity: 0 }
+                            : { opacity: 0, scale: 0.85 }
+                        }
+                        animate={
+                          prefersReducedMotion
+                            ? { opacity: 1 }
+                            : { opacity: 1, scale: 1 }
+                        }
+                        exit={
+                          prefersReducedMotion
+                            ? { opacity: 0 }
+                            : { opacity: 0, scale: 0.85 }
+                        }
+                        transition={
+                          prefersReducedMotion
+                            ? { duration: 0.01 }
+                            : { duration: 0.12, ease: 'easeOut' }
+                        }
+                      >
+                        <path
+                          d="M8 5.14v13.72a1 1 0 0 0 1.52.85l10.68-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z"
+                          fill="currentColor"
+                        />
+                      </motion.svg>
+                    ) : (
+                      <motion.svg
+                        key="indicator-pause"
+                        viewBox="0 0 24 24"
+                        className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.65)]"
+                        aria-hidden="true"
+                        initial={
+                          prefersReducedMotion
+                            ? { opacity: 0 }
+                            : { opacity: 0, scale: 0.85 }
+                        }
+                        animate={
+                          prefersReducedMotion
+                            ? { opacity: 1 }
+                            : { opacity: 1, scale: 1 }
+                        }
+                        exit={
+                          prefersReducedMotion
+                            ? { opacity: 0 }
+                            : { opacity: 0, scale: 0.85 }
+                        }
+                        transition={
+                          prefersReducedMotion
+                            ? { duration: 0.01 }
+                            : { duration: 0.12, ease: 'easeOut' }
+                        }
+                      >
+                        <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" />
+                        <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" />
+                      </motion.svg>
+                    )}
+                  </AnimatePresence>
+                </motion.div>
               )}
             </AnimatePresence>
 
@@ -1992,7 +2055,7 @@ export function EpisodePlayer({
               onPointerUp={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
               className={`absolute inset-x-2 bottom-2 sm:inset-x-4 sm:bottom-4 z-30 rounded-xl sm:rounded-2xl bg-black/75 backdrop-blur-md border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.55)] px-2 sm:px-4 pt-1.5 pb-1.5 sm:pt-2 sm:pb-2 transition-all duration-200 ${
-                controlsVisible || speedMenuOpen || isSeeking || isAdjustingVolume
+                isControlsOverlayVisible
                   ? 'opacity-100 translate-y-0'
                   : 'opacity-0 translate-y-2 pointer-events-none'
               }`}

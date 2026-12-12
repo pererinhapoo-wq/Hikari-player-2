@@ -20,18 +20,21 @@ describe('Hikari Player — Ajustes Visuais dos Controles de Reprodução', () =
     expect(playerSource).toContain('hover:bg-[#9333ea]');
   });
 
-  it('2. Garante que o botão central é ocultado durante a reprodução e reaparece quando pausado/terminado com indicador SVG limpo', () => {
+  it('2. Exibe indicador central animado de Play/Pause branco sincronizado com a visibilidade dos controles', () => {
     // Lógica robusta de verificação do estado real de reprodução e visibilidade dos controles
     expect(playerSource).toContain('const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;');
     expect(playerSource).toContain('const isActuallyPlaying = isPlaying && !isVideoPaused;');
-    expect(playerSource).toContain('const showPauseIndicator =');
-    expect(playerSource).toContain('!isActuallyPlaying');
-    expect(playerSource).toContain('isVideoPaused');
-    expect(playerSource).toContain('controlsVisible');
+    expect(playerSource).toContain('const isControlsOverlayVisible =');
+    expect(playerSource).toContain('const showCenterPlaybackIndicator =');
+    expect(playerSource).toContain('isControlsOverlayVisible');
 
-    // Indicador visual central de pausa com SVG de duas barras brancas sincronizado com controles
-    expect(playerSource).toMatch(/\{showPauseIndicator\s*&&\s*\(\s*<motion\.button[\s\S]*?key="center-pause-indicator"/);
-    expect(playerSource).toMatch(/<svg[\s\S]*?viewBox="0 0 24 24"[\s\S]*?<rect x="6" y="4" width="4" height="16" rx="1"/);
+    // Indicador central único, sem fundo ou círculo roxo, sem bloqueio de cliques/gestos e com transição suave entre ▶ e ⏸
+    expect(playerSource).toMatch(/\{showCenterPlaybackIndicator\s*&&\s*\(\s*<motion\.div[\s\S]*?key="center-playback-indicator"/);
+    expect(playerSource).toContain('pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2');
+    expect(playerSource).toContain('key="indicator-play"');
+    expect(playerSource).toContain('key="indicator-pause"');
+    expect(playerSource).toMatch(/<motion\.svg[\s\S]*?key="indicator-play"[\s\S]*?viewBox="0 0 24 24"/);
+    expect(playerSource).toMatch(/<motion\.svg[\s\S]*?key="indicator-pause"[\s\S]*?viewBox="0 0 24 24"[\s\S]*?<rect x="6" y="4" width="4" height="16" rx="1"/);
     expect(playerSource).toMatch(/<rect x="14" y="4" width="4" height="16" rx="1"/);
 
     // Sincronização de eventos reais do elemento <video>
