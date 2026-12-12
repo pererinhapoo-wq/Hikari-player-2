@@ -67,29 +67,27 @@ function PublicEpisodePage() {
   }
 
   const { episode } = data;
-  const hasSeparateMetaAndTitle = Boolean(
-    episode.episode_title && (episode.anime_name || episode.episode_number)
-  );
+  const displayTitle = (() => {
+    const anime = episode.anime_name;
+    const epNum = episode.episode_number;
+    const epTitle = episode.episode_title;
+
+    if (anime && epNum) {
+      return `${anime} - Episódio ${epNum}${epTitle && epTitle !== `Episódio ${epNum}` && epTitle !== epNum ? ` - ${epTitle}` : ''}`;
+    }
+    if (anime && epTitle) {
+      return `${anime} - ${epTitle}`;
+    }
+    return episode.title || epTitle || 'Episódio';
+  })();
 
   return (
     <main className="min-h-screen bg-transparent flex flex-col items-center justify-center px-4 sm:px-8 py-6 sm:py-10">
       <div className="w-full max-w-5xl space-y-4">
-        <header className="hikari-header-enter flex items-baseline justify-between gap-4">
-          <div className="min-w-0 space-y-1">
-            {hasSeparateMetaAndTitle && (
-              <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-slate-400">
-                {episode.anime_name && (
-                  <span className="font-medium text-slate-300">{episode.anime_name}</span>
-                )}
-                {episode.episode_number && (
-                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/10 text-xs font-mono font-semibold text-slate-200 tabular-nums">
-                    Episódio {episode.episode_number}
-                  </span>
-                )}
-              </div>
-            )}
-            <h1 className="text-lg sm:text-2xl font-semibold tracking-tight text-white text-balance">
-              {hasSeparateMetaAndTitle ? episode.episode_title : episode.title}
+        <header className="hikari-header-enter flex items-center justify-between gap-3 sm:gap-4">
+          <div className="min-w-0 flex-1">
+            <h1 className="text-xs sm:text-sm md:text-base lg:text-xl font-semibold tracking-tight text-white whitespace-nowrap">
+              {displayTitle}
             </h1>
           </div>
           <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">

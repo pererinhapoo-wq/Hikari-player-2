@@ -30,7 +30,8 @@ describe('Hikari Player — Ajustes Visuais dos Controles de Reprodução', () =
 
     // Indicador central único, sem fundo ou círculo roxo, sem bloqueio de cliques/gestos e com transição suave entre ▶ e ⏸
     expect(playerSource).toMatch(/\{showCenterPlaybackIndicator\s*&&\s*\(\s*<motion\.div[\s\S]*?key="center-playback-indicator"/);
-    expect(playerSource).toContain('pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2');
+    expect(playerSource).toContain('pointer-events-auto absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2');
+    expect(playerSource).toContain('togglePlayPause()');
     expect(playerSource).toContain('key="indicator-play"');
     expect(playerSource).toContain('key="indicator-pause"');
     expect(playerSource).toMatch(/<motion\.svg[\s\S]*?key="indicator-play"[\s\S]*?viewBox="0 0 24 24"/);

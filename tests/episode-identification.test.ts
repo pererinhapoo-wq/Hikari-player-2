@@ -551,11 +551,11 @@ describe('Identificação independente: Nome do anime, Número do episódio e T�
       path.resolve(process.cwd(), 'src/routes/admin.tsx'),
       'utf8'
     );
-    expect(playerRouteSource).toContain('Episódio {episode.episode_number}');
+    expect(playerRouteSource).toContain('episode.episode_number');
     expect(playerRouteSource).toContain('episode.anime_name');
     expect(playerRouteSource).toContain('episode.episode_title');
     expect(adminRouteSource).toContain('Ep. {ep.episode_number}');
     expect(adminRouteSource).toContain('Episódio {ep.episode_number}');
-    expect(adminRouteSource).toContain('formatEpisodeIdentification(res.episode)');
+    expect(adminRouteSource).toContain('formatEpisodeIdentification(saveOutcome.episode)');
   });
 });

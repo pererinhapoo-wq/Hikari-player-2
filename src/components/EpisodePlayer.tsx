@@ -1214,16 +1214,16 @@ export function EpisodePlayer({
         return;
       }
 
-      // Mouse / pen click preserves immediate Play/Pause behavior
+      // Mouse / pen click shows/keeps controls visible
       if (e.pointerType !== 'touch') {
         if (speedMenuOpenRef.current) {
           setSpeedMenuOpen(false);
         }
-        togglePlayPause();
+        scheduleHideControls();
         return;
       }
 
-      // Touch gestures: single tap toggles play/pause; double tap seeks or toggles fullscreen
+      // Touch gestures: single tap shows controls; double tap seeks or toggles fullscreen
       const rect = e.currentTarget.getBoundingClientRect();
       const ratio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
       const region: 'left' | 'center' | 'right' =
@@ -1265,10 +1265,10 @@ export function EpisodePlayer({
           return;
         }
 
-        togglePlayPause();
+        scheduleHideControls();
       }, 250);
     },
-    [scheduleHideControls, handleAccumulativeSeek, toggleFullscreen, togglePlayPause]
+    [scheduleHideControls, handleAccumulativeSeek, toggleFullscreen]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -1597,9 +1597,7 @@ export function EpisodePlayer({
 
         {/* ACTIVE PLAYBACK: Iframe mode */}
         {hasStarted && resolvedRuntime?.mode === 'iframe' && !fatalError && (() => {
-          const currentOrigin =
-            typeof window !== 'undefined' ? window.location.origin : undefined;
-          const iframeProps = getIframeElementProps(resolvedRuntime.url, currentOrigin);
+          const iframeProps = getIframeElementProps(resolvedRuntime.url);
           return (
             <>
               <iframe
@@ -1919,8 +1917,13 @@ export function EpisodePlayer({
                       ? { duration: 0.01 }
                       : { duration: 0.18, ease: 'easeOut' }
                   }
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex items-center justify-center text-white select-none"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePlayPause();
+                  }}
+                  role="button"
+                  aria-label={isActuallyPlaying ? 'Pausar' : 'Reproduzir'}
+                  className="pointer-events-auto absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 p-3 sm:p-4 rounded-full bg-black/30 hover:bg-black/50 active:scale-95 backdrop-blur-sm border border-white/10 flex items-center justify-center text-white select-none shadow-lg transition-transform duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]"
                 >
                   <AnimatePresence mode="wait" initial={false}>
                     {isActuallyPlaying ? (
