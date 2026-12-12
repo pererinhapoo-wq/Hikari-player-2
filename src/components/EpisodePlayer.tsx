@@ -91,6 +91,14 @@ export function EpisodePlayer({
     count: number;
     lastTapTime: number;
   } | null>(null);
+  const sideTapRef = useRef<{
+    side: 'left' | 'right';
+    count: number;
+    baseTime: number;
+    lastTapTime: number;
+    singleTapTimer: number | null;
+    clearTimer: number | null;
+  } | null>(null);
   const isMountedRef = useRef(true);
 
   const [hasStarted, setHasStarted] = useState(false);
@@ -336,6 +344,11 @@ export function EpisodePlayer({
       if (seekFeedbackTimerRef.current !== null) {
         window.clearTimeout(seekFeedbackTimerRef.current);
         seekFeedbackTimerRef.current = null;
+      }
+      if (sideTapRef.current) {
+        if (sideTapRef.current.singleTapTimer) window.clearTimeout(sideTapRef.current.singleTapTimer);
+        if (sideTapRef.current.clearTimer) window.clearTimeout(sideTapRef.current.clearTimer);
+        sideTapRef.current = null;
       }
     };
   }, [clearHideControlsTimer, clearIframeLoadTimer]);
@@ -1302,7 +1315,7 @@ export function EpisodePlayer({
   );
 
   const handleStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType !== 'touch' && e.button !== 0) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     pointerDownInfoRef.current = {
       pointerId: e.pointerId,
       pointerType: e.pointerType,
@@ -1352,46 +1365,103 @@ export function EpisodePlayer({
       };
 
       if (region === 'center') {
-        if (singleTapTimerRef.current !== null) {
-          window.clearTimeout(singleTapTimerRef.current);
-          singleTapTimerRef.current = null;
+        if (sideTapRef.current) {
+          if (sideTapRef.current.singleTapTimer) window.clearTimeout(sideTapRef.current.singleTapTimer);
+          if (sideTapRef.current.clearTimer) window.clearTimeout(sideTapRef.current.clearTimer);
+          sideTapRef.current = null;
         }
         toggleStageControls();
         return;
       }
 
-      // Left or Right region (side taps for double-tap seek)
+      // Left or Right region (progressive double-tap / multi-tap seek)
       const now = Date.now();
-      const seq = seekSequenceRef.current;
-      const DOUBLE_TAP_WINDOW = 400;
+      const st = sideTapRef.current;
+      const DOUBLE_TAP_WINDOW = 500;
+      const INACTIVITY_TIMEOUT = 900;
 
-      if (seq && seq.side === region && (now - seq.lastTapTime) <= DOUBLE_TAP_WINDOW) {
-        if (singleTapTimerRef.current !== null) {
-          window.clearTimeout(singleTapTimerRef.current);
-          singleTapTimerRef.current = null;
-        }
-        handleAccumulativeSeek(region);
+      let newCount = 1;
+      let baseTime = videoRef.current ? videoRef.current.currentTime : 0;
+
+      if (st && st.side === region && (now - st.lastTapTime) <= DOUBLE_TAP_WINDOW) {
+        newCount = st.count + 1;
+        baseTime = st.baseTime;
+        if (st.singleTapTimer) window.clearTimeout(st.singleTapTimer);
+        if (st.clearTimer) window.clearTimeout(st.clearTimer);
       } else {
-        if (singleTapTimerRef.current !== null) {
-          window.clearTimeout(singleTapTimerRef.current);
-          singleTapTimerRef.current = null;
+        if (st) {
+          if (st.singleTapTimer) window.clearTimeout(st.singleTapTimer);
+          if (st.clearTimer) window.clearTimeout(st.clearTimer);
         }
-        const video = videoRef.current;
-        seekSequenceRef.current = {
-          side: region,
-          baseTime: video ? video.currentTime : 0,
-          count: 0,
-          lastTapTime: now,
-        };
+      }
 
-        singleTapTimerRef.current = window.setTimeout(() => {
-          singleTapTimerRef.current = null;
-          seekSequenceRef.current = null;
-          toggleStageControls();
-        }, DOUBLE_TAP_WINDOW);
+      const video = videoRef.current;
+      if (!video || !Number.isFinite(video.duration)) return;
+
+      if (newCount === 1) {
+        const singleTimer = window.setTimeout(() => {
+          if (sideTapRef.current && sideTapRef.current.side === region && sideTapRef.current.count === 1) {
+            sideTapRef.current = null;
+            toggleStageControls();
+          }
+        }, 280);
+
+        const clearTimer = window.setTimeout(() => {
+          if (sideTapRef.current && sideTapRef.current.side === region) {
+            sideTapRef.current = null;
+            if (isMountedRef.current) {
+              setSeekFeedback(null);
+            }
+          }
+        }, INACTIVITY_TIMEOUT);
+
+        sideTapRef.current = {
+          side: region,
+          count: 1,
+          baseTime,
+          lastTapTime: now,
+          singleTapTimer: singleTimer,
+          clearTimer,
+        };
+      } else {
+        const seconds = (newCount - 1) * 10;
+        const delta = region === 'left' ? -seconds : seconds;
+        const target = Math.max(0, Math.min(video.duration, baseTime + delta));
+
+        video.currentTime = target;
+        setCurrentTime(target);
+        reportActivity();
+
+        if (seekFeedbackTimerRef.current !== null) {
+          window.clearTimeout(seekFeedbackTimerRef.current);
+        }
+
+        setSeekFeedback({
+          side: region,
+          seconds,
+          key: now,
+        });
+
+        const clearTimer = window.setTimeout(() => {
+          if (sideTapRef.current && sideTapRef.current.side === region) {
+            sideTapRef.current = null;
+            if (isMountedRef.current) {
+              setSeekFeedback(null);
+            }
+          }
+        }, INACTIVITY_TIMEOUT);
+
+        sideTapRef.current = {
+          side: region,
+          count: newCount,
+          baseTime,
+          lastTapTime: now,
+          singleTapTimer: null,
+          clearTimer,
+        };
       }
     },
-    [clearHideControlsTimer, handleAccumulativeSeek, reportActivity]
+    [clearHideControlsTimer, reportActivity]
   );
 
   const handleStagePointerCancel = useCallback(() => {
