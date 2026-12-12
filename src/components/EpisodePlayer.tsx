@@ -962,9 +962,10 @@ export function EpisodePlayer({
     } else {
       video.pause();
       setIsPlaying(false);
+      clearHideControlsTimer();
+      setControlsVisible(true);
     }
-    scheduleHideControls();
-  }, [scheduleHideControls]);
+  }, [clearHideControlsTimer, scheduleHideControls]);
 
   const seekBy = useCallback(
     (deltaSeconds: number) => {
@@ -1263,16 +1264,14 @@ export function EpisodePlayer({
           return;
         }
 
-        if (videoRef.current && videoRef.current.paused) {
-          setControlsVisible(true);
-          return;
-        }
-
         if (controlsVisibleRef.current) {
           clearHideControlsTimer();
           setControlsVisible(false);
         } else {
-          scheduleHideControls();
+          setControlsVisible(true);
+          if (videoRef.current && !videoRef.current.paused) {
+            scheduleHideControls();
+          }
         }
       }, 250);
     },
@@ -1437,14 +1436,15 @@ export function EpisodePlayer({
   const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;
   const isActuallyPlaying = isPlaying && !isVideoPaused;
 
-  const showCenterPlay =
+  const showPauseIndicator =
     hasStarted &&
     resolvedRuntime &&
     resolvedRuntime.mode !== 'iframe' &&
     !fatalError &&
     !isLoadingSource &&
     !isActuallyPlaying &&
-    isVideoPaused;
+    isVideoPaused &&
+    controlsVisible;
 
   const showSkipOpening = isOpeningSkipVisible({
     currentTime,
@@ -1900,45 +1900,40 @@ export function EpisodePlayer({
               </div>
             )}
 
-            {/* Visual pause indicator */}
+            {/* Visual pause indicator synchronized with controls */}
             <AnimatePresence>
-              {hasStarted &&
-                resolvedRuntime &&
-                resolvedRuntime.mode !== 'iframe' &&
-                !fatalError &&
-                !isLoadingSource &&
-                isVideoPaused && (
-                  <motion.div
-                    key="visual-pause-indicator"
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    transition={{ duration: 0.2, ease: 'easeOut' }}
-                    className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-25 flex items-center justify-center px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-black/70 backdrop-blur-md border border-white/15 text-white shadow-2xl"
-                  >
-                    <span className="text-base sm:text-lg font-mono font-bold tracking-wider leading-none select-none">
-                      ⏸
-                    </span>
-                  </motion.div>
-                )}
+              {showPauseIndicator && (
+                <motion.button
+                  key="center-pause-indicator"
+                  type="button"
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={{ duration: 0.15, ease: 'easeOut' }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePlayPause();
+                  }}
+                  aria-label={videoRef.current?.ended ? 'Reiniciar reprodução' : 'Continuar reprodução'}
+                  className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex items-center justify-center p-2 text-white cursor-pointer select-none focus-visible:outline-none"
+                >
+                  {videoRef.current?.ended ? (
+                    <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.6)]" />
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="w-7 h-7 sm:w-8 sm:h-8 text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.6)]"
+                      aria-hidden="true"
+                    >
+                      <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" />
+                      <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" />
+                    </svg>
+                  )}
+                </motion.button>
+              )}
             </AnimatePresence>
-
-            {/* Center Play button when paused or ended */}
-            {showCenterPlay && (
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onPointerUp={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  togglePlayPause();
-                }}
-                aria-label="Continuar reprodução"
-                className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 w-12 h-12 sm:w-14 sm:h-14 md:w-16 md:h-16 rounded-full bg-[#a855f7] hover:bg-[#9333ea] text-white flex items-center justify-center shadow-[0_0_24px_rgba(168,85,247,0.45)] transition-all duration-150 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#a855f7]/50 cursor-pointer"
-              >
-                <Play className="w-5 h-5 sm:w-6 sm:h-6 md:w-7 md:h-7 fill-current ml-0.5 md:ml-1" />
-              </button>
-            )}
 
             {/* Skip Opening button (HTML5 / HLS playback only) */}
             <AnimatePresence>
@@ -1997,7 +1992,7 @@ export function EpisodePlayer({
               onPointerUp={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
               className={`absolute inset-x-2 bottom-2 sm:inset-x-4 sm:bottom-4 z-30 rounded-xl sm:rounded-2xl bg-black/75 backdrop-blur-md border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.55)] px-2 sm:px-4 pt-1.5 pb-1.5 sm:pt-2 sm:pb-2 transition-all duration-200 ${
-                controlsVisible || !isPlaying || speedMenuOpen || isSeeking || isAdjustingVolume
+                controlsVisible || speedMenuOpen || isSeeking || isAdjustingVolume
                   ? 'opacity-100 translate-y-0'
                   : 'opacity-0 translate-y-2 pointer-events-none'
               }`}

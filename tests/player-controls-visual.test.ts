@@ -20,16 +20,19 @@ describe('Hikari Player — Ajustes Visuais dos Controles de Reprodução', () =
     expect(playerSource).toContain('hover:bg-[#9333ea]');
   });
 
-  it('2. Garante que o botão central é ocultado durante a reprodução e reaparece quando pausado/terminado', () => {
-    // Lógica robusta de verificação do estado real de reprodução
+  it('2. Garante que o botão central é ocultado durante a reprodução e reaparece quando pausado/terminado com indicador SVG limpo', () => {
+    // Lógica robusta de verificação do estado real de reprodução e visibilidade dos controles
     expect(playerSource).toContain('const isVideoPaused = videoRef.current ? videoRef.current.paused : !isPlaying;');
     expect(playerSource).toContain('const isActuallyPlaying = isPlaying && !isVideoPaused;');
-    expect(playerSource).toContain('const showCenterPlay =');
+    expect(playerSource).toContain('const showPauseIndicator =');
     expect(playerSource).toContain('!isActuallyPlaying');
     expect(playerSource).toContain('isVideoPaused');
+    expect(playerSource).toContain('controlsVisible');
 
-    // Botão central quando pausado usa showCenterPlay e dimensões responsivas idênticas
-    expect(playerSource).toMatch(/\{showCenterPlay\s*&&\s*\(\s*<button[\s\S]*?className="[^"]*w-12\s+h-12\s+sm:w-14\s+sm:h-14\s+md:w-16\s+md:h-16/);
+    // Indicador visual central de pausa com SVG de duas barras brancas sincronizado com controles
+    expect(playerSource).toMatch(/\{showPauseIndicator\s*&&\s*\(\s*<motion\.button[\s\S]*?key="center-pause-indicator"/);
+    expect(playerSource).toMatch(/<svg[\s\S]*?viewBox="0 0 24 24"[\s\S]*?<rect x="6" y="4" width="4" height="16" rx="1"/);
+    expect(playerSource).toMatch(/<rect x="14" y="4" width="4" height="16" rx="1"/);
 
     // Sincronização de eventos reais do elemento <video>
     expect(playerSource).toContain('onPlaying={() => {');
