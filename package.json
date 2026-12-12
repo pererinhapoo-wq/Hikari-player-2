@@ -24,6 +24,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@tanstack/react-router": "^1.170.46",
     "@tanstack/react-start": "^1.169.5",
+    "@types/video.js": "^7.3.58",
     "@vercel/blob": "^2.9.0",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
@@ -34,6 +35,7 @@
     "nitro": "^3.0.261103-rc",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "video.js": "^10.9.0",
     "vite": "^8.3.0",
     "vitest": "^5.1.1"
   },

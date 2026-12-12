@@ -1,3 +1,5 @@
+import videojs from 'video.js';
+import 'video.js/dist/video-js.css';
 import {
   AlertCircle,
   Film,
@@ -66,6 +68,7 @@ export function EpisodePlayer({
   const prefersReducedMotion = useReducedMotion();
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const videoJsPlayerRef = useRef<ReturnType<typeof videojs> | null>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<{ destroy: () => void } | null>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
@@ -323,6 +326,68 @@ export function EpisodePlayer({
       }
     };
   }, [clearHideControlsTimer, clearIframeLoadTimer]);
+
+  // Initialize Video.js for official activity detection and control management
+  useEffect(() => {
+    if (!hasStarted || !resolvedRuntime || resolvedRuntime.mode === 'iframe') {
+      if (videoJsPlayerRef.current) {
+        try {
+          videoJsPlayerRef.current.dispose();
+        } catch {}
+        videoJsPlayerRef.current = null;
+      }
+      return;
+    }
+
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    if (!videoJsPlayerRef.current) {
+      try {
+        const player = videojs(videoEl, {
+          controls: false,
+          autoplay: false,
+          preload: 'metadata',
+          userActions: {
+            click: false,
+          },
+          inactivityTimeout: 3000,
+        });
+        videoJsPlayerRef.current = player;
+
+        player.on('useractive', () => {
+          if (isMountedRef.current) {
+            setControlsVisible(true);
+          }
+        });
+
+        player.on('inactive', () => {
+          if (
+            isMountedRef.current &&
+            videoRef.current &&
+            !videoRef.current.paused &&
+            !speedMenuOpenRef.current &&
+            !isSeekingRef.current &&
+            !isAdjustingVolumeRef.current &&
+            !isHoveringControlsRef.current
+          ) {
+            setControlsVisible(false);
+          }
+        });
+      } catch (err) {
+        console.warn('[Hikari Player] Video.js init warning:', err);
+      }
+    }
+
+    return () => {
+      if (videoJsPlayerRef.current) {
+        try {
+          videoJsPlayerRef.current.dispose();
+        } catch {}
+        videoJsPlayerRef.current = null;
+      }
+    };
+  }, [hasStarted, resolvedRuntime]);
 
   // Keep controls visible during active interactions and restart 3s timer when finished
   useEffect(() => {
@@ -1201,6 +1266,7 @@ export function EpisodePlayer({
       x: e.clientX,
       y: e.clientY,
     };
+    videoJsPlayerRef.current?.reportUserActivity();
   }, []);
 
   const handleStagePointerUp = useCallback(
@@ -1214,6 +1280,7 @@ export function EpisodePlayer({
         return;
       }
 
+      videoJsPlayerRef.current?.reportUserActivity();
       // Always show / keep controls visible immediately on tap/click
       scheduleHideControls();
 
