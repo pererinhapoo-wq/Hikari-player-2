@@ -1266,8 +1266,13 @@ export function EpisodePlayer({
       x: e.clientX,
       y: e.clientY,
     };
-    videoJsPlayerRef.current?.reportUserActivity();
-  }, []);
+    if (videoJsPlayerRef.current) {
+      videoJsPlayerRef.current.userActive(true);
+      videoJsPlayerRef.current.reportUserActivity();
+    }
+    setControlsVisible(true);
+    clearHideControlsTimer();
+  }, [clearHideControlsTimer]);
 
   const handleStagePointerUp = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1280,7 +1285,10 @@ export function EpisodePlayer({
         return;
       }
 
-      videoJsPlayerRef.current?.reportUserActivity();
+      if (videoJsPlayerRef.current) {
+        videoJsPlayerRef.current.userActive(true);
+        videoJsPlayerRef.current.reportUserActivity();
+      }
       // Always show / keep controls visible immediately on tap/click
       scheduleHideControls();
 
