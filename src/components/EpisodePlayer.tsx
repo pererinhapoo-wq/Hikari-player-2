@@ -82,6 +82,12 @@ export function EpisodePlayer({
   const hideControlsTimerRef = useRef<number | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const seekFeedbackTimerRef = useRef<number | null>(null);
+  const seekSequenceRef = useRef<{
+    side: 'left' | 'right';
+    baseTime: number;
+    count: number;
+    lastTapTime: number;
+  } | null>(null);
   const isMountedRef = useRef(true);
 
   const [hasStarted, setHasStarted] = useState(false);
@@ -1048,18 +1054,58 @@ export function EpisodePlayer({
     scheduleHideControls();
   }, [scheduleHideControls]);
 
-  const showSeekFeedback = useCallback((side: 'left' | 'right', seconds: number) => {
+  const handleAccumulativeSeek = useCallback((side: 'left' | 'right') => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(video.duration)) return;
+
+    const now = Date.now();
+    const seq = seekSequenceRef.current;
+    const TIMEOUT_MS = 850;
+
+    let newCount = 1;
+    let baseTime = video.currentTime;
+
+    if (seq && seq.side === side && now - seq.lastTapTime <= TIMEOUT_MS) {
+      newCount = seq.count + 1;
+      baseTime = seq.baseTime;
+    } else {
+      baseTime = video.currentTime;
+      newCount = 1;
+    }
+
+    seekSequenceRef.current = {
+      side,
+      baseTime,
+      count: newCount,
+      lastTapTime: now,
+    };
+
+    const totalSeconds = newCount * 10;
+    const delta = side === 'left' ? -totalSeconds : totalSeconds;
+    const target = Math.max(0, Math.min(video.duration, baseTime + delta));
+
+    video.currentTime = target;
+    setCurrentTime(target);
+    scheduleHideControls();
+
     if (seekFeedbackTimerRef.current !== null) {
       window.clearTimeout(seekFeedbackTimerRef.current);
     }
-    setSeekFeedback({ side, seconds, key: Date.now() });
+
+    setSeekFeedback({
+      side,
+      seconds: totalSeconds,
+      key: seq && seq.side === side ? seekFeedback?.key ?? now : now,
+    });
+
     seekFeedbackTimerRef.current = window.setTimeout(() => {
       seekFeedbackTimerRef.current = null;
+      seekSequenceRef.current = null;
       if (isMountedRef.current) {
         setSeekFeedback(null);
       }
-    }, 650);
-  }, []);
+    }, TIMEOUT_MS);
+  }, [scheduleHideControls, seekFeedback?.key]);
 
   const getScrubTimeFromClientX = useCallback(
     (clientX: number): { time: number; pct: number } | null => {
@@ -1192,11 +1238,9 @@ export function EpisodePlayer({
         lastTouchTapRef.current = null;
 
         if (region === 'left') {
-          seekBy(-10);
-          showSeekFeedback('left', 10);
+          handleAccumulativeSeek('left');
         } else if (region === 'right') {
-          seekBy(10);
-          showSeekFeedback('right', 10);
+          handleAccumulativeSeek('right');
         } else {
           void toggleFullscreen();
         }
@@ -1232,7 +1276,7 @@ export function EpisodePlayer({
         }
       }, 250);
     },
-    [clearHideControlsTimer, scheduleHideControls, seekBy, showSeekFeedback, toggleFullscreen, togglePlayPause]
+    [clearHideControlsTimer, scheduleHideControls, handleAccumulativeSeek, toggleFullscreen, togglePlayPause]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -1270,12 +1314,12 @@ export function EpisodePlayer({
         case 'arrowleft':
         case 'j':
           e.preventDefault();
-          seekBy(-10);
+          handleAccumulativeSeek('left');
           break;
         case 'arrowright':
         case 'l':
           e.preventDefault();
-          seekBy(10);
+          handleAccumulativeSeek('right');
           break;
         case 'arrowup':
           e.preventDefault();
@@ -1835,21 +1879,16 @@ export function EpisodePlayer({
               className="absolute inset-0 z-10 cursor-pointer"
             />
 
-            {/* Double-tap seek feedback indicator */}
+            {/* Seek feedback indicator */}
             {seekFeedback && (
               <div
                 key={seekFeedback.key}
-                className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1 px-4 py-3 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 text-white shadow-xl ${
+                className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1 px-4 py-3 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 text-white shadow-xl transition-all duration-200 ${
                   seekFeedback.side === 'left' ? 'left-6 sm:left-12' : 'right-6 sm:right-12'
                 }`}
               >
-                {seekFeedback.side === 'left' ? (
-                  <RotateCcw className="w-5 h-5 text-[#a855f7]" />
-                ) : (
-                  <RotateCw className="w-5 h-5 text-[#a855f7]" />
-                )}
-                <span className="text-xs font-mono font-semibold tabular-nums">
-                  {seekFeedback.side === 'left' ? `-${seekFeedback.seconds}s` : `+${seekFeedback.seconds}s`}
+                <span className="text-sm sm:text-base font-mono font-bold tabular-nums">
+                  {seekFeedback.side === 'left' ? `−${seekFeedback.seconds}s` : `+${seekFeedback.seconds}s`}
                 </span>
               </div>
             )}
@@ -1860,6 +1899,29 @@ export function EpisodePlayer({
                 <div className="w-10 h-10 rounded-full border-2 border-white/25 border-t-[#a855f7] animate-spin" />
               </div>
             )}
+
+            {/* Visual pause indicator */}
+            <AnimatePresence>
+              {hasStarted &&
+                resolvedRuntime &&
+                resolvedRuntime.mode !== 'iframe' &&
+                !fatalError &&
+                !isLoadingSource &&
+                isVideoPaused && (
+                  <motion.div
+                    key="visual-pause-indicator"
+                    initial={{ opacity: 0, scale: 0.95 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.95 }}
+                    transition={{ duration: 0.2, ease: 'easeOut' }}
+                    className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-25 flex items-center justify-center px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-black/70 backdrop-blur-md border border-white/15 text-white shadow-2xl"
+                  >
+                    <span className="text-base sm:text-lg font-mono font-bold tracking-wider leading-none select-none">
+                      ⏸
+                    </span>
+                  </motion.div>
+                )}
+            </AnimatePresence>
 
             {/* Center Play button when paused or ended */}
             {showCenterPlay && (
