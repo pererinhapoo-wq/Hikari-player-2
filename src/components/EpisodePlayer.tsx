@@ -1214,16 +1214,19 @@ export function EpisodePlayer({
         return;
       }
 
-      // Mouse / pen click shows/keeps controls visible
+      // Always show / keep controls visible immediately on tap/click
+      scheduleHideControls();
+
+      if (speedMenuOpenRef.current) {
+        setSpeedMenuOpen(false);
+      }
+
+      // Mouse / pen click does not need double-tap gesture handling
       if (e.pointerType !== 'touch') {
-        if (speedMenuOpenRef.current) {
-          setSpeedMenuOpen(false);
-        }
-        scheduleHideControls();
         return;
       }
 
-      // Touch gestures: single tap shows controls; double tap seeks or toggles fullscreen
+      // Touch gestures: check for double tap (left/right seek or center fullscreen)
       const rect = e.currentTarget.getBoundingClientRect();
       const ratio = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
       const region: 'left' | 'center' | 'right' =
@@ -1233,12 +1236,7 @@ export function EpisodePlayer({
       const lastTap = lastTouchTapRef.current;
 
       if (lastTap && now - lastTap.time <= 250 && lastTap.region === region) {
-        if (singleTapTimerRef.current !== null) {
-          window.clearTimeout(singleTapTimerRef.current);
-          singleTapTimerRef.current = null;
-        }
         lastTouchTapRef.current = null;
-
         if (region === 'left') {
           handleAccumulativeSeek('left');
         } else if (region === 'right') {
@@ -1250,23 +1248,6 @@ export function EpisodePlayer({
       }
 
       lastTouchTapRef.current = { time: now, region };
-      if (singleTapTimerRef.current !== null) {
-        window.clearTimeout(singleTapTimerRef.current);
-      }
-
-      singleTapTimerRef.current = window.setTimeout(() => {
-        singleTapTimerRef.current = null;
-        lastTouchTapRef.current = null;
-        if (!isMountedRef.current) return;
-
-        if (speedMenuOpenRef.current) {
-          setSpeedMenuOpen(false);
-          scheduleHideControls();
-          return;
-        }
-
-        scheduleHideControls();
-      }, 250);
     },
     [scheduleHideControls, handleAccumulativeSeek, toggleFullscreen]
   );

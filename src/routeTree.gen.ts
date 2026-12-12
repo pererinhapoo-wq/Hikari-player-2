@@ -13,10 +13,12 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AdminRouteImport } from './routes/admin'
 import { Route as ApiEmbedRouteImport } from './routes/api/embed'
 import { Route as ApiMirrorRouteImport } from './routes/api/mirror'
+import { Route as ApiPlaybackDiagnosticsRouteImport } from './routes/api/playback-diagnostics'
 import { Route as ApiResolveBunnyRouteImport } from './routes/api/resolve-bunny'
 import { Route as ApiThumbnailsRouteImport } from './routes/api/thumbnails'
 import { Route as EIdRouteImport } from './routes/e/$id'
 import { Route as ApiProxyStreamRouteImport } from './routes/api/proxy/stream'
+import { Route as ApiInternalEpisodesIdRouteImport } from './routes/api/internal/episodes/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -36,6 +38,11 @@ const ApiEmbedRoute = ApiEmbedRouteImport.update({
 const ApiMirrorRoute = ApiMirrorRouteImport.update({
   id: '/api/mirror',
   path: '/api/mirror',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiPlaybackDiagnosticsRoute = ApiPlaybackDiagnosticsRouteImport.update({
+  id: '/api/playback-diagnostics',
+  path: '/api/playback-diagnostics',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiResolveBunnyRoute = ApiResolveBunnyRouteImport.update({
@@ -58,26 +65,35 @@ const ApiProxyStreamRoute = ApiProxyStreamRouteImport.update({
   path: '/api/proxy/stream',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInternalEpisodesIdRoute = ApiInternalEpisodesIdRouteImport.update({
+  id: '/api/internal/episodes/$id',
+  path: '/api/internal/episodes/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/admin': typeof AdminRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
+  '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
   '/api/resolve-bunny': typeof ApiResolveBunnyRoute
   '/api/thumbnails': typeof ApiThumbnailsRoute
   '/e/$id': typeof EIdRoute
   '/api/proxy/stream': typeof ApiProxyStreamRoute
+  '/api/internal/episodes/$id': typeof ApiInternalEpisodesIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/admin': typeof AdminRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
+  '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
   '/api/resolve-bunny': typeof ApiResolveBunnyRoute
   '/api/thumbnails': typeof ApiThumbnailsRoute
   '/e/$id': typeof EIdRoute
   '/api/proxy/stream': typeof ApiProxyStreamRoute
+  '/api/internal/episodes/$id': typeof ApiInternalEpisodesIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -85,10 +101,12 @@ export interface FileRoutesById {
   '/admin': typeof AdminRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
+  '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
   '/api/resolve-bunny': typeof ApiResolveBunnyRoute
   '/api/thumbnails': typeof ApiThumbnailsRoute
   '/e/$id': typeof EIdRoute
   '/api/proxy/stream': typeof ApiProxyStreamRoute
+  '/api/internal/episodes/$id': typeof ApiInternalEpisodesIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -97,30 +115,36 @@ export interface FileRouteTypes {
     | '/admin'
     | '/api/embed'
     | '/api/mirror'
+    | '/api/playback-diagnostics'
     | '/api/resolve-bunny'
     | '/api/thumbnails'
     | '/e/$id'
     | '/api/proxy/stream'
+    | '/api/internal/episodes/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/admin'
     | '/api/embed'
     | '/api/mirror'
+    | '/api/playback-diagnostics'
     | '/api/resolve-bunny'
     | '/api/thumbnails'
     | '/e/$id'
     | '/api/proxy/stream'
+    | '/api/internal/episodes/$id'
   id:
     | '__root__'
     | '/'
     | '/admin'
     | '/api/embed'
     | '/api/mirror'
+    | '/api/playback-diagnostics'
     | '/api/resolve-bunny'
     | '/api/thumbnails'
     | '/e/$id'
     | '/api/proxy/stream'
+    | '/api/internal/episodes/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -128,10 +152,12 @@ export interface RootRouteChildren {
   AdminRoute: typeof AdminRoute
   ApiEmbedRoute: typeof ApiEmbedRoute
   ApiMirrorRoute: typeof ApiMirrorRoute
+  ApiPlaybackDiagnosticsRoute: typeof ApiPlaybackDiagnosticsRoute
   ApiResolveBunnyRoute: typeof ApiResolveBunnyRoute
   ApiThumbnailsRoute: typeof ApiThumbnailsRoute
   EIdRoute: typeof EIdRoute
   ApiProxyStreamRoute: typeof ApiProxyStreamRoute
+  ApiInternalEpisodesIdRoute: typeof ApiInternalEpisodesIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -164,6 +190,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiMirrorRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/playback-diagnostics': {
+      id: '/api/playback-diagnostics'
+      path: '/api/playback-diagnostics'
+      fullPath: '/api/playback-diagnostics'
+      preLoaderRoute: typeof ApiPlaybackDiagnosticsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/resolve-bunny': {
       id: '/api/resolve-bunny'
       path: '/api/resolve-bunny'
@@ -192,6 +225,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiProxyStreamRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/internal/episodes/$id': {
+      id: '/api/internal/episodes/$id'
+      path: '/api/internal/episodes/$id'
+      fullPath: '/api/internal/episodes/$id'
+      preLoaderRoute: typeof ApiInternalEpisodesIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -200,10 +240,12 @@ const rootRouteChildren: RootRouteChildren = {
   AdminRoute: AdminRoute,
   ApiEmbedRoute: ApiEmbedRoute,
   ApiMirrorRoute: ApiMirrorRoute,
+  ApiPlaybackDiagnosticsRoute: ApiPlaybackDiagnosticsRoute,
   ApiResolveBunnyRoute: ApiResolveBunnyRoute,
   ApiThumbnailsRoute: ApiThumbnailsRoute,
   EIdRoute: EIdRoute,
   ApiProxyStreamRoute: ApiProxyStreamRoute,
+  ApiInternalEpisodesIdRoute: ApiInternalEpisodesIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
