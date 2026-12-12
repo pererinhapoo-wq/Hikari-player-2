@@ -295,7 +295,7 @@ export function EpisodePlayer({
         seekFeedbackTimerRef.current = null;
       }
     };
-  }, [clearHideControlsTimer, clearIframeLoadTimer]);
+  }, [clearIframeLoadTimer]);
 
   // Initialize Video.js for official activity detection and control management
   useEffect(() => {
@@ -320,6 +320,7 @@ export function EpisodePlayer({
           preload: 'metadata',
           userActions: {
             click: false,
+            doubleClick: false,
           },
           inactivityTimeout: 3000,
         });
@@ -331,7 +332,7 @@ export function EpisodePlayer({
           }
         });
 
-        player.on('inactive', () => {
+        player.on('userinactive', () => {
           if (
             isMountedRef.current &&
             videoRef.current &&
@@ -1118,7 +1119,7 @@ export function EpisodePlayer({
 
     video.currentTime = target;
     setCurrentTime(target);
-    scheduleHideControls();
+    reportActivity();
 
     if (seekFeedbackTimerRef.current !== null) {
       window.clearTimeout(seekFeedbackTimerRef.current);
@@ -1137,7 +1138,7 @@ export function EpisodePlayer({
         setSeekFeedback(null);
       }
     }, TIMEOUT_MS);
-  }, [scheduleHideControls, seekFeedback?.key]);
+  }, [reportActivity, seekFeedback?.key]);
 
   const getScrubTimeFromClientX = useCallback(
     (clientX: number): { time: number; pct: number } | null => {
@@ -1164,7 +1165,7 @@ export function EpisodePlayer({
       }
       isSeekingRef.current = true;
       setIsSeeking(true);
-      clearHideControlsTimer();
+      reportActivity();
       setControlsVisible(true);
 
       const pos = getScrubTimeFromClientX(e.clientX);
@@ -1173,7 +1174,7 @@ export function EpisodePlayer({
         setHoverTime(pos);
       }
     },
-    [clearHideControlsTimer, getScrubTimeFromClientX]
+    [getScrubTimeFromClientX, reportActivity]
   );
 
   const handleScrubberPointerMove = useCallback(
@@ -1218,9 +1219,9 @@ export function EpisodePlayer({
       if (e.pointerType === 'touch') {
         setHoverTime(null);
       }
-      scheduleHideControls();
+      reportActivity();
     },
-    [getScrubTimeFromClientX, scheduleHideControls, scrubTime]
+    [getScrubTimeFromClientX, reportActivity, scrubTime]
   );
 
   const handleStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -1231,13 +1232,8 @@ export function EpisodePlayer({
       x: e.clientX,
       y: e.clientY,
     };
-    if (videoJsPlayerRef.current) {
-      videoJsPlayerRef.current.userActive(true);
-      videoJsPlayerRef.current.reportUserActivity();
-    }
-    setControlsVisible(true);
-    clearHideControlsTimer();
-  }, [clearHideControlsTimer]);
+    reportActivity();
+  }, [reportActivity]);
 
   const handleStagePointerUp = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1250,12 +1246,8 @@ export function EpisodePlayer({
         return;
       }
 
-      if (videoJsPlayerRef.current) {
-        videoJsPlayerRef.current.userActive(true);
-        videoJsPlayerRef.current.reportUserActivity();
-      }
       // Always show / keep controls visible immediately on tap/click
-      scheduleHideControls();
+      reportActivity();
 
       if (speedMenuOpenRef.current) {
         setSpeedMenuOpen(false);
@@ -1289,7 +1281,7 @@ export function EpisodePlayer({
 
       lastTouchTapRef.current = { time: now, region };
     },
-    [scheduleHideControls, handleAccumulativeSeek, toggleFullscreen]
+    [reportActivity, handleAccumulativeSeek, toggleFullscreen]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -1314,7 +1306,7 @@ export function EpisodePlayer({
       if (e.key === 'Escape' && speedMenuOpenRef.current) {
         e.preventDefault();
         setSpeedMenuOpen(false);
-        scheduleHideControls();
+        reportActivity();
         return;
       }
 
@@ -1364,7 +1356,7 @@ export function EpisodePlayer({
     volume,
     toggleMute,
     toggleFullscreen,
-    scheduleHideControls,
+    reportActivity,
   ]);
 
   const selectSourceManually = (index: number, preserveNotice = false) => {
@@ -1557,7 +1549,7 @@ export function EpisodePlayer({
           hasStarted && resolvedRuntime?.mode !== 'iframe'
             ? (e) => {
                 if (e.pointerType !== 'touch') {
-                  scheduleHideControls();
+                  reportActivity();
                 }
               }
             : undefined
@@ -1602,7 +1594,7 @@ export function EpisodePlayer({
                     });
                   }
                   setHasStarted(true);
-                  scheduleHideControls();
+                  reportActivity();
                 }}
                 aria-label={`Reproduzir ${title}`}
                 className="w-12 h-12 sm:w-14 sm:h-14 md:w-16 md:h-16 rounded-full bg-[#a855f7] hover:bg-[#9333ea] active:scale-95 text-white flex items-center justify-center shadow-[0_0_24px_rgba(168,85,247,0.45)] transition-transform duration-150 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#a855f7]/50 cursor-pointer"
@@ -1726,7 +1718,7 @@ export function EpisodePlayer({
                 ) {
                   hasCompletedRunRef.current = false;
                 }
-                scheduleHideControls();
+                reportActivity();
               }}
               onPlaying={() => {
                 setIsPlaying(true);
@@ -1889,6 +1881,7 @@ export function EpisodePlayer({
               onPointerDown={handleStagePointerDown}
               onPointerUp={handleStagePointerUp}
               onPointerCancel={handleStagePointerCancel}
+              onClick={reportActivity}
               className="absolute inset-0 z-10 cursor-pointer touch-manipulation"
             />
 
@@ -2176,7 +2169,7 @@ export function EpisodePlayer({
                       value={isMuted ? 0 : volume}
                       onPointerDown={() => {
                         setIsAdjustingVolume(true);
-                        clearHideControlsTimer();
+                        reportActivity();
                       }}
                       onPointerUp={() => setIsAdjustingVolume(false)}
                       onPointerCancel={() => setIsAdjustingVolume(false)}
