@@ -160,13 +160,36 @@ export function assertSafeExternalUrl(rawUrl: string): URL {
 
 export async function safeFetchWithRedirects(
   rawUrl: string,
-  init?: RequestInit | { headers?: Record<string, string> }
+  init?: RequestInit & { headers?: Record<string, string>; timeoutMs?: number }
 ): Promise<{ finalUrl: string; response: Response }> {
   const safeUrl = assertSafeExternalUrl(rawUrl);
-  const response = await fetch(safeUrl.toString(), init as RequestInit);
-  return {
-    finalUrl: safeUrl.toString(),
-    response,
-  };
+  const { timeoutMs, signal: externalSignal, ...restInit } = init ?? {};
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+  }
+  try {
+    const response = await fetch(safeUrl.toString(), {
+      ...restInit,
+      signal: controller.signal,
+    });
+    const finalUrl = response.url ? assertSafeExternalUrl(response.url).toString() : safeUrl.toString();
+    return {
+      finalUrl,
+      response,
+    };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 

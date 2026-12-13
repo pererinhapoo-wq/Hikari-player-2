@@ -1,5 +1,5 @@
 export type SourceKind = 'iframe' | 'hls' | 'mp4' | 'webm' | 'bunny';
-export type ExplicitSourceKind = 'iframe' | 'hls' | 'mp4' | 'webm';
+export type ExplicitSourceKind = 'iframe' | 'hls' | 'mp4' | 'webm' | 'bunny';
 
 export interface NormalizedVideoSource {
   slot: 1 | 2 | 3 | 4 | 5;
@@ -15,6 +15,181 @@ export interface NormalizedVideoSource {
   isExpirable?: boolean;
   expirableReason?: string | null;
   isMirror?: boolean;
+  customReferer?: string | null;
+  customOrigin?: string | null;
+  customUserAgent?: string | null;
+}
+
+export interface ParsedSourceInput {
+  cleanUrl: string;
+  customReferer?: string | null;
+  customOrigin?: string | null;
+  customUserAgent?: string | null;
+  invalidHeadersError?: string | null;
+}
+
+const FORBIDDEN_PIPE_HEADER_KEYS = new Set([
+  'host',
+  'range',
+  'accept-encoding',
+  'accept_encoding',
+]);
+
+const KNOWN_PIPE_HEADER_KEY_REGEX =
+  /^(referer|referrer|origin|user-agent|user_agent|ua|host|range|accept-encoding|accept_encoding)=(.*)$/i;
+
+const PIPE_AMP_SPLIT_REGEX =
+  /&(?=(?:referer|referrer|origin|user-agent|user_agent|ua|host|range|accept-encoding|accept_encoding)=)/i;
+
+function sanitizePipeHeaderValue(raw: string): string {
+  return raw.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+function decodePipeValueIfEncoded(raw: string): string {
+  const cleaned = sanitizePipeHeaderValue(raw);
+  if (!/%[0-9a-f]{2}/i.test(cleaned)) {
+    return cleaned;
+  }
+  try {
+    return sanitizePipeHeaderValue(decodeURIComponent(cleaned));
+  } catch {
+    return cleaned;
+  }
+}
+
+function normalizePipeReferer(raw: string): { value: string | null; valid: boolean } {
+  const decoded = decodePipeValueIfEncoded(raw);
+  if (!decoded) return { value: null, valid: true };
+  const check = validateHttpUrl(decoded, 2048);
+  if (!check.valid || !check.normalizedUrl) {
+    return { value: null, valid: false };
+  }
+  return { value: check.normalizedUrl, valid: true };
+}
+
+function normalizePipeOrigin(raw: string): { value: string | null; valid: boolean } {
+  const decoded = decodePipeValueIfEncoded(raw);
+  if (!decoded) return { value: null, valid: true };
+  const check = validateHttpUrl(decoded, 2048);
+  if (!check.valid || !check.normalizedUrl) {
+    return { value: null, valid: false };
+  }
+  try {
+    return { value: new URL(check.normalizedUrl).origin, valid: true };
+  } catch {
+    return { value: null, valid: false };
+  }
+}
+
+function normalizePipeUserAgent(raw: string): { value: string | null; valid: boolean } {
+  const decoded = decodePipeValueIfEncoded(raw);
+  if (!decoded) return { value: null, valid: true };
+  if (decoded.length > 512) {
+    return { value: null, valid: false };
+  }
+  return { value: decoded, valid: true };
+}
+
+export function parseSourceUrlWithPipes(rawInput: string): ParsedSourceInput {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!trimmed) return { cleanUrl: '' };
+
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx === -1) {
+    return {
+      cleanUrl: trimmed,
+      customReferer: null,
+      customOrigin: null,
+      customUserAgent: null,
+      invalidHeadersError: null,
+    };
+  }
+
+  const cleanUrl = trimmed.slice(0, pipeIdx).trim();
+  const rawSuffix = trimmed.slice(pipeIdx + 1);
+  const rawParts = rawSuffix
+    .split('|')
+    .flatMap((part) => part.split(PIPE_AMP_SPLIT_REGEX))
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+
+  let customReferer: string | null = null;
+  let customOrigin: string | null = null;
+  let customUserAgent: string | null = null;
+  let invalidHeadersError: string | null = null;
+  let positionalIdx = 0;
+
+  for (const part of rawParts) {
+    const kvMatch = KNOWN_PIPE_HEADER_KEY_REGEX.exec(part);
+    if (kvMatch) {
+      const key = kvMatch[1].toLowerCase();
+      const rawVal = kvMatch[2];
+      if (FORBIDDEN_PIPE_HEADER_KEYS.has(key)) {
+        continue;
+      }
+      if (key === 'referer' || key === 'referrer') {
+        const res = normalizePipeReferer(rawVal);
+        if (!res.valid) {
+          invalidHeadersError = invalidHeadersError ?? 'Cabeçalho Referer inválido na URL da fonte.';
+        } else if (res.value) {
+          customReferer = res.value;
+        }
+      } else if (key === 'origin') {
+        const res = normalizePipeOrigin(rawVal);
+        if (!res.valid) {
+          invalidHeadersError = invalidHeadersError ?? 'Cabeçalho Origin inválido na URL da fonte.';
+        } else if (res.value) {
+          customOrigin = res.value;
+        }
+      } else if (key === 'user-agent' || key === 'user_agent' || key === 'ua') {
+        const res = normalizePipeUserAgent(rawVal);
+        if (!res.valid) {
+          invalidHeadersError = invalidHeadersError ?? 'Cabeçalho User-Agent inválido na URL da fonte.';
+        } else if (res.value) {
+          customUserAgent = res.value;
+        }
+      }
+      continue;
+    }
+
+    // Ignore arbitrary header=value keys that are forbidden (e.g. Host, Range, Accept-Encoding)
+    const genericKv = /^([A-Za-z0-9_-]+)\s*=(.*)$/.exec(part);
+    if (genericKv && FORBIDDEN_PIPE_HEADER_KEYS.has(genericKv[1].toLowerCase())) {
+      continue;
+    }
+
+    if (positionalIdx === 0) {
+      const res = normalizePipeReferer(part);
+      if (!res.valid) {
+        invalidHeadersError = invalidHeadersError ?? 'Cabeçalho Referer inválido na URL da fonte.';
+      } else if (res.value) {
+        customReferer = res.value;
+      }
+    } else if (positionalIdx === 1) {
+      const res = normalizePipeOrigin(part);
+      if (!res.valid) {
+        invalidHeadersError = invalidHeadersError ?? 'Cabeçalho Origin inválido na URL da fonte.';
+      } else if (res.value) {
+        customOrigin = res.value;
+      }
+    } else if (positionalIdx === 2) {
+      const res = normalizePipeUserAgent(part);
+      if (!res.valid) {
+        invalidHeadersError = invalidHeadersError ?? 'Cabeçalho User-Agent inválido na URL da fonte.';
+      } else if (res.value) {
+        customUserAgent = res.value;
+      }
+    }
+    positionalIdx += 1;
+  }
+
+  return {
+    cleanUrl,
+    customReferer,
+    customOrigin,
+    customUserAgent,
+    invalidHeadersError,
+  };
 }
 
 export const MAX_VIDEO_SOURCE_URL_LENGTH = 8192;
@@ -27,7 +202,8 @@ export function isDirectMediaHost(hostname: string): boolean {
 
 export function isDirectMediaUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     return isDirectMediaHost(parsed.hostname);
   } catch {
@@ -44,7 +220,8 @@ export function isBlockedBlobHost(hostname: string): boolean {
 export function isBlockedBlobUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     return isBlockedBlobHost(parsed.hostname);
   } catch {
@@ -52,19 +229,39 @@ export function isBlockedBlobUrl(rawUrl: string | null | undefined): boolean {
   }
 }
 
-export function parseBunnyEmbedUrl(url: string) {
-  return { ok: true, embedUrl: url };
+export function parseBunnyEmbedUrl(url: string | URL) {
+  const str = typeof url === 'string' ? parseSourceUrlWithPipes(url).cleanUrl : url.toString();
+  try {
+    const parsed = new URL(str);
+    const match = /\/embed\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)/.exec(parsed.pathname);
+    const videoId = match ? match[2] : parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+    const embedUrl = `https://iframe.mediadelivery.net${parsed.pathname}${parsed.search}`;
+    return { ok: true, embedUrl, videoId };
+  } catch {
+    return { ok: true, embedUrl: str, videoId: '' };
+  }
 }
 
-export function describeExpirableHlsTokens(_url: string): string | null {
-  return null;
+export function describeExpirableHlsTokens(rawUrl: string): string[] {
+  const tokens: string[] = [];
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    for (const [key] of parsed.searchParams.entries()) {
+      const lower = key.toLowerCase();
+      if (['expire', 'expires', 'exp', 'hdnts', 'st', 'e', 'lsig', 'h', 'token', 'signature'].includes(lower)) {
+        if (!tokens.includes(lower)) tokens.push(lower);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return tokens;
 }
 
 export function isVercelBlobUrl(rawUrl: string | null | undefined): boolean {
   return isBlockedBlobUrl(rawUrl);
 }
-
-
 
 export function validateHttpUrl(
   raw: string,
@@ -72,7 +269,9 @@ export function validateHttpUrl(
 ): { valid: boolean; normalizedUrl?: string; error?: string } {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   if (!trimmed) return { valid: false, error: 'URL vazia.' };
-  if (trimmed.length > maxLength) return { valid: false, error: 'URL excede o tamanho máximo permitido.' };
+  if (trimmed.length > maxLength) {
+    return { valid: false, error: `URL excede o limite máximo de ${maxLength} caracteres.` };
+  }
   try {
     const parsed = new URL(trimmed);
     const protocol = parsed.protocol.toLowerCase();
@@ -88,8 +287,44 @@ export function validateHttpUrl(
   }
 }
 
-export function validateVideoSourceUrl(rawUrl: string) {
-  return validateHttpUrl(rawUrl, MAX_VIDEO_SOURCE_URL_LENGTH);
+export function validateVideoSourceUrl(
+  rawUrl: string,
+  maxLength = MAX_VIDEO_SOURCE_URL_LENGTH
+): { valid: boolean; normalizedUrl?: string; error?: string } {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return { valid: false, error: 'URL vazia.' };
+  if (trimmed.length > maxLength) {
+    return { valid: false, error: `URL excede o limite máximo de ${maxLength} caracteres.` };
+  }
+  if (!trimmed.includes('|')) {
+    return validateHttpUrl(trimmed, maxLength);
+  }
+  const parsedPipe = parseSourceUrlWithPipes(trimmed);
+  if (parsedPipe.invalidHeadersError) {
+    return { valid: false, error: parsedPipe.invalidHeadersError };
+  }
+  const baseCheck = validateHttpUrl(parsedPipe.cleanUrl, maxLength);
+  if (!baseCheck.valid || !baseCheck.normalizedUrl) {
+    return baseCheck;
+  }
+  const headerSegments: string[] = [];
+  if (parsedPipe.customReferer) {
+    headerSegments.push(`Referer=${parsedPipe.customReferer}`);
+  }
+  if (parsedPipe.customOrigin) {
+    headerSegments.push(`Origin=${parsedPipe.customOrigin}`);
+  }
+  if (parsedPipe.customUserAgent) {
+    headerSegments.push(`User-Agent=${parsedPipe.customUserAgent}`);
+  }
+  const reconstructed =
+    headerSegments.length > 0
+      ? `${baseCheck.normalizedUrl}|${headerSegments.join('|')}`
+      : baseCheck.normalizedUrl;
+  if (reconstructed.length > maxLength) {
+    return { valid: false, error: `URL excede o limite máximo de ${maxLength} caracteres.` };
+  }
+  return { valid: true, normalizedUrl: reconstructed };
 }
 
 export function isMaximaimgHost(hostname: string): boolean {
@@ -99,14 +334,16 @@ export function isMaximaimgHost(hostname: string): boolean {
 
 export function isGoogleVideoHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
-  return lower === 'googlevideo.com' || lower.endsWith('.googlevideo.com') || lower.includes('.googlevideo.com');
+  return lower === 'googlevideo.com' || lower.endsWith('.googlevideo.com');
 }
 
 export function isGoogleVideoUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    return isGoogleVideoHost(parsed.hostname) || parsed.pathname.includes('/videoplayback');
+    const path = parsed.pathname.toLowerCase();
+    return isGoogleVideoHost(parsed.hostname) && (path === '/videoplayback' || path.startsWith('/videoplayback/'));
   } catch {
     return false;
   }
@@ -118,7 +355,8 @@ export function isGoogleVideoPlaybackUrl(rawUrl: string): boolean {
 
 export function hasExpirableHlsTokens(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsedInput = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(parsedInput.cleanUrl);
     let hasExpire = false;
     let hasLsig = false;
     for (const [key] of parsed.searchParams.entries()) {
@@ -130,21 +368,44 @@ export function hasExpirableHlsTokens(rawUrl: string): boolean {
         hasLsig = true;
       }
     }
-    return (hasExpire && hasLsig) || isGoogleVideoUrl(rawUrl);
+    return (hasExpire && hasLsig) || isGoogleVideoUrl(parsedInput.cleanUrl) || isR2StorageUrl(parsedInput.cleanUrl);
   } catch {
     return false;
   }
 }
 
-export function isExpirableHlsSourceUrl(rawUrl: string): boolean {
+export function isExpirableHlsSourceUrl(rawUrl: string, _explicitKind?: unknown): boolean {
   return hasExpirableHlsTokens(rawUrl);
 }
 
-export function extractExpirableTokenRemainingSeconds(_url: string): number | null {
+export function extractExpirableTokenRemainingSeconds(rawUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): number | null {
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    for (const [key, val] of parsed.searchParams.entries()) {
+      const lower = key.toLowerCase();
+      if (['expire', 'expires', 'exp', 'st', 'e'].includes(lower)) {
+        const num = Number(val);
+        if (Number.isFinite(num)) {
+          return Math.max(0, num - nowSeconds);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
   return null;
 }
 
-export function inspectGoogleVideoSourceUrl(rawUrl: string) {
+export interface GoogleVideoSourceInspection {
+  isGoogleVideo: boolean;
+  hasSignedParams: boolean;
+  hasExpireParam: boolean;
+  badgeLabel: string | null;
+  warningMessage: string | null;
+}
+
+export function inspectGoogleVideoSourceUrl(rawUrl: string): GoogleVideoSourceInspection {
   const isGoogle = isGoogleVideoUrl(rawUrl);
   return {
     isGoogleVideo: isGoogle,
@@ -162,7 +423,8 @@ export function isR2StorageHost(hostname: string): boolean {
 
 export function isR2StorageUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     return isR2StorageHost(parsed.hostname);
   } catch {
@@ -172,7 +434,8 @@ export function isR2StorageUrl(rawUrl: string): boolean {
 
 export function hasR2SignedQueryParams(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (!isR2StorageHost(parsed.hostname)) return false;
     for (const key of parsed.searchParams.keys()) {
@@ -194,8 +457,8 @@ export interface R2SourceInspection {
 }
 
 export function inspectR2SourceUrl(rawUrl: string): R2SourceInspection {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || !isR2StorageUrl(trimmed)) {
+  const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+  if (!cleanUrl || !isR2StorageUrl(cleanUrl)) {
     return {
       isR2: false,
       hasAmzSignature: false,
@@ -205,14 +468,14 @@ export function inspectR2SourceUrl(rawUrl: string): R2SourceInspection {
       warningMessage: null,
     };
   }
-  const hasAmz = hasR2SignedQueryParams(trimmed);
+  const hasAmz = hasR2SignedQueryParams(cleanUrl);
   return {
     isR2: true,
     hasAmzSignature: hasAmz,
-    hasOtherAuthParams: !hasAmz && hasExpirableHlsTokens(trimmed),
+    hasOtherAuthParams: !hasAmz && hasExpirableHlsTokens(cleanUrl),
     status: hasAmz ? 'r2_signed' : 'r2_unsigned',
     badgeLabel: hasAmz ? 'R2 · assinatura temporária' : 'R2 · sem assinatura na URL',
-    warningMessage: hasAmz ? 'Link R2 temporário.' : 'Link R2 sem assinatura.',
+    warningMessage: hasAmz ? 'Link R2 temporário.' : 'Cloudflare R2 sem assinatura na URL.',
   };
 }
 
@@ -223,12 +486,14 @@ export function normalizeExplicitSourceKind(raw: unknown): ExplicitSourceKind | 
   if (lower === 'hls' || lower === 'm3u8') return 'hls';
   if (lower === 'mp4' || lower === 'm4v') return 'mp4';
   if (lower === 'webm') return 'webm';
+  if (lower === 'bunny') return 'bunny';
   return null;
 }
 
 export function classifyEmbedHost(rawUrl: string): 'direct' | 'proxied' | 'other' {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
     const host = parsed.hostname.toLowerCase();
     if (host.includes('anitube') || host.includes('filevideo') || host.includes('blogger')) {
       return 'proxied';
@@ -246,7 +511,7 @@ export function detectSourceKind(
   const normalizedExplicit = normalizeExplicitSourceKind(explicitKind);
   if (normalizedExplicit) return normalizedExplicit;
 
-  const trimmed = rawUrl.trim();
+  const trimmed = parseSourceUrlWithPipes(rawUrl).cleanUrl;
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
@@ -254,10 +519,10 @@ export function detectSourceKind(
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
-    if (path.endsWith('.m3u8') || path.includes('/index.m3u8') || path.includes('/m3u8')) return 'hls';
+    if (path.endsWith('.m3u8') || path.endsWith('.m3u') || path.includes('/index.m3u8') || path.includes('/m3u8')) return 'hls';
     if (path.endsWith('.mp4') || path.endsWith('.m4v') || path.includes('.mp4?')) return 'mp4';
     if (path.endsWith('.webm') || path.includes('.webm?')) return 'webm';
-    if (host.includes('mux.com') || path.includes('.m3u8')) return 'hls';
+    if (host.includes('mux.com')) return 'hls';
   } catch {
     // ignore
   }
@@ -265,7 +530,7 @@ export function detectSourceKind(
   const lower = trimmed.toLowerCase();
   if (isGoogleVideoUrl(trimmed)) return 'mp4';
   if (lower.includes('player.mediadelivery.net')) return 'bunny';
-  if (lower.includes('.m3u8')) return 'hls';
+  if (lower.includes('.m3u8') || lower.includes('.m3u')) return 'hls';
   if (lower.includes('.mp4')) return 'mp4';
   if (lower.includes('.webm')) return 'webm';
 
@@ -273,11 +538,11 @@ export function detectSourceKind(
 }
 
 export function buildIframePlayUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
+  const trimmed = parseSourceUrlWithPipes(rawUrl).cleanUrl;
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
-    if (host.includes('player.mediadelivery.net') || host.includes('anitube') && parsed.pathname.includes('/embed/')) {
+    if (host.includes('player.mediadelivery.net') || (host.includes('anitube') && parsed.pathname.includes('/embed/'))) {
       return trimmed;
     }
   } catch {
@@ -286,9 +551,9 @@ export function buildIframePlayUrl(rawUrl: string): string {
   return trimmed;
 }
 
-export function buildIframeSrcWithFreshTime(url: string): string {
-  return url;
-}
+export const EMBED_DIRECT_HOSTS = [] as const;
+export const EMBED_NO_REFERRER_HOSTS = [] as const;
+export const EMBED_PROXIED_HOSTS = [] as const;
 
 export function getIframeElementProps(_url: string) {
   return {
@@ -296,6 +561,35 @@ export function getIframeElementProps(_url: string) {
     sandbox: 'allow-scripts allow-same-origin allow-forms allow-presentation',
     referrerPolicy: 'no-referrer' as const,
   };
+}
+
+export function isEmbedAllowedFinalHost(_hostname: string): boolean {
+  return true;
+}
+
+export function isEmbedProxiedHost(_hostname: string): boolean {
+  return false;
+}
+
+export function buildIframeSrcWithFreshTime(url: string, _time = Math.floor(Date.now() / 1000)): string {
+  return url;
+}
+
+export function getIframeReferrerPolicy(_url?: string): string {
+  return 'no-referrer';
+}
+
+export function hasUrlHashParams(rawUrl: string): boolean {
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    for (const key of parsed.searchParams.keys()) {
+      if (/^cv\d*$/i.test(key)) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export function getNextFallbackSourceIndex(
@@ -351,40 +645,22 @@ export function getNextFallbackSourceIndex(
   return null;
 }
 
-export function isEmbedAllowedFinalHost(_hostname: string): boolean {
-  return true;
-}
-
-export function isEmbedProxiedHost(_hostname: string): boolean {
-  return false;
-}
-
-export const EMBED_DIRECT_HOSTS = [] as const;
-export const EMBED_NO_REFERRER_HOSTS = [] as const;
-export const EMBED_PROXIED_HOSTS = [] as const;
-
-export function getIframeReferrerPolicy(): string {
-  return 'no-referrer';
-}
-
-export function hasUrlHashParams(): boolean {
-  return false;
-}
-
 export function normalizeVideoSource(
   rawUrl: string,
   slot: 1 | 2 | 3 | 4 | 5 = 1,
   explicitKind?: ExplicitSourceKind | string | null
 ): NormalizedVideoSource | null {
-  const trimmed = rawUrl.trim();
+  const parsedInput = parseSourceUrlWithPipes(rawUrl);
+  const trimmed = parsedInput.cleanUrl;
   if (!trimmed) return null;
 
   const urlCheck = validateHttpUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
   if (!urlCheck.valid || !urlCheck.normalizedUrl) return null;
 
   const resolvedUrl = urlCheck.normalizedUrl;
+  const normalizedExplicit = normalizeExplicitSourceKind(explicitKind);
 
-  let kind = detectSourceKind(resolvedUrl, explicitKind);
+  let kind = detectSourceKind(resolvedUrl, normalizedExplicit);
   let provider = 'direct';
   let formatLabel = 'Player Direto';
   let needsProxy = true;
@@ -403,9 +679,9 @@ export function normalizeVideoSource(
     } else if (host.includes('mux.com')) {
       provider = 'mux';
       formatLabel = 'Mux · HLS';
-      kind = 'hls';
-      needsProxy = true;
-      if (host.includes('player.mux.com')) {
+      kind = normalizedExplicit ?? 'hls';
+      needsProxy = kind !== 'iframe';
+      if (host.includes('player.mux.com') && kind !== 'iframe') {
         const playbackId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
         if (playbackId) {
           const newParsed = new URL(`https://stream.mux.com/${playbackId}.m3u8`);
@@ -413,7 +689,7 @@ export function normalizeVideoSource(
           return {
             slot,
             label: `Player ${slot}`,
-            rawUrl: resolvedUrl,
+            rawUrl: rawUrl.trim(),
             resolvedUrl: newParsed.toString(),
             fallbackIframeUrl: resolvedUrl,
             kind: 'hls',
@@ -422,22 +698,27 @@ export function normalizeVideoSource(
             requiresServerResolve: false,
             formatLabel: 'Mux · HLS',
             isExpirable: hasExpirableHlsTokens(newParsed.toString()),
+            customReferer: parsedInput.customReferer,
+            customOrigin: parsedInput.customOrigin,
+            customUserAgent: parsedInput.customUserAgent,
           };
         }
       }
     } else if (isMaximaimgHost(host)) {
       provider = 'maximaimg';
       formatLabel = kind === 'hls' ? 'Maximaimg · HLS' : 'Maximaimg · Vídeo';
-      needsProxy = true;
+      needsProxy = kind !== 'iframe';
     } else if (isR2StorageUrl(resolvedUrl)) {
       provider = 'r2';
       formatLabel = kind === 'hls' ? 'R2 · HLS' : 'R2 · MP4';
-      needsProxy = true;
+      needsProxy = kind !== 'iframe';
     } else if (isGoogleVideoUrl(resolvedUrl)) {
       provider = 'googlevideo';
       formatLabel = 'Google Video · MP4';
-      kind = 'mp4';
-      needsProxy = true;
+      if (!normalizedExplicit) {
+        kind = 'mp4';
+      }
+      needsProxy = kind !== 'iframe';
     } else if (kind === 'hls') {
       provider = 'hls';
       formatLabel = 'Stream · HLS';
@@ -461,7 +742,7 @@ export function normalizeVideoSource(
   return {
     slot,
     label: `Player ${slot}`,
-    rawUrl: resolvedUrl,
+    rawUrl: rawUrl.trim(),
     resolvedUrl,
     fallbackIframeUrl: resolvedUrl,
     kind,
@@ -472,11 +753,14 @@ export function normalizeVideoSource(
     isExpirable,
     expirableReason: isExpirable ? 'Link com assinatura temporária' : null,
     isMirror: false,
+    customReferer: parsedInput.customReferer,
+    customOrigin: parsedInput.customOrigin,
+    customUserAgent: parsedInput.customUserAgent,
   };
 }
 
 export function deriveKindFromExtension(rawUrl: string): ExplicitSourceKind {
-  const trimmed = rawUrl.trim();
+  const trimmed = parseSourceUrlWithPipes(rawUrl).cleanUrl;
   if (!trimmed) return 'mp4';
   try {
     const parsed = new URL(trimmed, 'http://localhost');
@@ -536,6 +820,7 @@ export interface EpisodeMirrorInfo {
   slot: 1 | 2 | 3 | 4 | 5 | null;
   url: string | null;
   kind: ExplicitSourceKind | null;
+  isVercelBlob?: boolean;
 }
 
 export function getEpisodeMirrorInfo(episode: EpisodeUrlsInput): EpisodeMirrorInfo {
@@ -550,35 +835,48 @@ export function getEpisodeMirrorInfo(episode: EpisodeUrlsInput): EpisodeMirrorIn
   for (const item of slots) {
     const trimmed = item.url?.trim() ?? '';
     if (!trimmed || isBlockedBlobUrl(trimmed)) continue;
-    const urlCheck = validateHttpUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
+    const urlCheck = validateVideoSourceUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
     if (!urlCheck.valid || !urlCheck.normalizedUrl) continue;
-    if (item.isMirrorFlag === true && !isR2StorageUrl(urlCheck.normalizedUrl)) {
-      const detected = detectSourceKind(urlCheck.normalizedUrl, item.explicitKind);
+    const cleanTarget = parseSourceUrlWithPipes(urlCheck.normalizedUrl).cleanUrl;
+    if (item.isMirrorFlag === true && !isR2StorageUrl(cleanTarget)) {
+      const detected = detectSourceKind(cleanTarget, item.explicitKind);
       return {
         hasMirror: true,
         slot: item.slot,
-        url: urlCheck.normalizedUrl,
+        url: cleanTarget,
         kind: normalizeExplicitSourceKind(item.explicitKind) ?? (detected === 'hls' || detected === 'mp4' || detected === 'iframe' ? detected : 'mp4'),
+        isVercelBlob: false,
       };
     }
   }
 
-  return { hasMirror: false, slot: null, url: null, kind: null };
+  return { hasMirror: false, slot: null, url: null, kind: null, isVercelBlob: false };
 }
 
-export interface PublicPlayableSource {
-  slot: number;
-  label: string;
-  kind: SourceKind;
-  provider: string;
-  needsProxy: boolean;
-  requiresServerResolve: boolean;
-  formatLabel: string;
+export type PublicSafeSourceFields = Omit<
+  NormalizedVideoSource,
+  'rawUrl' | 'resolvedUrl' | 'fallbackIframeUrl' | 'customReferer' | 'customOrigin' | 'customUserAgent'
+>;
+
+export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
+  needsProxy: true;
   playUrl: string;
-  fallbackIframeUrl?: string;
-  isExpirable?: boolean;
-  isMirror?: boolean;
+  rawUrl?: never;
+  resolvedUrl?: never;
+  fallbackIframeUrl?: never;
 }
+
+export interface DirectPublicPlayableSource extends Omit<
+  NormalizedVideoSource,
+  'customReferer' | 'customOrigin' | 'customUserAgent'
+> {
+  needsProxy: false;
+  playUrl: string;
+}
+
+export type PublicPlayableSource =
+  | ProxiedPublicPlayableSource
+  | DirectPublicPlayableSource;
 
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
@@ -587,7 +885,7 @@ export interface InternalPlayableSource extends NormalizedVideoSource {
 export function sanitizePlayableSourceForPublic(
   source: InternalPlayableSource | PublicPlayableSource
 ): PublicPlayableSource {
-  return {
+  const base: PublicSafeSourceFields = {
     slot: source.slot,
     label: source.label,
     kind: source.kind,
@@ -595,9 +893,25 @@ export function sanitizePlayableSourceForPublic(
     needsProxy: source.needsProxy,
     requiresServerResolve: source.requiresServerResolve,
     formatLabel: source.formatLabel,
-    playUrl: source.playUrl,
-    fallbackIframeUrl: source.fallbackIframeUrl,
     isExpirable: source.isExpirable,
+    expirableReason: source.expirableReason,
     isMirror: source.isMirror,
+  };
+
+  if (source.needsProxy) {
+    return {
+      ...base,
+      needsProxy: true,
+      playUrl: source.playUrl,
+    };
+  }
+
+  return {
+    ...base,
+    needsProxy: false,
+    rawUrl: source.rawUrl ?? '',
+    resolvedUrl: source.resolvedUrl ?? '',
+    fallbackIframeUrl: source.fallbackIframeUrl ?? '',
+    playUrl: source.playUrl,
   };
 }

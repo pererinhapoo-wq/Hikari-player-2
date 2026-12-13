@@ -22,6 +22,7 @@ import {
   MAX_VIDEO_SOURCE_URL_LENGTH,
   normalizeExplicitSourceKind,
   validateHttpUrl,
+  validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
 import { buildValidatedMuxJobView, type MuxJobStatusView } from '@/lib/mux-clipping';
@@ -179,7 +180,7 @@ export function sanitizeEpisodeInput(
       sanitizedOptional[key] = null;
       continue;
     }
-    const check = validateHttpUrl(raw, MAX_VIDEO_SOURCE_URL_LENGTH);
+    const check = validateVideoSourceUrl(raw, MAX_VIDEO_SOURCE_URL_LENGTH);
     if (!check.valid || !check.normalizedUrl) {
       throw new Error(`${label} inválido: ${check.error}`);
     }
@@ -208,7 +209,7 @@ export function sanitizeEpisodeInput(
     normalizedPrimaryUrl = '';
     primaryCleared = true;
   } else {
-    const primaryCheck = validateHttpUrl(rawPrimaryUrl, MAX_VIDEO_SOURCE_URL_LENGTH);
+    const primaryCheck = validateVideoSourceUrl(rawPrimaryUrl, MAX_VIDEO_SOURCE_URL_LENGTH);
     if (!primaryCheck.valid || !primaryCheck.normalizedUrl) {
       throw new Error(`Player 1 inválido: ${primaryCheck.error}`);
     }

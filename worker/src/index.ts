@@ -592,6 +592,113 @@ export async function verifyWorkerProxyReferer(
   return valid ? { valid: true, referer: refParam } : { valid: false, referer: null };
 }
 
+export async function createWorkerOriginSignature(
+  targetUrl: string,
+  expUnixSeconds: number,
+  origin: string,
+  secret: string
+): Promise<string> {
+  const key = await importHmacKey(secret);
+  const payload = new TextEncoder().encode(`proxy-orig:${targetUrl}:${expUnixSeconds}:${origin}`);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, payload);
+  return bytesToBase64Url(new Uint8Array(sigBuf));
+}
+
+export async function verifyWorkerProxyOrigin(
+  targetUrl: string,
+  expParam: string | null,
+  origParam: string | null,
+  origSigParam: string | null,
+  secret: string,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): Promise<{ valid: boolean; origin: string | null }> {
+  if (origParam === null) {
+    return { valid: true, origin: null };
+  }
+  if (!expParam || !origSigParam || !origParam.trim()) {
+    return { valid: false, origin: null };
+  }
+  const exp = Number(expParam);
+  if (!Number.isInteger(exp) || exp < nowSeconds) {
+    return { valid: false, origin: null };
+  }
+  let parsedOrig: URL;
+  try {
+    parsedOrig = new URL(origParam);
+  } catch {
+    return { valid: false, origin: null };
+  }
+  if (
+    (parsedOrig.protocol !== 'http:' && parsedOrig.protocol !== 'https:') ||
+    parsedOrig.username ||
+    parsedOrig.password
+  ) {
+    return { valid: false, origin: null };
+  }
+  const sigBytes = base64UrlToBytes(origSigParam);
+  if (!sigBytes || sigBytes.byteLength !== 32) {
+    return { valid: false, origin: null };
+  }
+  const key = await importHmacKey(secret);
+  const payload = new TextEncoder().encode(`proxy-orig:${targetUrl}:${exp}:${origParam}`);
+  const valid = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes as unknown as BufferSource,
+    payload as unknown as BufferSource
+  );
+  return valid ? { valid: true, origin: parsedOrig.origin } : { valid: false, origin: null };
+}
+
+export async function createWorkerUserAgentSignature(
+  targetUrl: string,
+  expUnixSeconds: number,
+  userAgent: string,
+  secret: string
+): Promise<string> {
+  const key = await importHmacKey(secret);
+  const payload = new TextEncoder().encode(`proxy-ua:${targetUrl}:${expUnixSeconds}:${userAgent}`);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, payload);
+  return bytesToBase64Url(new Uint8Array(sigBuf));
+}
+
+export async function verifyWorkerProxyUserAgent(
+  targetUrl: string,
+  expParam: string | null,
+  uaParam: string | null,
+  uaSigParam: string | null,
+  secret: string,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): Promise<{ valid: boolean; userAgent: string | null }> {
+  if (uaParam === null) {
+    return { valid: true, userAgent: null };
+  }
+  if (!expParam || !uaSigParam || !uaParam.trim()) {
+    return { valid: false, userAgent: null };
+  }
+  const exp = Number(expParam);
+  if (!Number.isInteger(exp) || exp < nowSeconds) {
+    return { valid: false, userAgent: null };
+  }
+  const cleanUa = uaParam.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleanUa) {
+    return { valid: false, userAgent: null };
+  }
+  const sigBytes = base64UrlToBytes(uaSigParam);
+  if (!sigBytes || sigBytes.byteLength !== 32) {
+    return { valid: false, userAgent: null };
+  }
+  const key = await importHmacKey(secret);
+  const payload = new TextEncoder().encode(`proxy-ua:${targetUrl}:${exp}:${cleanUa}`);
+  const valid = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes as unknown as BufferSource,
+    payload as unknown as BufferSource
+  );
+  return valid ? { valid: true, userAgent: cleanUa } : { valid: false, userAgent: null };
+}
+
 export async function createWorkerExpirableSignature(
   targetUrl: string,
   expUnixSeconds: number,
@@ -921,10 +1028,16 @@ export function getUpstreamHeaders(
   targetUrl: URL,
   incomingRequest: Request,
   env: WorkerEnv,
-  customReferer?: string | null
+  customReferer?: string | null,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
 ): Headers {
   const headers = new Headers();
-  headers.set('User-Agent', BROWSER_UA);
+  const cleanUa =
+    typeof customUserAgent === 'string'
+      ? customUserAgent.replace(/[\r\n\0]+/g, ' ').trim()
+      : '';
+  headers.set('User-Agent', cleanUa || BROWSER_UA);
   headers.set('Accept', '*/*');
 
   let referer = resolveUpstreamReferer(targetUrl, env);
@@ -938,12 +1051,22 @@ export function getUpstreamHeaders(
     headers.set('Referer', referer);
   }
 
-  // Encaminhar apenas Range para seeking; remover explicitamente Origin.
+  // Encaminhar apenas Range para seeking; remover Origin do cliente e aplicar apenas Origin assinado por fonte.
   const range = incomingRequest.headers.get('range');
   if (range) {
     headers.set('Range', range);
   }
   headers.delete('Origin');
+  if (customOrigin && customOrigin.trim()) {
+    const origCheck = validateHttpUrl(customOrigin);
+    if (origCheck.valid && origCheck.normalizedUrl) {
+      try {
+        headers.set('Origin', new URL(origCheck.normalizedUrl).origin);
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   return headers;
 }
@@ -1363,16 +1486,29 @@ async function fetchWith403RefererFallbackWorker(
   cf: CloudflareCfProperties,
   fetcher: (input: string, init?: CfRequestInit) => Promise<Response>,
   customReferer?: string | null,
-  learnedStore?: WorkerLearnedRefererStore | null
+  learnedStore?: WorkerLearnedRefererStore | null,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
 ): Promise<{
   response: Response;
   finalUrl: string;
   winningReferer: string;
   usedFallback: boolean;
 }> {
-  const baseHeaders = getUpstreamHeaders(targetUrl, incomingRequest, env, customReferer);
+  const baseHeaders = getUpstreamHeaders(
+    targetUrl,
+    incomingRequest,
+    env,
+    customReferer,
+    customOrigin,
+    customUserAgent
+  );
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
-  const allowLearnedCache = !isMaximaimgHost(hostname) && Boolean(learnedStore);
+  const hasExplicitSourceHeaders = Boolean(
+    customReferer?.trim() || customOrigin?.trim() || customUserAgent?.trim()
+  );
+  const allowLearnedCache =
+    !isMaximaimgHost(hostname) && !hasExplicitSourceHeaders && Boolean(learnedStore);
   const cacheKey = buildWorkerLearnedRefererKey(
     resolveWorkerRefererCacheEnvScope(incomingRequest, env),
     hostname
@@ -1585,6 +1721,10 @@ export async function handleWorkerProxyRequest(
   const depthSigParam = reqUrl.searchParams.get('dsig');
   const refParam = reqUrl.searchParams.get('ref');
   const refSigParam = reqUrl.searchParams.get('rsig');
+  const origParam = reqUrl.searchParams.get('orig');
+  const origSigParam = reqUrl.searchParams.get('osig');
+  const uaParam = reqUrl.searchParams.get('ua');
+  const uaSigParam = reqUrl.searchParams.get('uasig');
   const expirableParam = reqUrl.searchParams.get('ex');
   const expirableSigParam = reqUrl.searchParams.get('xsig');
 
@@ -1642,6 +1782,36 @@ export async function handleWorkerProxyRequest(
     });
   }
 
+  const origCheck = await verifyWorkerProxyOrigin(
+    urlCheck.normalizedUrl,
+    exp,
+    origParam,
+    origSigParam,
+    secret,
+    nowSeconds
+  );
+  if (!origCheck.valid) {
+    return new Response('Assinatura de Origin do proxy inválida.', {
+      status: 403,
+      headers: getCorsHeaders(),
+    });
+  }
+
+  const uaCheck = await verifyWorkerProxyUserAgent(
+    urlCheck.normalizedUrl,
+    exp,
+    uaParam,
+    uaSigParam,
+    secret,
+    nowSeconds
+  );
+  if (!uaCheck.valid) {
+    return new Response('Assinatura de User-Agent do proxy inválida.', {
+      status: 403,
+      headers: getCorsHeaders(),
+    });
+  }
+
   const expirableCheck = await verifyWorkerProxyExpirable(
     urlCheck.normalizedUrl,
     exp,
@@ -1671,9 +1841,15 @@ export async function handleWorkerProxyRequest(
       : edgeCache
         ? createWorkerEdgeLearnedRefererStore(edgeCache, nowSecondsFn, ctx)
         : createWorkerMemoryLearnedRefererStore(nowSecondsFn);
-  const cacheKeyReq = !rangeHeader && request.method === 'GET' && !targetIsExpirable && !refCheck.referer
-    ? buildStableEdgeCacheRequest(normalizedTargetUrl, depthCheck.depth)
-    : null;
+  const cacheKeyReq =
+    !rangeHeader &&
+    request.method === 'GET' &&
+    !targetIsExpirable &&
+    !refCheck.referer &&
+    !origCheck.origin &&
+    !uaCheck.userAgent
+      ? buildStableEdgeCacheRequest(normalizedTargetUrl, depthCheck.depth)
+      : null;
 
   if (edgeCache && cacheKeyReq) {
     try {
@@ -1719,7 +1895,9 @@ export async function handleWorkerProxyRequest(
       cfProps,
       fetcher,
       refCheck.referer,
-      learnedStore
+      learnedStore,
+      origCheck.origin,
+      uaCheck.userAgent
     );
 
     if (!upstream.ok && upstream.status !== 206) {
@@ -1738,6 +1916,8 @@ export async function handleWorkerProxyRequest(
       winningReferer && (usedFallback || Boolean(refCheck.referer))
         ? winningReferer
         : null;
+    const propagatedOrigin = origCheck.origin;
+    const propagatedUserAgent = uaCheck.userAgent;
 
     const createSignChildUrl = (baseExpirable: boolean, onChildToken: () => void) => {
       return async (resolvedUrl: string): Promise<string> => {
@@ -1764,6 +1944,26 @@ export async function handleWorkerProxyRequest(
           );
           params.set('ref', propagatedReferer);
           params.set('rsig', childRefSig);
+        }
+        if (propagatedOrigin) {
+          const childOrigSig = await createWorkerOriginSignature(
+            resolvedUrl,
+            stableExp,
+            propagatedOrigin,
+            secret
+          );
+          params.set('orig', propagatedOrigin);
+          params.set('osig', childOrigSig);
+        }
+        if (propagatedUserAgent) {
+          const childUaSig = await createWorkerUserAgentSignature(
+            resolvedUrl,
+            stableExp,
+            propagatedUserAgent,
+            secret
+          );
+          params.set('ua', propagatedUserAgent);
+          params.set('uasig', childUaSig);
         }
         if (childExpirable) {
           const childExpSig = await createWorkerExpirableSignature(resolvedUrl, stableExp, secret);

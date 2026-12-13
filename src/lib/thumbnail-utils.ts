@@ -4,7 +4,7 @@ import {
   isVercelBlobUrl,
   normalizeVideoSource,
   type SourceKind,
-  validateHttpUrl,
+  validateVideoSourceUrl,
 } from '@/lib/video-sources';
 
 export const THUMBNAIL_DEFAULT_COUNT = 6;
@@ -157,7 +157,7 @@ export function pickBestThumbnailCandidate(
   sources.forEach((entry, index) => {
     const trimmed = entry.url?.trim();
     if (!trimmed) return;
-    const validation = validateHttpUrl(trimmed);
+    const validation = validateVideoSourceUrl(trimmed);
     if (!validation.valid || !validation.normalizedUrl) return;
     if (seen.has(validation.normalizedUrl)) return;
     seen.add(validation.normalizedUrl);

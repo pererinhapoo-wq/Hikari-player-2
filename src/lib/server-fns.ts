@@ -65,8 +65,10 @@ import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import {
   buildSignedProxyPath,
   createProxyExpirableSignature,
+  createProxyOriginSignature,
   createProxyRefererSignature,
   createProxySignature,
+  createProxyUserAgentSignature,
   getStableProxyExpiry,
 } from '@/lib/proxy-signing';
 import {
@@ -119,9 +121,13 @@ export function resolveProxyPlayUrl(
   workerBaseEnv = process.env.WORKER_BASE,
   nowSeconds = Math.floor(Date.now() / 1000),
   customReferer?: string | null,
-  expirable = false
+  expirable = false,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
 ): string {
   const cleanRef = typeof customReferer === 'string' ? customReferer.trim() : '';
+  const cleanOrig = typeof customOrigin === 'string' ? customOrigin.trim() : '';
+  const cleanUa = typeof customUserAgent === 'string' ? customUserAgent.trim() : '';
   const effectiveExpirable =
     Boolean(expirable) ||
     isR2StorageUrl(targetUrl) ||
@@ -147,6 +153,14 @@ export function resolveProxyPlayUrl(
           params.set('ref', cleanRef);
           params.set('rsig', createProxyRefererSignature(targetUrl, stableExp, cleanRef));
         }
+        if (cleanOrig) {
+          params.set('orig', cleanOrig);
+          params.set('osig', createProxyOriginSignature(targetUrl, stableExp, cleanOrig));
+        }
+        if (cleanUa) {
+          params.set('ua', cleanUa);
+          params.set('uasig', createProxyUserAgentSignature(targetUrl, stableExp, cleanUa));
+        }
         if (effectiveExpirable) {
           params.set('ex', '1');
           params.set('xsig', createProxyExpirableSignature(targetUrl, stableExp));
@@ -163,7 +177,9 @@ export function resolveProxyPlayUrl(
     nowSeconds,
     0,
     cleanRef || undefined,
-    effectiveExpirable
+    effectiveExpirable,
+    cleanOrig || undefined,
+    cleanUa || undefined
   );
 }
 
@@ -317,12 +333,17 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       !isMirrorSource &&
       forceProxyBySlot[src.slot] !== false &&
       src.needsProxy;
-    let customRefererForProxy: string | null = null;
-    if (shouldProxy && sourceRefererBySlot[src.slot]) {
+    let customRefererForProxy = src.customReferer ?? sourceRefererBySlot[src.slot] ?? null;
+    let customOriginForProxy = src.customOrigin ?? null;
+    let customUserAgentForProxy = src.customUserAgent ?? null;
+    if (shouldProxy && sourceRefererBySlot[src.slot] && !customRefererForProxy) {
+      customRefererForProxy = sourceRefererBySlot[src.slot];
+    }
+    if (shouldProxy && customRefererForProxy) {
       try {
         const defaultRef = resolveUpstreamReferer(new URL(src.resolvedUrl));
-        if (sourceRefererBySlot[src.slot] !== defaultRef) {
-          customRefererForProxy = sourceRefererBySlot[src.slot];
+        if (customRefererForProxy === defaultRef && !src.customReferer) {
+          customRefererForProxy = null;
         }
       } catch {
         // Ignora URL inválida ao resolver referer
@@ -337,7 +358,9 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
               undefined,
               undefined,
               customRefererForProxy,
-              Boolean(src.isExpirable)
+              Boolean(src.isExpirable),
+              customOriginForProxy,
+              customUserAgentForProxy
             )
           : src.resolvedUrl;
     const internalSource: InternalPlayableSource = {

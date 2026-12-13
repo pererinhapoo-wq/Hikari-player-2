@@ -31,7 +31,9 @@ import {
   isR2StorageUrl,
   isVercelBlobUrl,
   MAX_VIDEO_SOURCE_URL_LENGTH,
+  parseSourceUrlWithPipes,
   validateHttpUrl,
+  validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
 
@@ -705,14 +707,19 @@ export async function diagnoseVideoSource(
 ): Promise<SourceTestReport> {
   const fetchWithRedirects = deps.fetchWithRedirects ?? safeFetchWithRedirects;
   const label = input.label?.trim() || `Player ${input.slot}`;
-  let effectiveUrl = input.url;
-  try {
-    const resolved = await resolveVideoInputUrl(input.url);
-    effectiveUrl = resolved.finalUrl;
-  } catch {
-    // let validateHttpUrl handle error if resolution fails
+  const parsedPipe = parseSourceUrlWithPipes(input.url);
+  let effectiveUrl = parsedPipe.cleanUrl || input.url;
+  if (!parsedPipe.invalidHeadersError) {
+    try {
+      const resolved = await resolveVideoInputUrl(effectiveUrl);
+      effectiveUrl = resolved.finalUrl;
+    } catch {
+      // let validateVideoSourceUrl handle error if resolution fails
+    }
   }
-  const urlCheck = validateHttpUrl(effectiveUrl, MAX_VIDEO_SOURCE_URL_LENGTH);
+  const urlCheck = parsedPipe.invalidHeadersError
+    ? validateVideoSourceUrl(input.url, MAX_VIDEO_SOURCE_URL_LENGTH)
+    : validateHttpUrl(effectiveUrl, MAX_VIDEO_SOURCE_URL_LENGTH);
   const detectedKind = detectSourceKind(effectiveUrl, input.kind);
 
   if (!urlCheck.valid || !urlCheck.normalizedUrl) {
@@ -740,11 +747,14 @@ export async function diagnoseVideoSource(
   }
 
   const targetUrl = new URL(urlCheck.normalizedUrl);
+  const effectiveCustomReferer = parsedPipe.customReferer ?? input.sourceReferer ?? null;
+  const effectiveCustomOrigin = parsedPipe.customOrigin ?? null;
+  const effectiveCustomUserAgent = parsedPipe.customUserAgent ?? null;
   const refererCandidates = resolveUpstreamRefererCandidates(
     targetUrl,
     undefined,
     undefined,
-    input.sourceReferer
+    effectiveCustomReferer
   );
 
   const noHeadersRes = await runSingleAttempt(
@@ -756,11 +766,14 @@ export async function diagnoseVideoSource(
 
   const tryWithReferer = async (ref: string): Promise<InternalAttemptResult> => {
     const proxyHeaders: Record<string, string> = {
-      'User-Agent': BROWSER_UA,
+      'User-Agent': effectiveCustomUserAgent || BROWSER_UA,
       Accept: '*/*',
     };
     if (ref) {
       proxyHeaders['Referer'] = ref;
+    }
+    if (effectiveCustomOrigin) {
+      proxyHeaders['Origin'] = effectiveCustomOrigin;
     }
     return await runSingleAttempt(
       targetUrl.toString(),

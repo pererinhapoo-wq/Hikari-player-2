@@ -4,8 +4,10 @@ import {
   rewriteM3u8Playlist,
   verifyProxyDepth,
   verifyProxyExpirable,
+  verifyProxyOrigin,
   verifyProxyReferer,
   verifyProxySignature,
+  verifyProxyUserAgent,
 } from '@/lib/proxy-signing';
 import { isAllowedProxyMediaUrl, safeFetchWithRedirects } from '@/lib/ssrf';
 import {
@@ -290,10 +292,17 @@ export function resolveUpstreamRefererCandidates(
 export function getUpstreamHeaders(
   targetUrl: URL,
   incomingRequest: Request,
-  customReferer?: string | null
+  customReferer?: string | null,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
 ): Record<string, string> {
+  const cleanUa =
+    typeof customUserAgent === 'string'
+      ? customUserAgent.replace(/[\r\n\0]+/g, ' ').trim()
+      : '';
+
   const headers: Record<string, string> = {
-    'User-Agent': BROWSER_UA,
+    'User-Agent': cleanUa || BROWSER_UA,
     Accept: '*/*',
   };
 
@@ -308,7 +317,18 @@ export function getUpstreamHeaders(
     headers['Referer'] = referer;
   }
 
-  // Encaminhar apenas Range para seeking; nunca enviar Origin nem repassar Referer/Origin do cliente.
+  if (customOrigin && customOrigin.trim()) {
+    const origCheck = validateHttpUrl(customOrigin);
+    if (origCheck.valid && origCheck.normalizedUrl) {
+      try {
+        headers['Origin'] = new URL(origCheck.normalizedUrl).origin;
+      } catch {
+        // ignore invalid origin
+      }
+    }
+  }
+
+  // Encaminhar apenas Range do cliente para seeking; nunca enviar Host/Accept-Encoding manuais nem Referer/Origin do cliente.
   const range = incomingRequest.headers.get('range');
   if (range) {
     headers['Range'] = range;
@@ -523,7 +543,7 @@ function buildBinaryResponseHeaders(
     Boolean(targetUrl && isR2StorageHost(targetUrl.hostname));
   const isGoogleVideoTarget =
     isGoogleVideoUrl(sourceTargetUrl ?? '') ||
-    Boolean(targetUrl && isGoogleVideoPlaybackUrl(targetUrl));
+    Boolean(targetUrl && isGoogleVideoPlaybackUrl(targetUrl.toString()));
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
@@ -714,7 +734,9 @@ async function handleInspectedUpstreamResponse(
   propagatedReferer?: string | null,
   inheritedExpirable = false,
   nowSeconds = Math.floor(Date.now() / 1000),
-  detectExpirable: (input: string) => boolean = hasExpirableHlsTokens
+  detectExpirable: (input: string) => boolean = hasExpirableHlsTokens,
+  propagatedOrigin?: string | null,
+  propagatedUserAgent?: string | null
 ): Promise<Response> {
   const finalParsed = new URL(finalUrl);
   const rewriteManifestResponse = (text: string): Response => {
@@ -739,7 +761,9 @@ async function handleInspectedUpstreamResponse(
         signNowSeconds,
         nextDepth,
         propagatedReferer,
-        childExpirable
+        childExpirable,
+        propagatedOrigin,
+        propagatedUserAgent
       );
     });
     const isExpirable = baseExpirable || childTokenDetected;
@@ -914,16 +938,28 @@ async function fetchWith403RefererFallback(
   incomingRequest: Request,
   fetchWithRedirects: typeof safeFetchWithRedirects,
   customReferer?: string | null,
-  learnedStore?: LearnedRefererStore | null
+  learnedStore?: LearnedRefererStore | null,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
 ): Promise<{
   response: Response;
   finalUrl: string;
   winningReferer: string;
   usedFallback: boolean;
 }> {
-  const baseHeaders = getUpstreamHeaders(targetUrl, incomingRequest, customReferer);
+  const baseHeaders = getUpstreamHeaders(
+    targetUrl,
+    incomingRequest,
+    customReferer,
+    customOrigin,
+    customUserAgent
+  );
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
-  const allowLearnedCache = !isMaximaimgHost(hostname) && Boolean(learnedStore);
+  const hasExplicitSourceHeaders = Boolean(
+    customReferer?.trim() || customOrigin?.trim() || customUserAgent?.trim()
+  );
+  const allowLearnedCache =
+    !isMaximaimgHost(hostname) && !hasExplicitSourceHeaders && Boolean(learnedStore);
   const cacheKey = buildLearnedRefererKey(resolveRefererCacheEnvScope(), hostname);
 
   let learnedReferer: string | null = null;
@@ -1048,6 +1084,10 @@ export async function handleProxyStreamRequest(
   const depthSigParam = reqUrl.searchParams.get('dsig');
   const refParam = reqUrl.searchParams.get('ref');
   const refSigParam = reqUrl.searchParams.get('rsig');
+  const origParam = reqUrl.searchParams.get('orig');
+  const origSigParam = reqUrl.searchParams.get('osig');
+  const uaParam = reqUrl.searchParams.get('ua');
+  const uaSigParam = reqUrl.searchParams.get('uasig');
   const expirableParam = reqUrl.searchParams.get('ex');
   const expirableSigParam = reqUrl.searchParams.get('xsig');
 
@@ -1080,6 +1120,26 @@ export async function handleProxyStreamRequest(
     return buildProxyErrorResponse('Assinatura de Referer do proxy inválida.', 403);
   }
 
+  const origCheck = verifyProxyOrigin(
+    urlCheck.normalizedUrl,
+    exp,
+    origParam,
+    origSigParam
+  );
+  if (!origCheck.valid) {
+    return buildProxyErrorResponse('Assinatura de Origin do proxy inválida.', 403);
+  }
+
+  const uaCheck = verifyProxyUserAgent(
+    urlCheck.normalizedUrl,
+    exp,
+    uaParam,
+    uaSigParam
+  );
+  if (!uaCheck.valid) {
+    return buildProxyErrorResponse('Assinatura de User-Agent do proxy inválida.', 403);
+  }
+
   const expirableCheck = verifyProxyExpirable(
     urlCheck.normalizedUrl,
     exp,
@@ -1110,7 +1170,9 @@ export async function handleProxyStreamRequest(
       request,
       fetchWithRedirects,
       refCheck.referer,
-      learnedStore
+      learnedStore,
+      origCheck.origin,
+      uaCheck.userAgent
     );
 
     if (!upstream.ok && upstream.status !== 206) {
@@ -1148,7 +1210,9 @@ export async function handleProxyStreamRequest(
         propagatedReferer,
         expirableCheck.expirable,
         nowSeconds,
-        detectExpirable
+        detectExpirable,
+        origCheck.origin,
+        uaCheck.userAgent
       );
     }
 

@@ -148,8 +148,10 @@ import {
   isVercelBlobUrl,
   MAX_VIDEO_SOURCE_URL_LENGTH,
   normalizeVideoSource,
+  parseSourceUrlWithPipes,
   type R2SourceInspection,
   validateHttpUrl,
+  validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import {
   applyResolvedR2Candidate,
@@ -792,23 +794,23 @@ function AdminPage() {
   const primarySourceInfo = useMemo(() => {
     const trimmed = form.video_url.trim();
     if (!trimmed) return null;
-    const check = validateHttpUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
+    const check = validateVideoSourceUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
     const normalized = normalizeVideoSource(trimmed, 1, form.source_kind || null);
     const detectedKind = detectSourceKind(trimmed, form.source_kind || null);
-    const candidateUrl = check.normalizedUrl ?? trimmed;
+    const candidateUrl = normalized?.resolvedUrl ?? parseSourceUrlWithPipes(trimmed).cleanUrl;
     const embedHostMode = classifyEmbedHost(candidateUrl);
     const hasHashParams = hasUrlHashParams(candidateUrl);
     const isExpirableUrl = isExpirableHlsSourceUrl(candidateUrl, form.source_kind || null);
     const referrerPolicy = getIframeReferrerPolicy(candidateUrl);
     const r2Inspection = inspectR2SourceUrl(candidateUrl);
     const googleVideoInspection = inspectGoogleVideoSourceUrl(candidateUrl);
-    const isR2 = isR2SignedUrl(trimmed);
+    const isR2 = isR2SignedUrl(candidateUrl);
     const isCleanR2 = r2Inspection.isR2 && !r2Inspection.hasAmzSignature;
-    const isUnconfirmed = trimmed.includes('unconfirmed=1') || isR2 || isCleanR2 || isR2StorageUrl(trimmed);
+    const isUnconfirmed = candidateUrl.includes('unconfirmed=1') || isR2 || isCleanR2 || isR2StorageUrl(candidateUrl);
     let detectedPrefix: string | null = null;
-    if (!isUnconfirmed && trimmed.toLowerCase().includes('playerricas.php')) {
+    if (!isUnconfirmed && candidateUrl.toLowerCase().includes('playerricas.php')) {
       try {
-        const parsed = new URL(trimmed);
+        const parsed = new URL(candidateUrl);
         detectedPrefix = extractPrefixFromPlayerricasName(parsed.searchParams.get('name'));
       } catch {}
     }

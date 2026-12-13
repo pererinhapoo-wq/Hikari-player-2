@@ -6,7 +6,7 @@ export interface InternalPlayableSource extends NormalizedVideoSource {
 
 export type PublicSafeSourceFields = Omit<
   NormalizedVideoSource,
-  'rawUrl' | 'resolvedUrl' | 'fallbackIframeUrl'
+  'rawUrl' | 'resolvedUrl' | 'fallbackIframeUrl' | 'customReferer' | 'customOrigin' | 'customUserAgent'
 >;
 
 export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
@@ -17,7 +17,10 @@ export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
   fallbackIframeUrl?: never;
 }
 
-export interface DirectPublicPlayableSource extends NormalizedVideoSource {
+export interface DirectPublicPlayableSource extends Omit<
+  NormalizedVideoSource,
+  'customReferer' | 'customOrigin' | 'customUserAgent'
+> {
   needsProxy: false;
   playUrl: string;
 }

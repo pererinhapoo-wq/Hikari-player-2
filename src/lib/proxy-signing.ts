@@ -74,13 +74,39 @@ export function createProxyExpirableSignature(
     .digest('base64url');
 }
 
+export function createProxyOriginSignature(
+  targetUrl: string,
+  expUnixSeconds: number,
+  origin: string
+): string {
+  const secret = getSessionSecret();
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`proxy-orig:${targetUrl}:${expUnixSeconds}:${origin}`)
+    .digest('base64url');
+}
+
+export function createProxyUserAgentSignature(
+  targetUrl: string,
+  expUnixSeconds: number,
+  userAgent: string
+): string {
+  const secret = getSessionSecret();
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`proxy-ua:${targetUrl}:${expUnixSeconds}:${userAgent}`)
+    .digest('base64url');
+}
+
 export function buildSignedProxyPath(
   targetUrl: string,
   ttlSeconds?: number,
   nowSeconds = Math.floor(Date.now() / 1000),
   depth = 0,
   referer?: string | null,
-  expirable = false
+  expirable = false,
+  origin?: string | null,
+  userAgent?: string | null
 ): string {
   const exp =
     typeof ttlSeconds === 'number' && ttlSeconds < 0
@@ -100,6 +126,16 @@ export function buildSignedProxyPath(
   if (cleanRef) {
     params.set('ref', cleanRef);
     params.set('rsig', createProxyRefererSignature(targetUrl, exp, cleanRef));
+  }
+  const cleanOrig = typeof origin === 'string' ? origin.trim() : '';
+  if (cleanOrig) {
+    params.set('orig', cleanOrig);
+    params.set('osig', createProxyOriginSignature(targetUrl, exp, cleanOrig));
+  }
+  const cleanUa = typeof userAgent === 'string' ? userAgent.trim() : '';
+  if (cleanUa) {
+    params.set('ua', cleanUa);
+    params.set('uasig', createProxyUserAgentSignature(targetUrl, exp, cleanUa));
   }
   const effectiveExpirable =
     Boolean(expirable) ||
@@ -173,6 +209,81 @@ export function verifyProxyReferer(
     return { valid: false, referer: null };
   }
   return { valid: true, referer: refParam };
+}
+
+export function verifyProxyOrigin(
+  targetUrl: string,
+  expParam: string | null,
+  origParam: string | null,
+  origSigParam: string | null,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): { valid: boolean; origin: string | null } {
+  if (origParam === null) {
+    return { valid: true, origin: null };
+  }
+  if (!expParam || !origSigParam || !origParam.trim()) {
+    return { valid: false, origin: null };
+  }
+  const exp = Number(expParam);
+  if (!Number.isInteger(exp) || exp < nowSeconds) {
+    return { valid: false, origin: null };
+  }
+  let parsedOrig: URL;
+  try {
+    parsedOrig = new URL(origParam);
+  } catch {
+    return { valid: false, origin: null };
+  }
+  if (
+    (parsedOrig.protocol !== 'http:' && parsedOrig.protocol !== 'https:') ||
+    parsedOrig.username ||
+    parsedOrig.password
+  ) {
+    return { valid: false, origin: null };
+  }
+  const expected = createProxyOriginSignature(targetUrl, exp, origParam);
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const receivedBuf = Buffer.from(origSigParam, 'utf8');
+  if (expectedBuf.length !== receivedBuf.length) {
+    return { valid: false, origin: null };
+  }
+  if (!crypto.timingSafeEqual(expectedBuf, receivedBuf)) {
+    return { valid: false, origin: null };
+  }
+  return { valid: true, origin: origParam };
+}
+
+export function verifyProxyUserAgent(
+  targetUrl: string,
+  expParam: string | null,
+  uaParam: string | null,
+  uaSigParam: string | null,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): { valid: boolean; userAgent: string | null } {
+  if (uaParam === null) {
+    return { valid: true, userAgent: null };
+  }
+  if (!expParam || !uaSigParam || !uaParam.trim()) {
+    return { valid: false, userAgent: null };
+  }
+  const exp = Number(expParam);
+  if (!Number.isInteger(exp) || exp < nowSeconds) {
+    return { valid: false, userAgent: null };
+  }
+  const cleanUa = uaParam.trim();
+  if (!cleanUa) {
+    return { valid: false, userAgent: null };
+  }
+  const expected = createProxyUserAgentSignature(targetUrl, exp, cleanUa);
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const receivedBuf = Buffer.from(uaSigParam, 'utf8');
+  if (expectedBuf.length !== receivedBuf.length) {
+    return { valid: false, userAgent: null };
+  }
+  if (!crypto.timingSafeEqual(expectedBuf, receivedBuf)) {
+    return { valid: false, userAgent: null };
+  }
+  return { valid: true, userAgent: cleanUa };
 }
 
 export function verifyProxyExpirable(
