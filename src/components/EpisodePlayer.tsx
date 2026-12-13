@@ -383,70 +383,6 @@ export function EpisodePlayer({
     } catch {}
   }, [resolvedRuntime?.url, activeSource?.playUrl, activeSource?.resolvedUrl]);
 
-  // HLS Buffering & Stall Recovery Watchdog
-  useEffect(() => {
-    if (!hasStarted || resolvedRuntime?.mode !== 'hls') return;
-
-    let lastCheckedTime = 0;
-    let lastCheckedAt = Date.now();
-    let stallCount = 0;
-    const MAX_STALL_RECOVERIES = 3;
-
-    const interval = window.setInterval(() => {
-      const video = videoRef.current;
-      const hls = hlsInstanceRef.current;
-      if (!video || !hls) return;
-
-      if (video.paused || video.ended || isSeekingRef.current) {
-        lastCheckedTime = video.currentTime;
-        lastCheckedAt = Date.now();
-        return;
-      }
-
-      const now = Date.now();
-      const timeElapsed = (now - lastCheckedAt) / 1000;
-      const timeAdvanced = video.currentTime - lastCheckedTime;
-
-      const isStalled = timeElapsed >= 2.5 && timeAdvanced < 0.2;
-
-      if (isStalled) {
-        stallCount++;
-        console.warn(`[Hikari Player] Stall de buffering HLS detectado (tentativa ${stallCount}/${MAX_STALL_RECOVERIES}, currentTime=${video.currentTime.toFixed(2)}).`);
-
-        emitDiagnosticRef.current({
-          type: 'buffering',
-          slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
-          source: activeSourceRef.current,
-          strategy: resolvedRuntime.strategy,
-        });
-
-        if (stallCount <= MAX_STALL_RECOVERIES) {
-          try {
-            if (stallCount === 2 && typeof hls.recoverMediaError === 'function') {
-              hls.recoverMediaError();
-            } else if (typeof hls.startLoad === 'function') {
-              hls.startLoad(video.currentTime);
-            }
-          } catch {}
-        } else {
-          triggerFailoverRef.current(resolvedRuntime.slot, 'Buffer esgotado de forma persistente.');
-          stallCount = 0;
-        }
-      } else if (timeAdvanced > 1.0) {
-        if (stallCount > 0 && now - lastCheckedAt > 15000) {
-          stallCount = 0;
-        }
-      }
-
-      lastCheckedTime = video.currentTime;
-      lastCheckedAt = now;
-    }, 2000);
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [hasStarted, resolvedRuntime?.mode, resolvedRuntime?.slot]);
-
   // Initialize Video.js for official activity detection and control management
   useEffect(() => {
     if (!hasStarted || !resolvedRuntime || resolvedRuntime.mode === 'iframe') {
@@ -1046,11 +982,6 @@ export function EpisodePlayer({
                   errorCode: mapped.errorCode,
                   hlsResource: mapped.hlsResource,
                 });
-                try {
-                  if (typeof hls.startLoad === 'function') {
-                    hls.startLoad();
-                  }
-                } catch {}
               }
               return;
             }
