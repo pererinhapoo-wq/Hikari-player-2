@@ -4,6 +4,7 @@ export interface AdminRouteSearch {
   view?: Exclude<AdminViewMode, 'library'>;
   ep?: string;
   anime?: string;
+  folder?: string;
 }
 
 export type AdminBackPlan =
@@ -34,6 +35,11 @@ export function parseAdminSearch(raw: Record<string, unknown> | undefined | null
       return { view: 'edit', ep: rawEp };
     }
     return {};
+  }
+
+  const rawFolder = typeof raw.folder === 'string' ? raw.folder.trim().slice(0, 200) : '';
+  if (rawFolder) {
+    return { folder: rawFolder };
   }
 
   return {};

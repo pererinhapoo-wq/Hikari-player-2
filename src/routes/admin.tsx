@@ -8,8 +8,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   Clock,
   Copy,
   CopyPlus,
@@ -19,6 +17,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Folder,
   FolderOpen,
   Globe,
   Hash,
@@ -48,10 +47,12 @@ import {
 import {
   type AnimeSortMode,
   countEpisodeSources,
+  detectEpisodeLanguageVariant,
+  filterEpisodesInFolder,
   formatEpisodeIdentification,
+  groupAnimeEpisodesByNumber,
   groupEpisodesByAnime,
   isEpisodeMirrorPanelOpen,
-  normalizeAnimeKey,
   paginateItems,
   sanitizeAnimeName,
   sanitizeEpisodeNumber,
@@ -339,6 +340,7 @@ function AdminPage() {
   const canGoBack = useCanGoBack();
 
   const activeView = getActiveAdminView(search);
+  const activeFolderKey = activeView === 'library' ? (search.folder ?? null) : null;
   const batchOpen = activeView === 'batch';
   const formOpen = activeView === 'create' || activeView === 'edit';
   const editingId = activeView === 'edit' ? (search.ep ?? null) : null;
@@ -353,10 +355,9 @@ function AdminPage() {
   const [loginBusy, setLoginBusy] = useState(false);
 
   // Navigation, grouping & library filtering state
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
-  const [pendingFocusGroupKey, setPendingFocusGroupKey] = useState<string | null>(null);
   const [groupPage, setGroupPage] = useState(1);
-  const [episodePageMap, setEpisodePageMap] = useState<Record<string, number>>({});
+  const [folderEpisodePage, setFolderEpisodePage] = useState(1);
+  const [folderSearchQuery, setFolderSearchQuery] = useState('');
   const [openMirrorEpisodeId, setOpenMirrorEpisodeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<AnimeSortMode>('recent');
@@ -628,7 +629,7 @@ function AdminPage() {
     };
   }, [openMenuId]);
 
-  const GROUPS_PER_PAGE = 15;
+  const GROUPS_PER_PAGE = 18;
   const EPISODES_PER_GROUP_PAGE = 25;
 
   const animeGroups = useMemo(
@@ -646,63 +647,59 @@ function AdminPage() {
     [filteredGroups, groupPage]
   );
 
-  const isGroupExpanded = useCallback(
-    (groupKey: string) => {
-      if (expandedGroups[groupKey] !== undefined) {
-        return expandedGroups[groupKey];
-      }
-      if (searchQuery.trim().length > 0 && filteredGroups.length <= 3) {
-        return true;
-      }
-      return filteredGroups.length === 1;
-    },
-    [expandedGroups, searchQuery, filteredGroups.length]
+  const activeFolderGroup = useMemo(
+    () => (activeFolderKey ? animeGroups.find((g) => g.key === activeFolderKey) ?? null : null),
+    [animeGroups, activeFolderKey]
   );
 
-  const allVisibleExpanded = useMemo(
+  const filteredFolderEpisodes = useMemo(
     () =>
-      pagedGroups.items.length > 0 &&
-      pagedGroups.items.every((group) => isGroupExpanded(group.key)),
-    [pagedGroups.items, isGroupExpanded]
+      activeFolderGroup
+        ? filterEpisodesInFolder(activeFolderGroup.episodes, folderSearchQuery)
+        : [],
+    [activeFolderGroup, folderSearchQuery]
   );
 
-  const toggleGroup = (groupKey: string) => {
-    const currentlyExpanded = isGroupExpanded(groupKey);
-    setExpandedGroups((prev) => ({
-      ...prev,
-      [groupKey]: !currentlyExpanded,
-    }));
-    setOpenMenuId(null);
-    setConfirmDeleteId(null);
-  };
+  const folderEpisodeGroups = useMemo(
+    () => groupAnimeEpisodesByNumber(filteredFolderEpisodes),
+    [filteredFolderEpisodes]
+  );
 
-  const handleToggleAllGroups = () => {
-    const nextValue = !allVisibleExpanded;
-    setExpandedGroups((prev) => {
-      const next = { ...prev };
-      for (const group of filteredGroups) {
-        next[group.key] = nextValue;
-      }
-      return next;
-    });
-    setOpenMenuId(null);
-  };
+  const pagedFolderEpisodeGroups = useMemo(
+    () => paginateItems(folderEpisodeGroups, folderEpisodePage, EPISODES_PER_GROUP_PAGE),
+    [folderEpisodeGroups, folderEpisodePage]
+  );
 
-  // Focus & expand target group automatically after creating/editing an episode
   useEffect(() => {
-    if (!pendingFocusGroupKey) return;
-    const idx = filteredGroups.findIndex((g) => g.key === pendingFocusGroupKey);
-    if (idx >= 0) {
-      const targetPage = Math.floor(idx / GROUPS_PER_PAGE) + 1;
-      setGroupPage(targetPage);
-      setExpandedGroups((prev) => ({ ...prev, [pendingFocusGroupKey]: true }));
-      setPendingFocusGroupKey(null);
-    } else if (searchQuery.trim()) {
-      setSearchQuery('');
-    } else {
-      setPendingFocusGroupKey(null);
-    }
-  }, [pendingFocusGroupKey, filteredGroups, searchQuery]);
+    setFolderSearchQuery('');
+    setFolderEpisodePage(1);
+    setOpenMenuId(null);
+    setMenuPosition(null);
+    setConfirmDeleteId(null);
+  }, [activeFolderKey]);
+
+  const handleOpenAnimeFolder = useCallback(
+    (groupKey: string) => {
+      setOpenMenuId(null);
+      setMenuPosition(null);
+      setConfirmDeleteId(null);
+      void navigate({
+        to: '/admin',
+        search: { folder: groupKey },
+      });
+    },
+    [navigate]
+  );
+
+  const handleBackToAnimeFolders = useCallback(() => {
+    setOpenMenuId(null);
+    setMenuPosition(null);
+    setConfirmDeleteId(null);
+    void navigate({
+      to: '/admin',
+      search: {},
+    });
+  }, [navigate]);
 
   const identifiedAnimeCount = useMemo(
     () => animeGroups.filter((g) => !g.isUnassigned).length,
@@ -1130,9 +1127,9 @@ function AdminPage() {
     setForm(EMPTY_FORM);
     setDuplicatedNotice(null);
     resetFormTestState();
-    setExpandedGroups({});
-    setPendingFocusGroupKey(null);
     setGroupPage(1);
+    setFolderEpisodePage(1);
+    setFolderSearchQuery('');
     setSearchQuery('');
     setSavedBanner(null);
     setOpenMirrorEpisodeId(null);
@@ -1639,9 +1636,6 @@ function AdminPage() {
         publicUrl: saveOutcome.episode.public_url,
         action: saveOutcome.action,
       });
-      const targetKey = normalizeAnimeKey(saveOutcome.episode.anime_name);
-      setExpandedGroups((prev) => ({ ...prev, [targetKey]: true }));
-      setPendingFocusGroupKey(targetKey);
 
       syncedFormRouteKeyRef.current = null;
       setDuplicatedNotice(null);
@@ -1705,9 +1699,6 @@ function AdminPage() {
         return;
       }
 
-      const targetKey = normalizeAnimeKey(res.episode.anime_name);
-      setExpandedGroups((prev) => ({ ...prev, [targetKey]: true }));
-      setPendingFocusGroupKey(targetKey);
       handleEditStart(res.episode);
       setDuplicatedNotice({
         newId: res.episode.id,
@@ -1964,7 +1955,7 @@ function AdminPage() {
             <span className="text-xs sm:text-sm text-slate-400 hidden sm:inline truncate">
               Administração
             </span>
-            {initialState.authenticated && (batchOpen || formOpen) && (
+            {initialState.authenticated && (batchOpen || formOpen || activeFolderGroup) && (
               <>
                 <span className="text-slate-600 hidden md:inline" aria-hidden="true">
                   /
@@ -1972,9 +1963,11 @@ function AdminPage() {
                 <span className="text-xs sm:text-sm font-medium text-slate-200 hidden md:inline truncate">
                   {batchOpen
                     ? 'Importar em lote'
-                    : editingId
-                      ? 'Editar episódio'
-                      : 'Novo episódio'}
+                    : formOpen
+                      ? editingId
+                        ? 'Editar episódio'
+                        : 'Novo episódio'
+                      : activeFolderGroup?.name}
                 </span>
               </>
             )}
@@ -2894,12 +2887,13 @@ function AdminPage() {
                           !initialState.databaseConfigured
                         }
                         onClick={() => void handleDuplicateToDubbed(editingEpisode)}
-                        className="min-h-[40px] sm:h-9 px-3.5 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-50 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
+                        className="min-h-[40px] sm:h-9 px-3.5 rounded-xl border border-[#a855f7]/30 bg-[#a855f7]/10 hover:bg-[#a855f7]/20 disabled:opacity-50 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
+                        style={{ color: '#a855f7' }}
                       >
                         {duplicatingEpisodeId === editingEpisode.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: '#a855f7' }} />
                         ) : (
-                          <CopyPlus className="w-3.5 h-3.5 text-rose-400" />
+                          <CopyPlus className="w-3.5 h-3.5" style={{ color: '#a855f7' }} />
                         )}
                         <span>
                           {duplicatingEpisodeId === editingEpisode.id
@@ -3833,263 +3827,182 @@ function AdminPage() {
               </section>
               )
             ) : (
-              /* VIEW 2: Grouped Expandable & Collapsible Anime Library */
-              <section className="space-y-4">
-                {/* Library title + totals + primary action */}
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div>
-                    <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-                      Biblioteca de episódios
-                    </h1>
-                    <p className="text-xs sm:text-sm text-slate-400 mt-0.5 tabular-nums">
-                      {identifiedAnimeCount}{' '}
-                      {identifiedAnimeCount === 1 ? 'anime' : 'animes'}
-                      <span aria-hidden="true"> · </span>
-                      {initialState.episodes.length}{' '}
-                      {initialState.episodes.length === 1 ? 'episódio' : 'episódios'}
-                    </p>
-                  </div>
+              /* VIEW 2: File-Manager Anime Folders & Opened Folder Episodes */
+              activeFolderKey ? (
+                <section className="space-y-4">
+                  {/* Top Folder Navigation Bar + Breadcrumb */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={handleBackToAnimeFolders}
+                        className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/70"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Voltar para animes</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={!initialState.databaseConfigured}
-                    onClick={() => handleOpenCreateForm()}
-                    className="h-11 sm:h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-sm font-medium text-white inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                  >
-                    <Plus className="w-4 h-4" />
-                    Novo episódio
-                  </button>
-                </div>
-
-                {/* Search + Sort + Expand/Collapse controls */}
-                {initialState.episodes.length > 0 && (
-                  <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2.5">
-                    <div className="relative flex-1 min-w-0">
-                      <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="search"
-                        value={searchQuery}
-                        onChange={(e) => {
-                          setSearchQuery(e.target.value);
-                          setGroupPage(1);
-                        }}
-                        placeholder="Pesquisar anime, episódio ou ID..."
-                        aria-label="Pesquisar anime ou episódio"
-                        className="w-full h-11 sm:h-10 pl-10 pr-10 rounded-xl bg-[#11151E] border border-white/[0.08] hover:border-white/20 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 transition-colors"
-                      />
-                      {searchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSearchQuery('');
-                            setGroupPage(1);
-                          }}
-                          aria-label="Limpar pesquisa"
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
-                      <div
-                        role="group"
-                        aria-label="Ordenar animes"
-                        className="flex-1 sm:flex-initial inline-flex p-1 rounded-xl bg-[#11151E] border border-white/[0.08]"
+                      <nav
+                        aria-label="Navegação de pastas"
+                        className="flex items-center gap-1.5 text-xs text-slate-400 min-w-0"
                       >
                         <button
                           type="button"
-                          onClick={() => {
-                            setSortBy('recent');
-                            setGroupPage(1);
-                          }}
-                          aria-pressed={sortBy === 'recent'}
-                          className={`flex-1 sm:flex-initial px-3 min-h-[36px] sm:h-8 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                            sortBy === 'recent'
-                              ? 'bg-white/10 text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
+                          onClick={handleBackToAnimeFolders}
+                          className="hover:text-white transition-colors cursor-pointer truncate"
                         >
-                          Mais recentes
+                          Biblioteca de episódios
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSortBy('name');
-                            setGroupPage(1);
-                          }}
-                          aria-pressed={sortBy === 'name'}
-                          className={`flex-1 sm:flex-initial px-3 min-h-[36px] sm:h-8 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                            sortBy === 'name'
-                              ? 'bg-white/10 text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          Nome (A–Z)
-                        </button>
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        <span className="font-medium text-slate-200 truncate">
+                          {activeFolderGroup ? activeFolderGroup.name : 'Pasta não encontrada'}
+                        </span>
+                      </nav>
+                    </div>
+
+                    {activeFolderGroup && (
+                      <button
+                        type="button"
+                        disabled={!initialState.databaseConfigured}
+                        onClick={() =>
+                          handleOpenCreateForm(
+                            activeFolderGroup.isUnassigned ? '' : activeFolderGroup.name
+                          )
+                        }
+                        className="h-11 sm:h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-sm font-medium text-white inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Novo episódio
+                      </button>
+                    )}
+                  </div>
+
+                  {!activeFolderGroup ? (
+                    <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-14 text-center space-y-3">
+                      <FolderOpen className="w-9 h-9 text-slate-600 mx-auto" />
+                      <div>
+                        <p className="text-sm font-medium text-slate-200">
+                          Pasta de anime não encontrada
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          Este anime não possui episódios cadastrados no momento.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleBackToAnimeFolders}
+                        className="h-10 px-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        Voltar para animes
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Opened Anime Header Card */}
+                      <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          {activeFolderGroup.isUnassigned &&
+                          !activeFolderGroup.representativePosterUrl ? (
+                            <div className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-center shrink-0">
+                              <FolderOpen className="w-5 h-5 text-amber-400/80" />
+                            </div>
+                          ) : (
+                            <AnimeThumbnail
+                              posterUrl={activeFolderGroup.representativePosterUrl}
+                              alt={activeFolderGroup.name}
+                              className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl"
+                            />
+                          )}
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FolderOpen className="w-4 h-4 text-amber-400 shrink-0" />
+                              <h1 className="text-lg sm:text-xl font-bold tracking-tight text-white truncate">
+                                {activeFolderGroup.name}
+                              </h1>
+                            </div>
+                            <p className="mt-0.5 text-xs sm:text-sm text-slate-400 tabular-nums">
+                              {folderEpisodeGroups.length}{' '}
+                              {folderEpisodeGroups.length === 1 ? 'episódio' : 'episódios'}
+                              <span aria-hidden="true"> · </span>
+                              {activeFolderGroup.episodeCount}{' '}
+                              {activeFolderGroup.episodeCount === 1 ? 'vídeo' : 'vídeos'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {activeFolderGroup.episodes.length > 0 && (
+                          <div className="relative w-full sm:w-72 shrink-0">
+                            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="search"
+                              value={folderSearchQuery}
+                              onChange={(e) => {
+                                setFolderSearchQuery(e.target.value);
+                                setFolderEpisodePage(1);
+                              }}
+                              placeholder={`Filtrar episódios de ${activeFolderGroup.name}...`}
+                              aria-label={`Filtrar episódios de ${activeFolderGroup.name}`}
+                              className="w-full h-10 pl-10 pr-10 rounded-xl bg-[#090B10] border border-white/[0.08] hover:border-white/20 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 transition-colors"
+                            />
+                            {folderSearchQuery && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFolderSearchQuery('');
+                                  setFolderEpisodePage(1);
+                                }}
+                                aria-label="Limpar filtro da pasta"
+                                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
-                      {pagedGroups.items.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={handleToggleAllGroups}
-                          className="min-h-[44px] sm:h-10 px-3 rounded-xl border border-white/[0.08] bg-[#11151E] hover:bg-white/[0.06] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          {allVisibleExpanded ? (
-                            <>
-                              <ChevronsDownUp className="w-3.5 h-3.5 text-slate-400" />
-                              <span>Recolher todos</span>
-                            </>
-                          ) : (
-                            <>
-                              <ChevronsUpDown className="w-3.5 h-3.5 text-slate-400" />
-                              <span>Expandir todos</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Empty state, Search no-match, or Expandable Anime Groups */}
-                {initialState.episodes.length === 0 ? (
-                  <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-14 text-center space-y-3">
-                    <Film className="w-9 h-9 text-slate-600 mx-auto" />
-                    <div>
-                      <p className="text-sm font-medium text-slate-200">
-                        Nenhum episódio cadastrado ainda
-                      </p>
-                      <p className="mt-1 text-xs text-slate-400">
-                        Cadastre o primeiro episódio para organizar sua biblioteca por anime.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={!initialState.databaseConfigured}
-                      onClick={() => handleOpenCreateForm()}
-                      className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <Plus className="w-4 h-4" />
-                      Cadastrar primeiro episódio
-                    </button>
-                  </div>
-                ) : filteredGroups.length === 0 ? (
-                  <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-12 text-center space-y-3">
-                    <p className="text-sm text-slate-300">
-                      Nenhum anime ou episódio encontrado para “{searchQuery}”.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setGroupPage(1);
-                      }}
-                      className="h-10 px-4 rounded-xl border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/5 cursor-pointer"
-                    >
-                      Limpar pesquisa
-                    </button>
-                  </div>
-                ) : (
-                  <div ref={menuContainerRef} className="space-y-3">
-                    {pagedGroups.items.map((group) => {
-                      const expanded = isGroupExpanded(group.key);
-                      const currentEpPage = episodePageMap[group.key] ?? 1;
-                      const pagedGroupEpisodes = paginateItems(
-                        group.episodes,
-                        currentEpPage,
-                        EPISODES_PER_GROUP_PAGE
-                      );
-
-                      return (
-                        <article
-                          key={group.key}
-                          className="bg-[#11151E] border border-white/[0.08] rounded-2xl transition-colors"
-                        >
-                          {/* Group accordion header */}
-                          <div className="flex items-center justify-between gap-2 pr-3 sm:pr-4">
-                            <button
-                              type="button"
-                              aria-expanded={expanded}
-                              onClick={() => toggleGroup(group.key)}
-                              className="flex-1 min-w-0 p-3.5 sm:p-4 flex items-center gap-3.5 text-left hover:bg-white/[0.02] rounded-l-2xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/70 transition-colors"
+                      {/* Episodes grouped by episode number inside this anime folder */}
+                      {folderEpisodeGroups.length === 0 ? (
+                        <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-12 text-center space-y-3">
+                          <p className="text-sm text-slate-300">
+                            Nenhum episódio encontrado em {activeFolderGroup.name} para “
+                            {folderSearchQuery}”.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFolderSearchQuery('');
+                              setFolderEpisodePage(1);
+                            }}
+                            className="h-10 px-4 rounded-xl border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/5 cursor-pointer"
+                          >
+                            Limpar filtro
+                          </button>
+                        </div>
+                      ) : (
+                        <div ref={menuContainerRef} className="space-y-3">
+                          {pagedFolderEpisodeGroups.items.map((epGroup) => (
+                            <article
+                              key={epGroup.key}
+                              className="bg-[#11151E] border border-white/[0.08] rounded-2xl overflow-hidden"
                             >
-                              {group.isUnassigned && !group.representativePosterUrl ? (
-                                <div className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-center shrink-0">
-                                  <FolderOpen className="w-5 h-5 text-slate-500" />
-                                </div>
-                              ) : (
-                                <AnimeThumbnail
-                                  posterUrl={group.representativePosterUrl}
-                                  alt={group.name}
-                                  className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl"
-                                />
-                              )}
-
-                              <div className="min-w-0 flex-1">
+                              <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] bg-white/[0.015] flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0">
-                                  <h2
-                                    className={`text-sm sm:text-base font-semibold truncate ${
-                                      group.key === UNASSIGNED_ANIME_KEY
-                                        ? 'text-slate-300'
-                                        : 'text-white'
-                                    }`}
-                                  >
-                                    {group.name}
+                                  <h2 className="text-sm font-semibold text-white truncate">
+                                    {epGroup.episodeNumberLabel}
                                   </h2>
                                 </div>
-                                <p className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
-                                  {group.episodeCount}{' '}
-                                  {group.episodeCount === 1 ? 'episódio' : 'episódios'}
-                                  <span aria-hidden="true"> · </span>
-                                  <span className="text-slate-500">
-                                    {group.isUnassigned
-                                      ? 'Edite para associar um anime'
-                                      : `Atualizado em ${formatDatePtBr(group.latestCreatedAt)}`}
+                                {epGroup.episodes.length > 1 && (
+                                  <span className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/10 text-[11px] font-medium text-slate-300 tabular-nums shrink-0">
+                                    {epGroup.episodes.length} versões
                                   </span>
-                                </p>
+                                )}
                               </div>
-                            </button>
 
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={!initialState.databaseConfigured}
-                                onClick={() =>
-                                  handleOpenCreateForm(group.isUnassigned ? '' : group.name)
-                                }
-                                aria-label={`Novo episódio em ${group.name}`}
-                                title={`Novo episódio em ${group.name}`}
-                                className="min-h-[42px] min-w-[42px] sm:min-w-0 sm:h-9 sm:px-3 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] disabled:opacity-40 text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                                <span className="hidden sm:inline">Novo episódio</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                aria-expanded={expanded}
-                                aria-label={
-                                  expanded ? `Recolher ${group.name}` : `Expandir ${group.name}`
-                                }
-                                onClick={() => toggleGroup(group.key)}
-                                className="min-h-[42px] min-w-[42px] sm:h-9 sm:w-9 rounded-xl text-slate-400 hover:text-white hover:bg-white/[0.06] inline-flex items-center justify-center cursor-pointer transition-colors"
-                              >
-                                <ChevronDown
-                                  className={`w-4 h-4 transition-transform duration-200 ${
-                                    expanded ? 'rotate-180 text-slate-200' : ''
-                                  }`}
-                                />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Expanded Episodes List */}
-                          {expanded && (
-                            <div className="border-t border-white/[0.08]">
                               <ul className="divide-y divide-white/[0.06]">
-                                {pagedGroupEpisodes.items.map((ep) => {
+                                {epGroup.episodes.map((ep) => {
                                   const sourceCount = countEpisodeSources(ep);
                                   const isDeleting = confirmDeleteId === ep.id;
                                   const isBusyDeleting = deleteBusyId === ep.id;
@@ -4138,6 +4051,8 @@ function AdminPage() {
                                       Boolean(entry && !entry.ok)
                                   );
 
+                                  const languageVariant = detectEpisodeLanguageVariant(ep);
+
                                   return (
                                     <li
                                       key={ep.id}
@@ -4147,8 +4062,21 @@ function AdminPage() {
                                         {/* Episode info */}
                                         <div className="min-w-0 flex-1 space-y-1.5">
                                           <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                            {languageVariant === 'dublado' && (
+                                              <span
+                                                className="inline-flex items-center px-2 py-0.5 rounded-md border border-[#a855f7]/35 bg-[#a855f7]/15 text-[#a855f7] text-xs font-semibold shrink-0"
+                                                style={{ color: '#a855f7' }}
+                                              >
+                                                Dublado
+                                              </span>
+                                            )}
+                                            {languageVariant === 'legendado' && (
+                                              <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-white/15 bg-white/[0.06] text-xs font-semibold text-slate-200 shrink-0">
+                                                Legendado
+                                              </span>
+                                            )}
                                             {ep.episode_number && (
-                                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/10 text-xs font-mono font-semibold text-slate-100 shrink-0 tabular-nums">
+                                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/10 text-xs font-mono text-slate-300 shrink-0 tabular-nums">
                                                 Ep. {ep.episode_number}
                                               </span>
                                             )}
@@ -4377,12 +4305,19 @@ function AdminPage() {
                                                     setMenuPosition(null);
                                                     void handleDuplicateToDubbed(ep);
                                                   }}
-                                                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50 inline-flex items-center gap-2.5 cursor-pointer"
+                                                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#a855f7] hover:bg-[#a855f7]/10 disabled:opacity-50 inline-flex items-center gap-2.5 cursor-pointer transition-colors"
+                                                  style={{ color: '#a855f7' }}
                                                 >
                                                   {duplicatingEpisodeId === ep.id ? (
-                                                    <Loader2 className="w-3.5 h-3.5 text-rose-400 animate-spin" />
+                                                    <Loader2
+                                                      className="w-3.5 h-3.5 animate-spin"
+                                                      style={{ color: '#a855f7' }}
+                                                    />
                                                   ) : (
-                                                    <CopyPlus className="w-3.5 h-3.5 text-rose-400" />
+                                                    <CopyPlus
+                                                      className="w-3.5 h-3.5"
+                                                      style={{ color: '#a855f7' }}
+                                                    />
                                                   )}
                                                   {duplicatingEpisodeId === ep.id
                                                     ? 'Duplicando...'
@@ -4731,95 +4666,288 @@ function AdminPage() {
                                   );
                                 })}
                               </ul>
+                            </article>
+                          ))}
 
-                              {/* Inside-group episode pagination when an anime has > EPISODES_PER_GROUP_PAGE */}
-                              {pagedGroupEpisodes.totalPages > 1 && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3 border-t border-white/[0.06] bg-[#0D1018]/60 text-xs text-slate-400">
-                                  <span className="tabular-nums">
-                                    Mostrando {pagedGroupEpisodes.startIndex + 1}–
-                                    {pagedGroupEpisodes.endIndex} de {pagedGroupEpisodes.totalItems} episódios
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      disabled={pagedGroupEpisodes.page <= 1}
-                                      onClick={() =>
-                                        setEpisodePageMap((prev) => ({
-                                          ...prev,
-                                          [group.key]: Math.max(1, pagedGroupEpisodes.page - 1),
-                                        }))
-                                      }
-                                      className="min-h-[36px] sm:h-8 px-2.5 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <ChevronLeft className="w-3.5 h-3.5" />
-                                      Anterior
-                                    </button>
-                                    <span className="px-2 tabular-nums font-mono text-slate-300">
-                                      {pagedGroupEpisodes.page}/{pagedGroupEpisodes.totalPages}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={pagedGroupEpisodes.page >= pagedGroupEpisodes.totalPages}
-                                      onClick={() =>
-                                        setEpisodePageMap((prev) => ({
-                                          ...prev,
-                                          [group.key]: Math.min(
-                                            pagedGroupEpisodes.totalPages,
-                                            pagedGroupEpisodes.page + 1
-                                          ),
-                                        }))
-                                      }
-                                      className="min-h-[36px] sm:h-8 px-2.5 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      Próxima
-                                      <ChevronRight className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
+                          {/* Pagination inside the opened anime folder */}
+                          {pagedFolderEpisodeGroups.totalPages > 1 && (
+                            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-slate-400">
+                              <span className="tabular-nums">
+                                Mostrando episódios {pagedFolderEpisodeGroups.startIndex + 1}–
+                                {pagedFolderEpisodeGroups.endIndex} de{' '}
+                                {pagedFolderEpisodeGroups.totalItems}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={pagedFolderEpisodeGroups.page <= 1}
+                                  onClick={() => setFolderEpisodePage((p) => Math.max(1, p - 1))}
+                                  className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <ChevronLeft className="w-3.5 h-3.5" />
+                                  Anterior
+                                </button>
+                                <span className="px-2.5 font-mono tabular-nums text-slate-300">
+                                  Página {pagedFolderEpisodeGroups.page} de{' '}
+                                  {pagedFolderEpisodeGroups.totalPages}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    pagedFolderEpisodeGroups.page >=
+                                    pagedFolderEpisodeGroups.totalPages
+                                  }
+                                  onClick={() =>
+                                    setFolderEpisodePage((p) =>
+                                      Math.min(pagedFolderEpisodeGroups.totalPages, p + 1)
+                                    )
+                                  }
+                                  className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  Próxima
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
                           )}
-                        </article>
-                      );
-                    })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              ) : (
+                <section className="space-y-4">
+                  {/* Library title + totals + primary action */}
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
+                        Biblioteca de episódios
+                      </h1>
+                      <p className="text-xs sm:text-sm text-slate-400 mt-0.5 tabular-nums">
+                        {identifiedAnimeCount}{' '}
+                        {identifiedAnimeCount === 1 ? 'anime' : 'animes'}
+                        <span aria-hidden="true"> · </span>
+                        {initialState.episodes.length}{' '}
+                        {initialState.episodes.length === 1 ? 'episódio' : 'episódios'}
+                      </p>
+                    </div>
 
-                    {/* Group-level pagination */}
-                    {pagedGroups.totalPages > 1 && (
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-slate-400">
-                        <span className="tabular-nums">
-                          Mostrando grupos {pagedGroups.startIndex + 1}–{pagedGroups.endIndex} de{' '}
-                          {pagedGroups.totalItems}
-                        </span>
-                        <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!initialState.databaseConfigured}
+                      onClick={() => handleOpenCreateForm()}
+                      className="h-11 sm:h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-sm font-medium text-white inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Novo episódio
+                    </button>
+                  </div>
+
+                  {/* Search + Sort controls for anime folders */}
+                  {initialState.episodes.length > 0 && (
+                    <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2.5">
+                      <div className="relative flex-1 min-w-0">
+                        <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="search"
+                          value={searchQuery}
+                          onChange={(e) => {
+                            setSearchQuery(e.target.value);
+                            setGroupPage(1);
+                          }}
+                          placeholder="Pesquisar anime, episódio ou ID..."
+                          aria-label="Pesquisar anime ou episódio"
+                          className="w-full h-11 sm:h-10 pl-10 pr-10 rounded-xl bg-[#11151E] border border-white/[0.08] hover:border-white/20 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 transition-colors"
+                        />
+                        {searchQuery && (
                           <button
                             type="button"
-                            disabled={pagedGroups.page <= 1}
-                            onClick={() => setGroupPage((p) => Math.max(1, p - 1))}
-                            className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                            onClick={() => {
+                              setSearchQuery('');
+                              setGroupPage(1);
+                            }}
+                            aria-label="Limpar pesquisa"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
                           >
-                            <ChevronLeft className="w-3.5 h-3.5" />
-                            Anterior
+                            <X className="w-3.5 h-3.5" />
                           </button>
-                          <span className="px-2.5 font-mono tabular-nums text-slate-300">
-                            Página {pagedGroups.page} de {pagedGroups.totalPages}
-                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                        <div
+                          role="group"
+                          aria-label="Ordenar animes"
+                          className="flex-1 sm:flex-initial inline-flex p-1 rounded-xl bg-[#11151E] border border-white/[0.08]"
+                        >
                           <button
                             type="button"
-                            disabled={pagedGroups.page >= pagedGroups.totalPages}
-                            onClick={() =>
-                              setGroupPage((p) => Math.min(pagedGroups.totalPages, p + 1))
-                            }
-                            className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                            onClick={() => {
+                              setSortBy('recent');
+                              setGroupPage(1);
+                            }}
+                            aria-pressed={sortBy === 'recent'}
+                            className={`flex-1 sm:flex-initial px-3 min-h-[36px] sm:h-8 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              sortBy === 'recent'
+                                ? 'bg-white/10 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
                           >
-                            Próxima
-                            <ChevronRight className="w-3.5 h-3.5" />
+                            Mais recentes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSortBy('name');
+                              setGroupPage(1);
+                            }}
+                            aria-pressed={sortBy === 'name'}
+                            className={`flex-1 sm:flex-initial px-3 min-h-[36px] sm:h-8 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              sortBy === 'name'
+                                ? 'bg-white/10 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Nome (A–Z)
                           </button>
                         </div>
                       </div>
-                    )}
-                  </div>
-                )}
-              </section>
+                    </div>
+                  )}
+
+                  {/* Empty state, Search no-match, or Anime Folders Grid */}
+                  {initialState.episodes.length === 0 ? (
+                    <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-14 text-center space-y-3">
+                      <Film className="w-9 h-9 text-slate-600 mx-auto" />
+                      <div>
+                        <p className="text-sm font-medium text-slate-200">
+                          Nenhum episódio cadastrado ainda
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          Cadastre o primeiro episódio para organizar sua biblioteca por anime.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!initialState.databaseConfigured}
+                        onClick={() => handleOpenCreateForm()}
+                        className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Cadastrar primeiro episódio
+                      </button>
+                    </div>
+                  ) : filteredGroups.length === 0 ? (
+                    <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl px-6 py-12 text-center space-y-3">
+                      <p className="text-sm text-slate-300">
+                        Nenhum anime encontrado para “{searchQuery}”.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setGroupPage(1);
+                        }}
+                        className="h-10 px-4 rounded-xl border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/5 cursor-pointer"
+                      >
+                        Limpar pesquisa
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {pagedGroups.items.map((group) => (
+                          <button
+                            key={group.key}
+                            type="button"
+                            onClick={() => handleOpenAnimeFolder(group.key)}
+                            className="group w-full bg-[#11151E] hover:bg-[#151A25] border border-white/[0.08] hover:border-white/20 rounded-2xl p-3.5 sm:p-4 flex items-center gap-3.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/70 transition-colors"
+                          >
+                            {group.isUnassigned && !group.representativePosterUrl ? (
+                              <div className="w-16 h-12 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-center shrink-0">
+                                <Folder className="w-5 h-5 text-amber-400/80" />
+                              </div>
+                            ) : (
+                              <div className="relative shrink-0">
+                                <AnimeThumbnail
+                                  posterUrl={group.representativePosterUrl}
+                                  alt={group.name}
+                                  className="w-16 h-12 rounded-xl"
+                                />
+                                <span
+                                  aria-hidden="true"
+                                  className="absolute -bottom-1 -right-1 w-5 h-5 rounded-md bg-[#0D1018] border border-white/15 flex items-center justify-center"
+                                >
+                                  <Folder className="w-3 h-3 text-amber-400" />
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="min-w-0 flex-1">
+                              <h2
+                                className={`text-sm sm:text-base font-semibold truncate ${
+                                  group.key === UNASSIGNED_ANIME_KEY
+                                    ? 'text-slate-300'
+                                    : 'text-white'
+                                }`}
+                              >
+                                {group.name}
+                              </h2>
+                              <p className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
+                                {group.episodeCount}{' '}
+                                {group.episodeCount === 1 ? 'vídeo' : 'vídeos'}
+                                <span aria-hidden="true"> · </span>
+                                <span className="text-slate-500">
+                                  {group.isUnassigned
+                                    ? 'Sem anime'
+                                    : formatDatePtBr(group.latestCreatedAt)}
+                                </span>
+                              </p>
+                            </div>
+
+                            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-200 transition-colors shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Folder-level pagination */}
+                      {pagedGroups.totalPages > 1 && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-slate-400">
+                          <span className="tabular-nums">
+                            Mostrando pastas {pagedGroups.startIndex + 1}–{pagedGroups.endIndex} de{' '}
+                            {pagedGroups.totalItems}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={pagedGroups.page <= 1}
+                              onClick={() => setGroupPage((p) => Math.max(1, p - 1))}
+                              className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              Anterior
+                            </button>
+                            <span className="px-2.5 font-mono tabular-nums text-slate-300">
+                              Página {pagedGroups.page} de {pagedGroups.totalPages}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={pagedGroups.page >= pagedGroups.totalPages}
+                              onClick={() =>
+                                setGroupPage((p) => Math.min(pagedGroups.totalPages, p + 1))
+                              }
+                              className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-white/10 bg-[#11151E] hover:bg-white/[0.06] disabled:opacity-40 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              Próxima
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )
             )}
           </div>
         )}

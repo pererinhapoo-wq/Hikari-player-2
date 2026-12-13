@@ -326,7 +326,7 @@ describe('Persistência, Player único e preservação de registros antigos', ()
     expect(updated?.video_url_3).toBe('https://cdn.example.com/old-p3.php');
   });
 
-  it('8. confirma que o formulário administrativo expõe apenas Player 1 e não exibe Player 2–5 e possui grupos expansíveis', () => {
+  it('8. confirma que o formulário administrativo expõe apenas Player 1 e não exibe Player 2–5 e usa navegação em pastas sem expansão vertical', () => {
     const adminSource = fs.readFileSync(
       path.resolve(process.cwd(), 'src/routes/admin.tsx'),
       'utf8'
@@ -338,9 +338,11 @@ describe('Persistência, Player único e preservação de registros antigos', ()
     expect(adminSource).not.toContain('Player 4');
     expect(adminSource).not.toContain('Player 5');
     expect(adminSource).toContain('Biblioteca de episódios');
-    expect(adminSource).toContain('aria-expanded={expanded}');
-    expect(adminSource).toContain('Expandir todos');
-    expect(adminSource).toContain('Recolher todos');
+    expect(adminSource).toContain('Voltar para animes');
+    expect(adminSource).toContain('handleOpenAnimeFolder');
+    expect(adminSource).toContain('#a855f7');
+    expect(adminSource).not.toContain('Expandir todos');
+    expect(adminSource).not.toContain('Recolher todos');
   });
 
   it('9. remove avisos grandes R2 dos cards da listagem mantendo badges compactos e aviso no formulário, sem importação de site', () => {
@@ -409,5 +411,66 @@ describe('Persistência, Player único e preservação de registros antigos', ()
     expect(page3.page).toBe(3);
     expect(page3.items).toEqual([5]);
   });
-});
 
+  it('11. organiza episódios dentro da pasta por número e detecta Dublado/Legendado apenas pelos metadados existentes', async () => {
+    const { detectEpisodeLanguageVariant, groupAnimeEpisodesByNumber } = await import(
+      '@/lib/anime-library'
+    );
+
+    const episodes: EpisodeDto[] = [
+      makeEpisode({
+        id: 'ov_1_leg',
+        anime_name: 'Overgeared',
+        episode_number: '1',
+        title: 'Overgeared - Episódio 1 Legendado',
+      }),
+      makeEpisode({
+        id: 'ov_1_dub',
+        anime_name: 'Overgeared',
+        episode_number: '01',
+        title: 'Overgeared - Episódio 1 Dublado',
+      }),
+      makeEpisode({
+        id: 'ov_2_dub',
+        anime_name: 'Overgeared',
+        episode_number: '2',
+        title: 'Overgeared - Episódio 2 Dublado',
+      }),
+      makeEpisode({
+        id: 'ov_3_plain',
+        anime_name: 'Overgeared',
+        episode_number: '3',
+        title: 'Overgeared - Episódio 3',
+      }),
+      makeEpisode({
+        id: 'ov_no_num_a',
+        anime_name: 'Overgeared',
+        episode_number: null,
+        title: 'Especial sem número A',
+      }),
+      makeEpisode({
+        id: 'ov_no_num_b',
+        anime_name: 'Overgeared',
+        episode_number: null,
+        title: 'Especial sem número B',
+      }),
+    ];
+
+    expect(detectEpisodeLanguageVariant(episodes[0])).toBe('legendado');
+    expect(detectEpisodeLanguageVariant(episodes[1])).toBe('dublado');
+    expect(detectEpisodeLanguageVariant(episodes[3])).toBeNull();
+
+    const grouped = groupAnimeEpisodesByNumber(episodes);
+    expect(grouped.map((g) => g.episodeNumberLabel)).toEqual([
+      'Episódio 1',
+      'Episódio 2',
+      'Episódio 3',
+      'Especial sem número A',
+      'Especial sem número B',
+    ]);
+
+    expect(grouped[0].episodes.map((e) => e.id)).toEqual(['ov_1_dub', 'ov_1_leg']);
+    expect(grouped[1].episodes.map((e) => e.id)).toEqual(['ov_2_dub']);
+    expect(grouped[2].episodes.map((e) => e.id)).toEqual(['ov_3_plain']);
+  });
+});

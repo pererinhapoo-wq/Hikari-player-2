@@ -338,3 +338,110 @@ export function isEpisodeMirrorPanelOpen(
   return currentOpenEpisodeId === episodeId;
 }
 
+export type EpisodeLanguageVariant = 'dublado' | 'legendado' | null;
+
+const HAS_SUBBED_WORD_RE = /\blegendado\b/i;
+
+export function detectEpisodeLanguageVariant(ep: {
+  title?: string | null;
+  episode_number?: string | null;
+}): EpisodeLanguageVariant {
+  const candidates = [ep.title, ep.episode_number].filter(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0
+  );
+
+  for (const text of candidates) {
+    if (HAS_DUBBED_WORD_RE.test(text)) {
+      return 'dublado';
+    }
+  }
+
+  for (const text of candidates) {
+    if (HAS_SUBBED_WORD_RE.test(text)) {
+      return 'legendado';
+    }
+  }
+
+  return null;
+}
+
+export interface EpisodeNumberGroup {
+  key: string;
+  episodeNumberLabel: string;
+  hasExplicitNumber: boolean;
+  episodes: EpisodeDto[];
+}
+
+function languageSortWeight(variant: EpisodeLanguageVariant): number {
+  if (variant === 'dublado') return 0;
+  if (variant === 'legendado') return 1;
+  return 2;
+}
+
+export function groupAnimeEpisodesByNumber(episodes: EpisodeDto[]): EpisodeNumberGroup[] {
+  const sorted = sortAnimeEpisodes(episodes);
+  const buckets = new Map<string, EpisodeNumberGroup>();
+
+  for (const ep of sorted) {
+    const epNum = sanitizeEpisodeNumber(ep.episode_number);
+    let key: string;
+    let label: string;
+    let hasExplicitNumber = false;
+
+    if (epNum) {
+      hasExplicitNumber = true;
+      const parsedNum = extractEpisodeNumericValue(epNum);
+      if (parsedNum !== null) {
+        key = `num:${parsedNum}`;
+        label = `Episódio ${Number.isInteger(parsedNum) ? String(parsedNum) : epNum}`;
+      } else {
+        key = `text:${epNum.toLocaleLowerCase('pt-BR')}`;
+        label = epNum;
+      }
+    } else {
+      key = `unnumbered:${ep.id}`;
+      label = formatEpisodeDisplayTitle(ep);
+    }
+
+    const existing = buckets.get(key);
+    if (!existing) {
+      buckets.set(key, {
+        key,
+        episodeNumberLabel: label,
+        hasExplicitNumber,
+        episodes: [ep],
+      });
+    } else {
+      existing.episodes.push(ep);
+    }
+  }
+
+  return Array.from(buckets.values()).map((group) => ({
+    ...group,
+    episodes: [...group.episodes].sort((a, b) => {
+      const weightDiff =
+        languageSortWeight(detectEpisodeLanguageVariant(a)) -
+        languageSortWeight(detectEpisodeLanguageVariant(b));
+      if (weightDiff !== 0) return weightDiff;
+      return 0;
+    }),
+  }));
+}
+
+export function filterEpisodesInFolder(episodes: EpisodeDto[], query: string): EpisodeDto[] {
+  const normalizedQuery = normalizeSearchText(query);
+  if (!normalizedQuery) return episodes;
+
+  return episodes.filter((ep) => {
+    const candidates = [
+      ep.title,
+      ep.episode_number,
+      ep.id,
+      formatEpisodeDisplayTitle(ep),
+      formatEpisodeIdentification(ep),
+    ];
+    return candidates.some((field) =>
+      field ? normalizeSearchText(field).includes(normalizedQuery) : false
+    );
+  });
+}
