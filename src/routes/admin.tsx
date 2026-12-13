@@ -3913,18 +3913,9 @@ function AdminPage() {
                       {/* Opened Anime Header Card */}
                       <div className="bg-[#11151E] border border-white/[0.08] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
-                          {activeFolderGroup.isUnassigned &&
-                          !activeFolderGroup.representativePosterUrl ? (
-                            <div className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-center shrink-0">
-                              <FolderOpen className="w-5 h-5 text-amber-400/80" />
-                            </div>
-                          ) : (
-                            <AnimeThumbnail
-                              posterUrl={activeFolderGroup.representativePosterUrl}
-                              alt={activeFolderGroup.name}
-                              className="w-16 h-12 sm:w-20 sm:h-14 rounded-xl"
-                            />
-                          )}
+                          <div className="w-14 h-14 rounded-2xl bg-[#a855f7]/15 border border-[#a855f7]/30 flex items-center justify-center shrink-0">
+                            <FolderOpen className="w-7 h-7 text-[#c084fc]" style={{ color: '#a855f7' }} />
+                          </div>
 
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 min-w-0">
@@ -4872,27 +4863,11 @@ function AdminPage() {
                             key={group.key}
                             type="button"
                             onClick={() => handleOpenAnimeFolder(group.key)}
-                            className="group w-full bg-[#11151E] hover:bg-[#151A25] border border-white/[0.08] hover:border-white/20 rounded-2xl p-3.5 sm:p-4 flex items-center gap-3.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/70 transition-colors"
+                            className="group w-full bg-[#11151E] hover:bg-[#151A25] border border-white/[0.08] hover:border-[#a855f7]/40 rounded-2xl p-4 flex items-center gap-4 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]/70 transition-colors"
                           >
-                            {group.isUnassigned && !group.representativePosterUrl ? (
-                              <div className="w-16 h-12 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-center shrink-0">
-                                <Folder className="w-5 h-5 text-amber-400/80" />
-                              </div>
-                            ) : (
-                              <div className="relative shrink-0">
-                                <AnimeThumbnail
-                                  posterUrl={group.representativePosterUrl}
-                                  alt={group.name}
-                                  className="w-16 h-12 rounded-xl"
-                                />
-                                <span
-                                  aria-hidden="true"
-                                  className="absolute -bottom-1 -right-1 w-5 h-5 rounded-md bg-[#0D1018] border border-white/15 flex items-center justify-center"
-                                >
-                                  <Folder className="w-3 h-3 text-amber-400" />
-                                </span>
-                              </div>
-                            )}
+                            <div className="w-12 h-12 rounded-xl bg-[#a855f7]/15 border border-[#a855f7]/30 flex items-center justify-center shrink-0 text-[#a855f7]">
+                              <Folder className="w-6 h-6" style={{ color: '#a855f7' }} />
+                            </div>
 
                             <div className="min-w-0 flex-1">
                               <h2
@@ -4906,13 +4881,7 @@ function AdminPage() {
                               </h2>
                               <p className="mt-0.5 text-xs text-slate-400 tabular-nums truncate">
                                 {group.episodeCount}{' '}
-                                {group.episodeCount === 1 ? 'vídeo' : 'vídeos'}
-                                <span aria-hidden="true"> · </span>
-                                <span className="text-slate-500">
-                                  {group.isUnassigned
-                                    ? 'Sem anime'
-                                    : formatDatePtBr(group.latestCreatedAt)}
-                                </span>
+                                {group.episodeCount === 1 ? 'episódio' : 'episódios'}
                               </p>
                             </div>
 
