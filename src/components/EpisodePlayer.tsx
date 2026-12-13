@@ -353,6 +353,36 @@ export function EpisodePlayer({
     };
   }, [clearHideControlsTimer, clearIframeLoadTimer]);
 
+  // Dynamic preconnect & DNS prefetch for external video CDN origins (e.g. cdn-s01.mywallpaper-4k-image.net, Mux, R2, etc.)
+  useEffect(() => {
+    const url = resolvedRuntime?.url ?? activeSource?.playUrl ?? activeSource?.resolvedUrl;
+    if (!url) return;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      const origin = parsed.origin;
+
+      const preconnectLink = document.createElement('link');
+      preconnectLink.rel = 'preconnect';
+      preconnectLink.href = origin;
+      preconnectLink.crossOrigin = 'anonymous';
+
+      const dnsPrefetchLink = document.createElement('link');
+      dnsPrefetchLink.rel = 'dns-prefetch';
+      dnsPrefetchLink.href = origin;
+
+      document.head.appendChild(preconnectLink);
+      document.head.appendChild(dnsPrefetchLink);
+
+      return () => {
+        try {
+          document.head.removeChild(preconnectLink);
+          document.head.removeChild(dnsPrefetchLink);
+        } catch {}
+      };
+    } catch {}
+  }, [resolvedRuntime?.url, activeSource?.playUrl, activeSource?.resolvedUrl]);
+
   // Initialize Video.js for official activity detection and control management
   useEffect(() => {
     if (!hasStarted || !resolvedRuntime || resolvedRuntime.mode === 'iframe') {
@@ -797,15 +827,15 @@ export function EpisodePlayer({
             enableWorker: true,
             lowLatencyMode: false,
             backBufferLength: 30,
-            maxBufferLength: 30,
-            maxMaxBufferLength: 60,
-            maxBufferSize: 60 * 1000 * 1000,
-            maxBufferHole: 0.5,
+            maxBufferLength: 20,
+            maxMaxBufferLength: 50,
+            maxBufferSize: 30 * 1000 * 1000,
+            maxBufferHole: 0.3,
             maxFragLookUpTolerance: 0.2,
             startFragPrefetch: true,
-            fragLoadingTimeOut: 20000,
-            manifestLoadingTimeOut: 10000,
-            levelLoadingTimeOut: 10000,
+            fragLoadingTimeOut: 15000,
+            manifestLoadingTimeOut: 8000,
+            levelLoadingTimeOut: 8000,
           });
           hlsInstanceRef.current = hls;
 
@@ -1889,7 +1919,7 @@ export function EpisodePlayer({
               src={resolvedRuntime.mode === 'video' ? resolvedRuntime.url : undefined}
               poster={posterError ? undefined : posterUrl}
               playsInline
-              preload="metadata"
+              preload={resolvedRuntime.mode === 'video' ? 'auto' : 'metadata'}
               onLoadStart={() => setIsLoadingSource(true)}
               onCanPlay={() => {
                 setIsLoadingSource(false);
