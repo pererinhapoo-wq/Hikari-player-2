@@ -519,7 +519,7 @@ export async function resolveEmbedProxy(
   }
 
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-  const assertSafeUrl = deps.assertSafeUrl ?? assertSafeExternalUrl;
+  const assertSafeUrl = deps.assertSafeUrl ?? (async (u: string) => assertSafeExternalUrl(u));
 
   const reqUrl = new URL(request.url);
   const rawTarget = reqUrl.searchParams.get('u') ?? '';

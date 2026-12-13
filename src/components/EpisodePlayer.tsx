@@ -71,7 +71,7 @@ export function EpisodePlayer({
   const videoJsPlayerRef = useRef<any>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
-  const hlsInstanceRef = useRef<{ destroy: () => void } | null>(null);
+  const hlsInstanceRef = useRef<any>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
@@ -797,6 +797,15 @@ export function EpisodePlayer({
             enableWorker: true,
             lowLatencyMode: false,
             backBufferLength: 30,
+            maxBufferLength: 30,
+            maxMaxBufferLength: 60,
+            maxBufferSize: 60 * 1000 * 1000,
+            maxBufferHole: 0.5,
+            maxFragLookUpTolerance: 0.2,
+            startFragPrefetch: true,
+            fragLoadingTimeOut: 20000,
+            manifestLoadingTimeOut: 10000,
+            levelLoadingTimeOut: 10000,
           });
           hlsInstanceRef.current = hls;
 
@@ -1070,12 +1079,43 @@ export function EpisodePlayer({
     };
   }, [hasStarted, resolvedRuntime?.mode]);
 
+  const performSeek = useCallback(
+    (targetTime: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
+      const clamped = Math.max(0, Math.min(duration, targetTime));
+
+      const hls = hlsInstanceRef.current;
+      if (hls && typeof hls.stopLoad === 'function') {
+        try {
+          hls.stopLoad();
+        } catch {}
+      }
+
+      video.currentTime = clamped;
+      setCurrentTime(clamped);
+      reportActivity();
+
+      if (hls && typeof hls.startLoad === 'function') {
+        try {
+          hls.startLoad(clamped);
+        } catch {
+          try {
+            hls.startLoad();
+          } catch {}
+        }
+      }
+    },
+    [reportActivity]
+  );
+
   const togglePlayPause = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
     if (video.paused || video.ended) {
       if (video.ended) {
-        video.currentTime = 0;
+        performSeek(0);
       }
       void video.play();
       setIsPlaying(true);
@@ -1087,18 +1127,16 @@ export function EpisodePlayer({
       setControlsVisible(true);
       reportActivity();
     }
-  }, [clearHideControlsTimer, reportActivity]);
+  }, [clearHideControlsTimer, performSeek, reportActivity]);
 
   const seekBy = useCallback(
     (deltaSeconds: number) => {
       const video = videoRef.current;
       if (!video || !Number.isFinite(video.duration)) return;
       const target = Math.max(0, Math.min(video.duration, video.currentTime + deltaSeconds));
-      video.currentTime = target;
-      setCurrentTime(target);
-      reportActivity();
+      performSeek(target);
     },
-    [reportActivity]
+    [performSeek]
   );
 
   const handleSkipOpening = useCallback(() => {
@@ -1115,10 +1153,8 @@ export function EpisodePlayer({
         ? video.duration
         : openingEndSeconds;
     const targetTime = Math.min(openingEndSeconds, maxTime);
-    video.currentTime = targetTime;
-    setCurrentTime(targetTime);
-    reportActivity();
-  }, [openingEndSeconds, reportActivity]);
+    performSeek(targetTime);
+  }, [openingEndSeconds, performSeek]);
 
   const toggleMute = useCallback(() => {
     const video = videoRef.current;
@@ -1207,9 +1243,7 @@ export function EpisodePlayer({
     const delta = side === 'left' ? -totalSeconds : totalSeconds;
     const target = Math.max(0, Math.min(video.duration, baseTime + delta));
 
-    video.currentTime = target;
-    setCurrentTime(target);
-    reportActivity();
+    performSeek(target);
 
     if (seekFeedbackTimerRef.current !== null) {
       window.clearTimeout(seekFeedbackTimerRef.current);
@@ -1298,9 +1332,8 @@ export function EpisodePlayer({
 
       const pos = getScrubTimeFromClientX(e.clientX);
       const targetTime = pos ? pos.time : scrubTime;
-      if (commitSeek && videoRef.current && targetTime !== null && Number.isFinite(targetTime)) {
-        videoRef.current.currentTime = targetTime;
-        setCurrentTime(targetTime);
+      if (commitSeek && targetTime !== null && Number.isFinite(targetTime)) {
+        performSeek(targetTime);
       }
 
       isSeekingRef.current = false;
@@ -1428,9 +1461,7 @@ export function EpisodePlayer({
         const delta = region === 'left' ? -seconds : seconds;
         const target = Math.max(0, Math.min(video.duration, baseTime + delta));
 
-        video.currentTime = target;
-        setCurrentTime(target);
-        reportActivity();
+        performSeek(target);
 
         if (seekFeedbackTimerRef.current !== null) {
           window.clearTimeout(seekFeedbackTimerRef.current);

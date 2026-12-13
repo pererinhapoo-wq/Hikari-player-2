@@ -877,18 +877,4 @@ export async function handleMirrorRequest(
     { ok: false, error: 'O Vercel Blob foi removido do projeto por completo. Espelhamento desativado.' },
     { status: 410, headers: { 'Cache-Control': 'no-store' } }
   );
-
-  const episodeId = String(body.episodeId ?? body.id ?? '');
-  const sourceUrl = String(body.sourceUrl ?? body.url ?? '');
-  const force = Boolean(body.force);
-
-  const outcome = await mirrorEpisodeSource(
-    { episodeId, sourceUrl, force },
-    { signal: request.signal, ...deps }
-  );
-
-  return Response.json(outcome.body, {
-    status: outcome.status,
-    headers: { 'Cache-Control': 'no-store' },
-  });
 }

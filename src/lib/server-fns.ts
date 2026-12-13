@@ -958,7 +958,7 @@ export async function processControlledR2ResolutionServer(
 ): Promise<ControlledR2ResolutionResult> {
   return await attemptControlledR2Resolution(input.url, {
     ...deps,
-    assertSafeUrl: deps.assertSafeUrl ?? assertSafeExternalUrl,
+    assertSafeUrl: deps.assertSafeUrl ?? (async (u: string) => assertSafeExternalUrl(u)),
   });
 }
 
