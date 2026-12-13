@@ -640,11 +640,12 @@ export async function extractVideoThumbnails(
 
   const attempts: Array<{ url: string; viaProxy: boolean }> = [];
   if (plan.mode === 'hls') {
-    // Para HLS externo, prioriza o proxy assinado (que remove bloqueio de Origin e adiciona CORS);
-    // evita sobrescrever o erro real do proxy com uma tentativa direta sem CORS.
-    if (plan.proxyUrl) {
+    // Para HLS externo, prioriza o proxy assinado (exceto para Mux, que exige acesso direto sem proxy para evitar HTTP 403);
+    const isMux = plan.sourceUrl.includes('mux.com');
+    if (!isMux && plan.proxyUrl) {
       attempts.push({ url: plan.proxyUrl, viaProxy: true });
-    } else if (plan.directUrl) {
+    }
+    if (plan.directUrl) {
       attempts.push({ url: plan.directUrl, viaProxy: false });
     }
   } else if (plan.blobPreferred) {

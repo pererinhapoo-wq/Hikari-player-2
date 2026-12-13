@@ -361,6 +361,7 @@ export async function resolveThumbnailSourceForAdmin(
   }
 
   if (picked.kind === 'hls') {
+    const isMux = picked.resolvedUrl.includes('mux.com');
     return {
       ok: true,
       mode: 'hls',
@@ -368,7 +369,7 @@ export async function resolveThumbnailSourceForAdmin(
       sourceLabel: picked.formatLabel,
       sourceUrl: picked.resolvedUrl,
       directUrl: picked.resolvedUrl,
-      proxyUrl: signProxy(picked.resolvedUrl),
+      proxyUrl: isMux ? null : signProxy(picked.resolvedUrl),
       blobPreferred: picked.isBlob,
     };
   }
