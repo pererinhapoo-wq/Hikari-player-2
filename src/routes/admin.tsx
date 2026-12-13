@@ -86,7 +86,7 @@ import {
   type EpisodeCopyOutcome,
   getEpisodeCopyPosterUrl,
 } from '@/lib/episode-copy';
-import { getOptimizedImageProps } from '@/lib/image-optimization';
+import { getOptimizedImageProps, resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import {
   buildValidatedMuxJobView,
   type MuxJobEpisodeClipInfo,
@@ -316,7 +316,8 @@ function AnimeThumbnail({
     );
   }
 
-  const imgProps = getOptimizedImageProps(posterUrl, 'miniatura');
+  const resolvedUrl = resolvePlayerPosterUrl(posterUrl);
+  const imgProps = getOptimizedImageProps(resolvedUrl, 'miniatura');
 
   return (
     <div
