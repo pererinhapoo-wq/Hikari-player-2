@@ -221,4 +221,15 @@ describe('Navegação administrativa, botão Voltar e sessão no TanStack Router
     expect(serverFnsSource).toContain("trySetResponseHeader('Pragma', 'no-cache')");
     expect(serverFnsSource).toContain("trySetResponseHeader('Vary', 'Cookie')");
   });
+
+  it('exibe botão Analytics no admin apontando para /dashboard com identidade visual #a855f7 e ícone BarChart3', () => {
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    expect(adminSource).toContain('href="/dashboard"');
+    expect(adminSource).toContain('Analytics');
+    expect(adminSource).toContain('BarChart3');
+    expect(adminSource).toContain('#a855f7');
+  });
 });

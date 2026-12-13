@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  BarChart3,
   Camera,
   Check,
   ChevronDown,
@@ -2069,6 +2070,16 @@ function AdminPage() {
                   </span>
                   <span className="sm:hidden">Neon</span>
                 </button>
+
+                <a
+                  href="/dashboard"
+                  className="min-h-[40px] sm:h-9 px-2.5 sm:px-3 rounded-xl border border-[#a855f7]/40 bg-[#a855f7]/15 text-[#c084fc] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors hover:bg-[#a855f7]/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]/70"
+                  title="Hikari Analytics · Painel Administrativo"
+                >
+                  <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Analytics</span>
+                  <span className="sm:hidden">Analytics</span>
+                </a>
 
                 <button
                   type="button"

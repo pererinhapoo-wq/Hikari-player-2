@@ -43,9 +43,11 @@ describe('Hikari Player — Nova Área Administrativa Premium (/dashboard)', () 
     expect(dashboardSrc).not.toContain('adminCreateEpisodeFn');
     expect(dashboardSrc).not.toContain('adminStartMuxMirrorFn');
 
-    // A administração de episódios permanece intacta e sem mistura de navegação
+    // A administração de episódios possui o botão de Analytics apontando para /dashboard
     expect(adminSrc).toContain("createFileRoute('/admin')");
-    expect(adminSrc).not.toContain('/dashboard');
+    expect(adminSrc).toContain('href="/dashboard"');
+    expect(adminSrc).toContain('Analytics');
+    expect(adminSrc).toContain('BarChart3');
   });
 
   it('valida parâmetros de seção e período na rota /dashboard com defaults seguros', () => {
