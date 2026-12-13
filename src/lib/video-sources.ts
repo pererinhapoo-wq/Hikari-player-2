@@ -680,7 +680,8 @@ export function normalizeVideoSource(
       provider = 'mux';
       formatLabel = 'Mux · HLS';
       kind = normalizedExplicit ?? 'hls';
-      needsProxy = kind !== 'iframe';
+      needsProxy = false;
+      requiresServerResolve = false;
       if (host.includes('player.mux.com') && kind !== 'iframe') {
         const playbackId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
         if (playbackId) {
@@ -694,7 +695,7 @@ export function normalizeVideoSource(
             fallbackIframeUrl: resolvedUrl,
             kind: 'hls',
             provider: 'mux',
-            needsProxy: true,
+            needsProxy: false,
             requiresServerResolve: false,
             formatLabel: 'Mux · HLS',
             isExpirable: hasExpirableHlsTokens(newParsed.toString()),
