@@ -32,6 +32,12 @@ import { isOpeningSkipVisible } from '@/lib/opening-skip';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import type { PlayableSource } from '@/lib/types';
 import {
+  areBufferedSegmentsEqual,
+  extractBufferedSegments,
+  isTimeInBufferedRanges,
+  type BufferedSegmentPercent,
+} from '@/lib/buffer-indicator';
+import {
   buildIframeSrcWithFreshTime,
   getIframeElementProps,
   getNextFallbackSourceIndex,
@@ -128,7 +134,7 @@ export function EpisodePlayer({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [bufferedSegments, setBufferedSegments] = useState<BufferedSegmentPercent[]>([]);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
@@ -315,6 +321,19 @@ export function EpisodePlayer({
 
   const emitDiagnosticRef = useRef(emitDiagnostic);
   emitDiagnosticRef.current = emitDiagnostic;
+
+  const syncBufferedSegments = useCallback((videoEl?: HTMLVideoElement | null) => {
+    const v = videoEl ?? videoRef.current;
+    if (!v) return;
+    const validDuration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    const nextSegments = extractBufferedSegments(v.buffered, validDuration);
+    setBufferedSegments((prev) =>
+      areBufferedSegmentsEqual(prev, nextSegments) ? prev : nextSegments
+    );
+  }, []);
+
+  const syncBufferedSegmentsRef = useRef(syncBufferedSegments);
+  syncBufferedSegmentsRef.current = syncBufferedSegments;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -618,7 +637,7 @@ export function EpisodePlayer({
     setIsLoadingSource(true);
     setCurrentTime(0);
     setDuration(0);
-    setBufferedEnd(0);
+    setBufferedSegments([]);
     setIsPlaying(false);
 
     async function prepareActiveSource(source: PlayableSource) {
@@ -959,6 +978,11 @@ export function EpisodePlayer({
             });
           });
 
+          hls.on(Hls.Events.FRAG_BUFFERED, () => {
+            if (cancelled) return;
+            syncBufferedSegmentsRef.current(el);
+          });
+
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (cancelled) return;
 
@@ -1113,11 +1137,18 @@ export function EpisodePlayer({
     (targetTime: number) => {
       const video = videoRef.current;
       if (!video) return;
-      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
-      const clamped = Math.max(0, Math.min(duration, targetTime));
+      const validDuration =
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
+      const clamped = Math.max(0, Math.min(validDuration, targetTime));
+
+      const alreadyBuffered = isTimeInBufferedRanges(
+        video.buffered,
+        clamped,
+        Number.isFinite(video.duration) ? video.duration : undefined
+      );
 
       const hls = hlsInstanceRef.current;
-      if (hls && typeof hls.stopLoad === 'function') {
+      if (!alreadyBuffered && hls && typeof hls.stopLoad === 'function') {
         try {
           hls.stopLoad();
         } catch {}
@@ -1125,9 +1156,10 @@ export function EpisodePlayer({
 
       video.currentTime = clamped;
       setCurrentTime(clamped);
+      syncBufferedSegments(video);
       reportActivity();
 
-      if (hls && typeof hls.startLoad === 'function') {
+      if (!alreadyBuffered && hls && typeof hls.startLoad === 'function') {
         try {
           hls.startLoad(clamped);
         } catch {
@@ -1137,7 +1169,7 @@ export function EpisodePlayer({
         }
       }
     },
-    [reportActivity]
+    [reportActivity, syncBufferedSegments]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -1697,11 +1729,6 @@ export function EpisodePlayer({
     return Math.min(100, Math.max(0, (displayedTime / duration) * 100));
   }, [displayedTime, duration]);
 
-  const bufferedPct = useMemo(() => {
-    if (!duration || duration <= 0) return 0;
-    return Math.min(100, Math.max(0, (bufferedEnd / duration) * 100));
-  }, [bufferedEnd, duration]);
-
   if (sources.length === 0) {
     return (
       <div className="w-full aspect-video bg-[#11151E] border border-white/10 rounded-xl flex flex-col items-center justify-center p-8 text-center">
@@ -1921,8 +1948,11 @@ export function EpisodePlayer({
               playsInline
               preload={resolvedRuntime.mode === 'video' ? 'auto' : 'metadata'}
               onLoadStart={() => setIsLoadingSource(true)}
+              onLoadedData={() => syncBufferedSegments()}
+              onProgress={() => syncBufferedSegments()}
               onCanPlay={() => {
                 setIsLoadingSource(false);
+                syncBufferedSegments();
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -2019,19 +2049,22 @@ export function EpisodePlayer({
                 if (!v.paused && !isPlaying) {
                   setIsPlaying(true);
                 }
-                if (v.buffered.length > 0) {
-                  setBufferedEnd(v.buffered.end(v.buffered.length - 1));
-                }
+                syncBufferedSegments(v);
+              }}
+              onSeeking={() => {
+                syncBufferedSegments();
               }}
               onSeeked={() => {
                 const v = videoRef.current;
                 if (!v) return;
                 setCurrentTime(v.currentTime);
+                syncBufferedSegments(v);
               }}
               onLoadedMetadata={() => {
                 const v = videoRef.current;
                 if (!v) return;
                 setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+                syncBufferedSegments(v);
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -2233,13 +2266,18 @@ export function EpisodePlayer({
                   className="w-full h-1.5 group-hover/bar:h-2 transition-all rounded-full overflow-hidden relative"
                   style={{ backgroundColor: 'rgba(255,255,255,0.16)' }}
                 >
-                  <div
-                    className="absolute inset-y-0 left-0 rounded-full"
-                    style={{
-                      width: `${bufferedPct}%`,
-                      backgroundColor: 'rgba(255,255,255,0.28)',
-                    }}
-                  />
+                  {bufferedSegments.map((seg, idx) => (
+                    <div
+                      key={`${idx}-${seg.startSeconds.toFixed(1)}`}
+                      data-buffer-segment="true"
+                      className="absolute inset-y-0 rounded-full transition-[left,width] duration-150 ease-out pointer-events-none"
+                      style={{
+                        left: `${seg.leftPct}%`,
+                        width: `${seg.widthPct}%`,
+                        backgroundColor: 'rgba(255,255,255,0.45)',
+                      }}
+                    />
+                  ))}
                   <div
                     className="absolute inset-y-0 left-0 rounded-full"
                     style={{
