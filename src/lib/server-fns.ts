@@ -9,6 +9,11 @@ import {
   setResponseStatus,
 } from '@tanstack/react-start/server';
 import {
+  buildPremiumDashboardData,
+  type PremiumDashboardPayload,
+} from '@/lib/admin-analytics';
+import type { DashboardPeriod } from '@/lib/dashboard-navigation';
+import {
   formatEpisodeIdentification,
   sanitizeAnimeName,
   sanitizeEpisodeNumber,
@@ -1157,5 +1162,71 @@ export const adminGetMuxMirrorJobStatusFn = createServerFn({ method: 'POST' })
       }
     }
   );
+
+function normalizeDashboardPeriodInput(raw: unknown): DashboardPeriod {
+  if (raw === '7d' || raw === '30d') return raw;
+  return '24h';
+}
+
+export const adminGetPremiumDashboardFn = createServerFn({ method: 'GET' })
+  .validator((data?: { period?: DashboardPeriod }) => ({
+    period: normalizeDashboardPeriodInput(data?.period),
+  }))
+  .handler(async ({ data }): Promise<PremiumDashboardPayload> => {
+    trySetResponseHeader('Cache-Control', 'private, no-store');
+    trySetResponseHeader('Pragma', 'no-cache');
+    trySetResponseHeader('Vary', 'Cookie');
+
+    const authEnv = isAuthEnvConfigured();
+    const token = getCookie(ADMIN_SESSION_COOKIE_NAME);
+    const authenticated = Boolean(verifySessionToken(token));
+
+    return await buildPremiumDashboardData({
+      authenticated,
+      authConfigured: authEnv.ready,
+      passwordConfigured: authEnv.passwordConfigured,
+      secretConfigured: authEnv.secretConfigured,
+      period: data.period,
+    });
+  });
+
+export const adminRefreshPremiumDashboardFn = createServerFn({ method: 'POST' })
+  .validator((data?: { period?: DashboardPeriod }) => ({
+    period: normalizeDashboardPeriodInput(data?.period),
+  }))
+  .handler(
+    async ({
+      data,
+    }): Promise<
+      { ok: true; payload: PremiumDashboardPayload } | { ok: false; error: string }
+    > => {
+      trySetResponseHeader('Cache-Control', 'private, no-store');
+      try {
+        requireAdminSession();
+        const authEnv = isAuthEnvConfigured();
+        const payload = await buildPremiumDashboardData({
+          authenticated: true,
+          authConfigured: authEnv.ready,
+          passwordConfigured: authEnv.passwordConfigured,
+          secretConfigured: authEnv.secretConfigured,
+          period: data.period,
+          forceRefresh: true,
+        });
+        return { ok: true, payload };
+      } catch (err) {
+        if (err instanceof ServerAuthError) {
+          trySetResponseStatus(err.status);
+        }
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Sessão administrativa expirada ou não autenticada.',
+        };
+      }
+    }
+  );
+
 
 

@@ -76,7 +76,12 @@ export function getPlaybackDiagnosticsSnapshot(recentLimit = 30): PlaybackDiagno
   };
 }
 
+export function getRetainedDiagnosticEvents(): PlaybackDiagnosticEvent[] {
+  return [...retainedEvents];
+}
+
 export function clearPlaybackDiagnosticsStore(): void {
   retainedEvents.length = 0;
   sessionCounts.clear();
 }
+

@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as DashboardRouteImport } from './routes/dashboard'
 import { Route as AdminRouteImport } from './routes/admin'
 import { Route as ApiEmbedRouteImport } from './routes/api/embed'
 import { Route as ApiMirrorRouteImport } from './routes/api/mirror'
@@ -23,6 +24,11 @@ import { Route as ApiInternalEpisodesIdRouteImport } from './routes/api/internal
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardRoute = DashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AdminRoute = AdminRouteImport.update({
@@ -74,6 +80,7 @@ const ApiInternalEpisodesIdRoute = ApiInternalEpisodesIdRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/admin': typeof AdminRoute
+  '/dashboard': typeof DashboardRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
   '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
@@ -86,6 +93,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/admin': typeof AdminRoute
+  '/dashboard': typeof DashboardRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
   '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
@@ -99,6 +107,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/admin': typeof AdminRoute
+  '/dashboard': typeof DashboardRoute
   '/api/embed': typeof ApiEmbedRoute
   '/api/mirror': typeof ApiMirrorRoute
   '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
@@ -113,6 +122,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/admin'
+    | '/dashboard'
     | '/api/embed'
     | '/api/mirror'
     | '/api/playback-diagnostics'
@@ -125,6 +135,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/admin'
+    | '/dashboard'
     | '/api/embed'
     | '/api/mirror'
     | '/api/playback-diagnostics'
@@ -137,6 +148,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/admin'
+    | '/dashboard'
     | '/api/embed'
     | '/api/mirror'
     | '/api/playback-diagnostics'
@@ -150,6 +162,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AdminRoute: typeof AdminRoute
+  DashboardRoute: typeof DashboardRoute
   ApiEmbedRoute: typeof ApiEmbedRoute
   ApiMirrorRoute: typeof ApiMirrorRoute
   ApiPlaybackDiagnosticsRoute: typeof ApiPlaybackDiagnosticsRoute
@@ -167,6 +180,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard': {
+      id: '/dashboard'
+      path: '/dashboard'
+      fullPath: '/dashboard'
+      preLoaderRoute: typeof DashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/admin': {
@@ -238,6 +258,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AdminRoute: AdminRoute,
+  DashboardRoute: DashboardRoute,
   ApiEmbedRoute: ApiEmbedRoute,
   ApiMirrorRoute: ApiMirrorRoute,
   ApiPlaybackDiagnosticsRoute: ApiPlaybackDiagnosticsRoute,
