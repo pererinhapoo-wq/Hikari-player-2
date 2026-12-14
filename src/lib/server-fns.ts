@@ -115,6 +115,7 @@ import {
   isR2StorageUrl,
   sanitizePlayableSourceForPublic,
 } from '@/lib/video-sources';
+import { startGumletImport, getGumletAssetStatus } from '@/lib/gumlet';
 
 export function resolveProxyPlayUrl(
   targetUrl: string,
@@ -1250,6 +1251,43 @@ export const adminRefreshPremiumDashboardFn = createServerFn({ method: 'POST' })
       }
     }
   );
+
+export const adminStartGumletImportFn = createServerFn({ method: 'POST' })
+  .validator((data: { url: string }) => ({ url: String(data?.url ?? '') }))
+  .handler(async ({ data }) => {
+    try {
+      requireAdminSession();
+      const res = await startGumletImport(data.url);
+      return res;
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao iniciar importação na Gumlet.',
+      };
+    }
+  });
+
+export const adminGetGumletAssetStatusFn = createServerFn({ method: 'POST' })
+  .validator((data: { assetId: string }) => ({ assetId: String(data?.assetId ?? '') }))
+  .handler(async ({ data }) => {
+    try {
+      requireAdminSession();
+      const res = await getGumletAssetStatus(data.assetId);
+      return res;
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao consultar status na Gumlet.',
+      };
+    }
+  });
+
 
 
 

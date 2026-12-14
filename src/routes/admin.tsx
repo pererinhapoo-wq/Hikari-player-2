@@ -105,12 +105,14 @@ import {
   adminDuplicateEpisodeFn,
   adminGetPlaybackDiagnosticsFn,
   adminGetMuxMirrorJobStatusFn,
+  adminGetGumletAssetStatusFn,
   adminLoginFn,
   adminLogoutFn,
   adminProcessBatchItemFn,
   adminReserveEpisodeIdFn,
   adminResolveR2SourceFn,
   adminResolveThumbnailSourceFn,
+  adminStartGumletImportFn,
   adminStartMuxMirrorFn,
   adminTestEpisodeSourcesFn,
   adminTestSourceFn,
@@ -497,6 +499,83 @@ function AdminPage() {
   const [muxError, setMuxError] = useState<string | null>(null);
   const [muxCopiedKey, setMuxCopiedKey] = useState<string | null>(null);
   const muxPollTimerRef = useRef<number | null>(null);
+
+  // Gumlet Import state
+  const [gumletModalOpen, setGumletModalOpen] = useState(false);
+  const [gumletInputUrl, setGumletInputUrl] = useState('');
+  const [gumletAssetId, setGumletAssetId] = useState<string | null>(null);
+  const [gumletStatus, setGumletStatus] = useState<string | null>(null);
+  const [gumletPlaybackUrl, setGumletPlaybackUrl] = useState<string | null>(null);
+  const [gumletBusy, setGumletBusy] = useState(false);
+  const [gumletError, setGumletError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!gumletAssetId || gumletStatus === 'ready' || gumletStatus === 'errored' || gumletStatus === 'failed') {
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await adminGetGumletAssetStatusFn({ data: { assetId: gumletAssetId } });
+        if (!active) return;
+        if (res.ok && res.status) {
+          setGumletStatus(res.status);
+          if (res.playbackUrl) {
+            setGumletPlaybackUrl(res.playbackUrl);
+          }
+          if (res.status === 'ready' || res.status === 'errored' || res.status === 'failed') {
+            setGumletBusy(false);
+            return;
+          }
+        }
+      } catch {}
+
+      if (active) {
+        window.setTimeout(poll, 4000);
+      }
+    };
+
+    const timer = window.setTimeout(poll, 4000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [gumletAssetId, gumletStatus]);
+
+  const handleStartGumletImport = async () => {
+    setGumletError(null);
+    setGumletStatus(null);
+    setGumletPlaybackUrl(null);
+    const trimmed = gumletInputUrl.trim();
+    if (!trimmed) {
+      setGumletError('Informe a URL M3U8 original.');
+      return;
+    }
+    setGumletBusy(true);
+    try {
+      const res = await adminStartGumletImportFn({ data: { url: trimmed } });
+      if (!res.ok) {
+        setGumletError(res.error ?? 'Erro desconhecido na importação.');
+        setGumletBusy(false);
+        return;
+      }
+      setGumletAssetId(res.assetId ? String(res.assetId) : null);
+      setGumletStatus('queued');
+    } catch (err) {
+      setGumletError(err instanceof Error ? err.message : 'Falha ao iniciar importação na Gumlet.');
+      setGumletBusy(false);
+    }
+  };
+
+  const handleApplyGumletUrl = () => {
+    if (!gumletPlaybackUrl) return;
+    setForm((prev) => ({
+      ...prev,
+      video_url: gumletPlaybackUrl,
+      source_kind: 'hls',
+    }));
+    setGumletModalOpen(false);
+  };
 
   useEffect(() => {
     if (!muxJobId) return;
@@ -3206,6 +3285,19 @@ function AdminPage() {
                             {r2ResolveBusy ? 'Resolvendo R2...' : 'Tentar resolver R2'}
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGumletModalOpen(true);
+                            setGumletInputUrl(form.video_url.trim());
+                            setGumletError(null);
+                          }}
+                          className="min-h-[38px] sm:h-9 px-3 rounded-xl border border-violet-500/40 bg-violet-950/30 hover:bg-violet-950/60 text-xs font-medium text-violet-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          Importar pela Gumlet
+                        </button>
                       </div>
                     )}
 
@@ -5243,6 +5335,130 @@ function AdminPage() {
             document.body
           )}
 
+        {/* Gumlet Import Modal Dialog */}
+        {typeof document !== 'undefined' &&
+          gumletModalOpen &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 overscroll-contain"
+              data-gumlet-modal-overlay="true"
+            >
+              <div
+                aria-hidden="true"
+                className="fixed inset-0 bg-black/70 backdrop-blur-sm touch-none overscroll-none"
+              />
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="gumlet-modal-title"
+                className="relative z-10 w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl bg-[#11151E] border border-white/15 shadow-2xl p-5 sm:p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150"
+              >
+                <div className="flex items-center justify-between pb-3 border-b border-white/10">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Globe className="w-4 h-4 text-violet-400 shrink-0" />
+                    <h2 id="gumlet-modal-title" className="text-base sm:text-lg font-semibold text-white truncate">
+                      Importar M3U8 via Gumlet
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGumletModalOpen(false)}
+                    disabled={gumletBusy}
+                    className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-4 text-xs">
+                  <div>
+                    <label className="block text-slate-300 font-medium mb-1.5">
+                      URL original M3U8 (ou Cloudflare M3U8):
+                    </label>
+                    <input
+                      type="url"
+                      value={gumletInputUrl}
+                      onChange={(e) => setGumletInputUrl(e.target.value)}
+                      placeholder="https://.../playlist.m3u8"
+                      disabled={gumletBusy}
+                      className="w-full h-10 px-3 rounded-lg bg-[#090B10] border border-white/15 font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+
+                  {gumletError && (
+                    <div className="p-3 rounded-xl bg-rose-950/30 border border-rose-500/30 text-rose-300">
+                      {gumletError}
+                    </div>
+                  )}
+
+                  {gumletStatus && (
+                    <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Status da importação:</span>
+                        <span className="font-mono uppercase text-violet-300 font-semibold">
+                          {gumletStatus}
+                        </span>
+                      </div>
+                      {gumletAssetId && (
+                        <div className="text-[11px] font-mono text-slate-400 truncate">
+                          Asset ID: {gumletAssetId}
+                        </div>
+                      )}
+                      {gumletBusy && (
+                        <div className="flex items-center gap-2 text-slate-300 pt-1">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400" />
+                          <span>Processando na Gumlet (isso pode levar alguns instantes)...</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {gumletPlaybackUrl && (
+                    <div className="p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2">
+                      <div className="text-emerald-300 font-medium">
+                        Importação concluída com sucesso!
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-300 break-all bg-black/30 p-2 rounded border border-white/10">
+                        {gumletPlaybackUrl}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleApplyGumletUrl}
+                        className="w-full h-9 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Check className="w-4 h-4" />
+                        Usar HLS da Gumlet no Player 1
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-3 border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setGumletModalOpen(false)}
+                    disabled={gumletBusy}
+                    className="h-9 px-4 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-slate-300 font-medium text-xs cursor-pointer transition-colors"
+                  >
+                    Fechar
+                  </button>
+                  {!gumletPlaybackUrl && (
+                    <button
+                      type="button"
+                      disabled={gumletBusy || !gumletInputUrl.trim()}
+                      onClick={() => void handleStartGumletImport()}
+                      className="h-9 px-4 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white font-medium text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      {gumletBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {gumletBusy ? 'Iniciando...' : 'Iniciar Importação'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>,
+            document.body
+          )}
+
         {/* Quick Opening Times Modal Dialog (portaled to body to isolate from page transform & lock background scroll) */}
         {typeof document !== 'undefined' &&
           quickOpeningTargetEp &&
@@ -5497,5 +5713,7 @@ function SourceDiagnosticTable({ reports }: { reports: SourceTestReport[] }) {
     </div>
   );
 }
+
+
 
 
