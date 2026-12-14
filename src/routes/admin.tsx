@@ -109,10 +109,13 @@ import {
   adminLoginFn,
   adminLogoutFn,
   adminProcessBatchItemFn,
+  adminPollEpisodeGumletStatusFn,
+  adminGetEpisodeGumletStatusFn,
   adminReserveEpisodeIdFn,
   adminResolveR2SourceFn,
   adminResolveThumbnailSourceFn,
   adminStartGumletImportFn,
+  adminStartEpisodeGumletImportFn,
   adminStartMuxMirrorFn,
   adminTestEpisodeSourcesFn,
   adminTestSourceFn,
@@ -576,6 +579,134 @@ function AdminPage() {
     }));
     setGumletModalOpen(false);
   };
+
+  // Episode-level Gumlet Mirror state
+  const [gumletMirrorInputs, setGumletMirrorInputs] = useState<Record<string, string>>({});
+  const [gumletMirrorJobs, setGumletMirrorJobs] = useState<
+    Record<
+      string,
+      {
+        assetId: string;
+        status: string;
+        playbackUrl?: string;
+        error?: string;
+        busy: boolean;
+        progressPercent?: number;
+      }
+    >
+  >({});
+
+  const handleStartEpisodeGumletImport = async (ep: EpisodeDto) => {
+    const url = (gumletMirrorInputs[ep.id] ?? '').trim();
+    if (!url) return;
+
+    setGumletMirrorJobs((prev) => ({
+      ...prev,
+      [ep.id]: { assetId: '', status: 'queued', busy: true, progressPercent: 0 },
+    }));
+
+    try {
+      const res = await adminStartEpisodeGumletImportFn({ data: { episodeId: ep.id, url } });
+      if (!res.ok || !res.assetId) {
+        setGumletMirrorJobs((prev) => ({
+          ...prev,
+          [ep.id]: { assetId: '', status: 'errored', error: res.error ?? 'Falha ao iniciar importação.', busy: false },
+        }));
+        return;
+      }
+
+      setGumletMirrorJobs((prev) => ({
+        ...prev,
+        [ep.id]: { assetId: res.assetId, status: String(res.status || 'downloading'), busy: true, progressPercent: 0 },
+      }));
+    } catch (err) {
+      setGumletMirrorJobs((prev) => ({
+        ...prev,
+        [ep.id]: { assetId: '', status: 'errored', error: err instanceof Error ? err.message : 'Erro de rede.', busy: false },
+      }));
+    }
+  };
+
+  // Restaura status salvo da Gumlet quando o painel de Espelho do episódio é aberto
+  useEffect(() => {
+    if (!openMirrorEpisodeId) return;
+    const epId = openMirrorEpisodeId;
+    if (gumletMirrorJobs[epId]) return;
+
+    let active = true;
+    void adminGetEpisodeGumletStatusFn({ data: { episodeId: epId } })
+      .then((res) => {
+        if (!active || !res.ok || !res.asset) return;
+        const asset = res.asset;
+        const status = String(asset.status || 'unknown');
+        const isReady = status === 'ready';
+        const isErr = status === 'errored' || status === 'failed';
+        setGumletMirrorJobs((prev) => ({
+          ...prev,
+          [epId]: {
+            assetId: asset.asset_id,
+            status,
+            playbackUrl: asset.playback_url ?? undefined,
+            error: asset.error_message ?? undefined,
+            progressPercent: Number(asset.progress_percent ?? 0),
+            busy: !isReady && !isErr,
+          },
+        }));
+        if (asset.source_url) {
+          setGumletMirrorInputs((prev) => ({
+            ...prev,
+            [epId]: prev[epId] || asset.source_url,
+          }));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [openMirrorEpisodeId, gumletMirrorJobs]);
+
+  useEffect(() => {
+    const activeEntries = Object.entries(gumletMirrorJobs).filter(
+      ([_, job]) => job.busy && job.assetId && job.status !== 'ready' && job.status !== 'errored' && job.status !== 'failed'
+    );
+    if (activeEntries.length === 0) return;
+
+    let active = true;
+    const pollAll = async () => {
+      for (const [epId, job] of activeEntries) {
+        if (!active) break;
+        try {
+          const res = await adminPollEpisodeGumletStatusFn({ data: { episodeId: epId, assetId: job.assetId } });
+          if (!active) break;
+          if (res.ok && res.status) {
+            const isReady = res.status === 'ready';
+            const isErr = res.status === 'errored' || res.status === 'failed';
+            setGumletMirrorJobs((prev) => ({
+              ...prev,
+              [epId]: {
+                assetId: job.assetId,
+                status: res.status,
+                playbackUrl: res.playbackUrl,
+                progressPercent: res.progressPercent,
+                error: isErr ? (res.error || 'Erro no processamento da Gumlet.') : undefined,
+                busy: !isReady && !isErr,
+              },
+            }));
+            if (isReady) {
+              void router.invalidate();
+            }
+          }
+        } catch {}
+      }
+    };
+
+    const timer = window.setTimeout(pollAll, 4000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [gumletMirrorJobs, router]);
 
   useEffect(() => {
     if (!muxJobId) return;
@@ -4651,6 +4782,11 @@ function AdminPage() {
                                                       espelho
                                                     </span>
                                                   )}
+                                                  {(src.url?.includes('gumlet.io') || src.url?.includes('gumlet.com')) && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-[10px] font-semibold text-purple-300 shrink-0">
+                                                      gumlet
+                                                    </span>
+                                                  )}
                                                   {src.r2Inspection.badgeLabel && (
                                                     <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-semibold text-amber-300 shrink-0">
                                                       {src.r2Inspection.badgeLabel}
@@ -4741,6 +4877,114 @@ function AdminPage() {
                                                 {mirrorSuccess}
                                               </p>
                                             )}
+                                          </div>
+
+                                          {/* Importação de Espelho via Gumlet */}
+                                          <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <div className="flex items-center gap-2">
+                                                <span className="text-[11px] font-semibold uppercase tracking-wider text-purple-300">
+                                                  Importar pela Gumlet
+                                                </span>
+                                                <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-[10px] font-mono font-medium text-purple-300">
+                                                  HLS · Cloudflare
+                                                </span>
+                                              </div>
+                                              {gumletMirrorJobs[ep.id]?.status && (
+                                                <span
+                                                  className={`px-2 py-0.5 rounded text-[10px] font-medium border ${
+                                                    gumletMirrorJobs[ep.id].status === 'ready'
+                                                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                                                      : gumletMirrorJobs[ep.id].status === 'errored' ||
+                                                        gumletMirrorJobs[ep.id].status === 'failed'
+                                                      ? 'bg-rose-500/20 border-rose-500/40 text-rose-300'
+                                                      : 'bg-amber-500/20 border-amber-500/40 text-amber-300 animate-pulse'
+                                                  }`}
+                                                >
+                                                  {gumletMirrorJobs[ep.id].status === 'ready'
+                                                    ? '✓ Pronto'
+                                                    : gumletMirrorJobs[ep.id].status === 'processing'
+                                                    ? `Processando (${gumletMirrorJobs[ep.id].progressPercent ?? 0}%)`
+                                                    : gumletMirrorJobs[ep.id].status === 'downloading'
+                                                    ? 'Baixando stream'
+                                                    : gumletMirrorJobs[ep.id].status === 'queued'
+                                                    ? 'Na fila'
+                                                    : 'Erro'}
+                                                </span>
+                                              )}
+                                            </div>
+
+                                            <p className="text-[11px] text-slate-400">
+                                              Cole a URL original <code className="text-purple-300 font-mono">.m3u8</code> (inclusive do Cloudflare). A Gumlet processará o stream externo e salvará a reprodução HLS nativa estável.
+                                            </p>
+
+                                            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                                              <input
+                                                type="url"
+                                                value={gumletMirrorInputs[ep.id] ?? ''}
+                                                disabled={gumletMirrorJobs[ep.id]?.busy}
+                                                onChange={(e) =>
+                                                  setGumletMirrorInputs((prev) => ({
+                                                    ...prev,
+                                                    [ep.id]: e.target.value,
+                                                  }))
+                                                }
+                                                aria-label={`URL M3U8 para importar pela Gumlet no episódio ${epLabel}`}
+                                                placeholder="https://.../master.m3u8 (Cloudflare / link externo)"
+                                                className="flex-1 min-w-0 h-10 sm:h-9 px-3 rounded-xl bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-purple-500 disabled:opacity-50"
+                                              />
+                                              <button
+                                                type="button"
+                                                disabled={
+                                                  gumletMirrorJobs[ep.id]?.busy ||
+                                                  !(gumletMirrorInputs[ep.id] ?? '').trim()
+                                                }
+                                                onClick={() => void handleStartEpisodeGumletImport(ep)}
+                                                className="min-h-[40px] sm:h-9 px-3.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                                              >
+                                                {gumletMirrorJobs[ep.id]?.busy ? (
+                                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                ) : (
+                                                  <Download className="w-3.5 h-3.5" />
+                                                )}
+                                                {gumletMirrorJobs[ep.id]?.busy
+                                                  ? 'Importando...'
+                                                  : 'Importar pela Gumlet'}
+                                              </button>
+                                            </div>
+
+                                            {gumletMirrorJobs[ep.id]?.busy &&
+                                              (gumletMirrorJobs[ep.id]?.progressPercent ?? 0) > 0 && (
+                                                <div className="w-full bg-white/10 rounded-full h-1.5 overflow-hidden">
+                                                  <div
+                                                    className="bg-purple-500 h-1.5 rounded-full transition-all duration-300"
+                                                    style={{
+                                                      width: `${Math.min(
+                                                        100,
+                                                        gumletMirrorJobs[ep.id].progressPercent ?? 0
+                                                      )}%`,
+                                                    }}
+                                                  />
+                                                </div>
+                                              )}
+
+                                            {gumletMirrorJobs[ep.id]?.error && (
+                                              <p className="text-xs text-rose-400" role="alert">
+                                                {gumletMirrorJobs[ep.id].error}
+                                              </p>
+                                            )}
+
+                                            {gumletMirrorJobs[ep.id]?.status === 'ready' &&
+                                              gumletMirrorJobs[ep.id]?.playbackUrl && (
+                                                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300 space-y-1">
+                                                  <div className="flex items-center gap-1.5 font-medium">
+                                                    <span>✓ Espelho Gumlet importado e salvo com sucesso!</span>
+                                                  </div>
+                                                  <p className="font-mono text-[11px] text-emerald-200/80 truncate">
+                                                    {gumletMirrorJobs[ep.id].playbackUrl}
+                                                  </p>
+                                                </div>
+                                              )}
                                           </div>
                                         </div>
                                       )}

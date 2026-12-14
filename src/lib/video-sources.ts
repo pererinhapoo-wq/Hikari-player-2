@@ -523,6 +523,7 @@ export function detectSourceKind(
     if (path.endsWith('.mp4') || path.endsWith('.m4v') || path.includes('.mp4?')) return 'mp4';
     if (path.endsWith('.webm') || path.includes('.webm?')) return 'webm';
     if (host.includes('mux.com')) return 'hls';
+    if (host.includes('gumlet.io') || host.includes('gumlet.com')) return 'hls';
   } catch {
     // ignore
   }
@@ -705,6 +706,12 @@ export function normalizeVideoSource(
           };
         }
       }
+    } else if (host.includes('gumlet.io') || host.includes('gumlet.com')) {
+      provider = 'gumlet';
+      formatLabel = 'Gumlet · HLS';
+      kind = normalizedExplicit ?? 'hls';
+      needsProxy = false;
+      requiresServerResolve = false;
     } else if (isMaximaimgHost(host)) {
       provider = 'maximaimg';
       formatLabel = kind === 'hls' ? 'Maximaimg · HLS' : 'Maximaimg · Vídeo';

@@ -54,6 +54,9 @@ import {
   sanitizeDiagnosticError,
   updateEpisode,
   updateJobStatusToFailedDb,
+  saveGumletMirrorAssetDb,
+  getGumletMirrorAssetByEpisodeIdDb,
+  saveGumletMirrorToEpisodeDb,
 } from '@/lib/db';
 import { triggerMuxMirrorWorkflow } from '@/lib/github-dispatch';
 import {
@@ -1287,6 +1290,123 @@ export const adminGetGumletAssetStatusFn = createServerFn({ method: 'POST' })
       };
     }
   });
+
+export const adminStartEpisodeGumletImportFn = createServerFn({ method: 'POST' })
+  .validator((data: { episodeId: string; url: string }) => ({
+    episodeId: String(data?.episodeId ?? ''),
+    url: String(data?.url ?? ''),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      requireAdminSession();
+      if (!data.episodeId || !data.url) {
+        return { ok: false, error: 'ID do episódio e URL M3U8 são obrigatórios.' };
+      }
+      const episode = await getEpisodeById(data.episodeId);
+      if (!episode) {
+        return { ok: false, error: 'Episódio não encontrado.' };
+      }
+      const res = await startGumletImport(data.url);
+      if (!res.ok || !res.assetId) {
+        return { ok: false, error: res.error || 'Falha ao iniciar importação na Gumlet.' };
+      }
+      await saveGumletMirrorAssetDb({
+        episodeId: episode.id,
+        assetId: res.assetId,
+        sourceUrl: data.url,
+        status: 'queued',
+        progressPercent: 0,
+      });
+      return { ok: true, assetId: res.assetId, status: 'queued' };
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao iniciar importação na Gumlet.',
+      };
+    }
+  });
+
+export const adminPollEpisodeGumletStatusFn = createServerFn({ method: 'POST' })
+  .validator((data: { episodeId: string; assetId: string }) => ({
+    episodeId: String(data?.episodeId ?? ''),
+    assetId: String(data?.assetId ?? ''),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      requireAdminSession();
+      if (!data.episodeId || !data.assetId) {
+        return { ok: false, error: 'ID do episódio e Asset ID são obrigatórios.' };
+      }
+      const episode = await getEpisodeById(data.episodeId);
+      if (!episode) {
+        return { ok: false, error: 'Episódio não encontrado.' };
+      }
+      const statusRes = await getGumletAssetStatus(data.assetId);
+      if (!statusRes.ok) {
+        return { ok: false, error: statusRes.error || 'Falha ao consultar status na Gumlet.' };
+      }
+
+      const status = statusRes.status ?? 'unknown';
+      const progressPercent = typeof statusRes.progressPercent === 'number' ? statusRes.progressPercent : 0;
+
+      await saveGumletMirrorAssetDb({
+        episodeId: data.episodeId,
+        assetId: data.assetId,
+        sourceUrl: '',
+        status,
+        playbackUrl: statusRes.playbackUrl,
+        errorMessage: statusRes.error,
+        progressPercent,
+      });
+
+      if (status === 'ready' && statusRes.playbackUrl) {
+        await saveGumletMirrorToEpisodeDb(episode.id, statusRes.playbackUrl);
+      }
+
+      return {
+        ok: true,
+        status,
+        playbackUrl: statusRes.playbackUrl,
+        progressPercent,
+        error: statusRes.error,
+      };
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao consultar status na Gumlet.',
+      };
+    }
+  });
+
+export const adminGetEpisodeGumletStatusFn = createServerFn({ method: 'POST' })
+  .validator((data: { episodeId: string }) => ({
+    episodeId: String(data?.episodeId ?? ''),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      requireAdminSession();
+      if (!data.episodeId) {
+        return { ok: false, error: 'ID do episódio é obrigatório.' };
+      }
+      const asset = await getGumletMirrorAssetByEpisodeIdDb(data.episodeId);
+      return { ok: true, asset };
+    } catch (err) {
+      if (err instanceof ServerAuthError) {
+        trySetResponseStatus(err.status);
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao consultar status Gumlet do episódio.',
+      };
+    }
+  });
+
 
 
 

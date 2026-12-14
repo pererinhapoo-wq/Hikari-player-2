@@ -2483,4 +2483,184 @@ export async function getMuxMirrorJobByIdDb(
   });
 }
 
+export interface GumletMirrorAsset {
+  id?: string;
+  episode_id: string;
+  asset_id: string;
+  source_url: string;
+  status: string;
+  playback_url?: string | null;
+  error_message?: string | null;
+  progress_percent?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+const gumletMirrorAssetMemory = new Map<string, GumletMirrorAsset>();
+
+export async function saveGumletMirrorAssetDb(asset: {
+  episodeId: string;
+  assetId: string;
+  sourceUrl: string;
+  status: string;
+  playbackUrl?: string | null;
+  errorMessage?: string | null;
+  progressPercent?: number;
+}): Promise<void> {
+  const memoryRecord: GumletMirrorAsset = {
+    episode_id: asset.episodeId,
+    asset_id: asset.assetId,
+    source_url: asset.sourceUrl,
+    status: asset.status,
+    playback_url: asset.playbackUrl ?? null,
+    error_message: asset.errorMessage ?? null,
+    progress_percent: asset.progressPercent ?? 0,
+    updated_at: new Date().toISOString(),
+  };
+  gumletMirrorAssetMemory.set(asset.episodeId, memoryRecord);
+
+  if (!isDatabaseConfigured()) return;
+  try {
+    const sql = getSql();
+    await sql`
+      INSERT INTO public.gumlet_mirror_assets (
+        episode_id, asset_id, source_url, status, playback_url, error_message, progress_percent
+      ) VALUES (
+        ${asset.episodeId},
+        ${asset.assetId},
+        ${asset.sourceUrl},
+        ${asset.status},
+        ${asset.playbackUrl ?? null},
+        ${asset.errorMessage ?? null},
+        ${asset.progressPercent ?? 0}
+      )
+      ON CONFLICT (asset_id) DO UPDATE SET
+        status = EXCLUDED.status,
+        playback_url = COALESCE(EXCLUDED.playback_url, public.gumlet_mirror_assets.playback_url),
+        error_message = EXCLUDED.error_message,
+        progress_percent = EXCLUDED.progress_percent,
+        updated_at = NOW()
+    `;
+  } catch (err) {
+    // Fail-soft if migration 0013 is not yet applied
+    console.warn('[Gumlet DB] Falha ao persistir gumlet_mirror_asset:', err);
+  }
+}
+
+export async function getGumletMirrorAssetByEpisodeIdDb(
+  episodeId: string
+): Promise<GumletMirrorAsset | null> {
+  if (isDatabaseConfigured()) {
+    try {
+      const sql = getSql();
+      const rows = await sql`
+        SELECT id, episode_id, asset_id, source_url, status, playback_url, error_message, progress_percent, created_at, updated_at
+        FROM public.gumlet_mirror_assets
+        WHERE episode_id = ${episodeId}
+        ORDER BY created_at DESC
+        LIMIT 1
+      `;
+      if (Array.isArray(rows) && rows.length > 0) {
+        const row = rows[0] as Record<string, unknown>;
+        return {
+          id: String(row.id),
+          episode_id: String(row.episode_id),
+          asset_id: String(row.asset_id),
+          source_url: String(row.source_url),
+          status: String(row.status),
+          playback_url: row.playback_url ? String(row.playback_url) : null,
+          error_message: row.error_message ? String(row.error_message) : null,
+          progress_percent: Number(row.progress_percent ?? 0),
+          created_at: String(row.created_at),
+          updated_at: String(row.updated_at),
+        };
+      }
+    } catch {
+      // Fallback para memória
+    }
+  }
+  return gumletMirrorAssetMemory.get(episodeId) ?? null;
+}
+
+export async function saveGumletMirrorToEpisodeDb(
+  episodeId: string,
+  playbackUrl: string
+): Promise<{ episode: PlayerEpisode; slot: 1 | 2 | 3 | 4 | 5 }> {
+  const episode = await getEpisodeById(episodeId);
+  if (!episode) {
+    throw new Error('Episódio não encontrado.');
+  }
+
+  const slots: Array<{ slot: 1 | 2 | 3 | 4 | 5; url: string | null; isMirror: boolean | null }> = [
+    { slot: 1, url: episode.video_url, isMirror: episode.is_mirror },
+    { slot: 2, url: episode.video_url_2, isMirror: episode.is_mirror_2 },
+    { slot: 3, url: episode.video_url_3, isMirror: episode.is_mirror_3 },
+    { slot: 4, url: episode.video_url_4, isMirror: episode.is_mirror_4 },
+    { slot: 5, url: episode.video_url_5, isMirror: episode.is_mirror_5 },
+  ];
+
+  // 1. Se algum slot já contiver Gumlet, atualiza esse slot
+  let targetSlot: 1 | 2 | 3 | 4 | 5 | null = null;
+  for (const s of slots) {
+    if (s.url && (s.url.includes('gumlet.io') || s.url.includes('gumlet.com'))) {
+      targetSlot = s.slot;
+      break;
+    }
+  }
+
+  // 2. Senão, encontra o primeiro slot livre entre 2, 3, 4, 5
+  if (!targetSlot) {
+    for (const s of [2, 3, 4, 5] as const) {
+      const match = slots.find((x) => x.slot === s);
+      if (!match?.url || !match.url.trim()) {
+        targetSlot = s;
+        break;
+      }
+    }
+  }
+
+  // 3. Fallback: se todos estiverem ocupados
+  if (!targetSlot) {
+    targetSlot = !slots[0].url?.trim() ? 1 : 5;
+  }
+
+  const sql = getSql();
+  const runUpdate = async (withMirror: boolean) => {
+    if (targetSlot === 1) {
+      return withMirror
+        ? await sql`UPDATE public.player_episodes SET video_url = ${playbackUrl}, source_kind = 'hls', force_proxy = false, is_mirror = true, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`
+        : await sql`UPDATE public.player_episodes SET video_url = ${playbackUrl}, source_kind = 'hls', force_proxy = false, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`;
+    }
+    if (targetSlot === 2) {
+      return withMirror
+        ? await sql`UPDATE public.player_episodes SET video_url_2 = ${playbackUrl}, source_kind_2 = 'hls', force_proxy_2 = false, is_mirror_2 = true, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`
+        : await sql`UPDATE public.player_episodes SET video_url_2 = ${playbackUrl}, source_kind_2 = 'hls', force_proxy_2 = false, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`;
+    }
+    if (targetSlot === 3) {
+      return withMirror
+        ? await sql`UPDATE public.player_episodes SET video_url_3 = ${playbackUrl}, source_kind_3 = 'hls', force_proxy_3 = false, is_mirror_3 = true, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`
+        : await sql`UPDATE public.player_episodes SET video_url_3 = ${playbackUrl}, source_kind_3 = 'hls', force_proxy_3 = false, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`;
+    }
+    if (targetSlot === 4) {
+      return withMirror
+        ? await sql`UPDATE public.player_episodes SET video_url_4 = ${playbackUrl}, source_kind_4 = 'hls', force_proxy_4 = false, is_mirror_4 = true, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`
+        : await sql`UPDATE public.player_episodes SET video_url_4 = ${playbackUrl}, source_kind_4 = 'hls', force_proxy_4 = false, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`;
+    }
+    return withMirror
+      ? await sql`UPDATE public.player_episodes SET video_url_5 = ${playbackUrl}, source_kind_5 = 'hls', force_proxy_5 = false, is_mirror_5 = true, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`
+      : await sql`UPDATE public.player_episodes SET video_url_5 = ${playbackUrl}, source_kind_5 = 'hls', force_proxy_5 = false, updated_at = NOW() WHERE id = ${episode.id} RETURNING *`;
+  };
+
+  let rows: any;
+  try {
+    rows = await runUpdate(true);
+  } catch {
+    rows = await runUpdate(false);
+  }
+
+  const updatedEpisode = mapEpisodeRow((rows as any[])[0]);
+  return { episode: updatedEpisode, slot: targetSlot };
+}
+
+
 
