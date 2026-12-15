@@ -2,21 +2,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  areSameAnimeFolder,
   countEpisodeSources,
   filterAndSortAnimeGroups,
+  filterEpisodesInFolder,
   formatEpisodeDisplayTitle,
   groupEpisodesByAnime,
+  normalizeAnimeKey,
+  resolveCanonicalAnimeName,
   sortAnimeEpisodes,
   UNASSIGNED_ANIME_KEY,
   UNASSIGNED_ANIME_LABEL,
 } from '@/lib/anime-library';
+import {
+  getActiveAdminView,
+  parseAdminSearch,
+  resolveAdminBackPlan,
+} from '@/lib/admin-navigation';
 import {
   createEpisode,
   type DiagnosticSqlTag,
   sanitizeEpisodeInput,
   updateEpisode,
 } from '@/lib/db';
-import type { EpisodeDto } from '@/lib/types';
+import { buildPublicEpisodeResult } from '@/lib/server-fns';
+import type { EpisodeDto, PlayerEpisode } from '@/lib/types';
 
 function makeEpisode(overrides: Partial<EpisodeDto> = {}): EpisodeDto {
   return {
@@ -473,4 +483,245 @@ describe('Persistência, Player único e preservação de registros antigos', ()
     expect(grouped[1].episodes.map((e) => e.id)).toEqual(['ov_2_dub']);
     expect(grouped[2].episodes.map((e) => e.id)).toEqual(['ov_3_plain']);
   });
+
+  it('12. normaliza nomes evitando pastas duplicadas por caixa, espaços extras ou acentuação e resolve nome canônico', () => {
+    expect(normalizeAnimeKey('  Kaguya-sama: É   Amor  ')).toBe('kaguya-sama: e amor');
+    expect(normalizeAnimeKey('kaguya-sama: e amor')).toBe('kaguya-sama: e amor');
+    expect(areSameAnimeFolder('Kaguya-sama: É Amor', '  kaguya-sama:  e   amor ')).toBe(true);
+    expect(areSameAnimeFolder('Frieren', 'Solo Leveling')).toBe(false);
+    expect(areSameAnimeFolder(null, null)).toBe(false);
+
+    const episodes: EpisodeDto[] = [
+      makeEpisode({
+        id: 'k1',
+        anime_name: 'Kaguya-sama: e amor',
+        episode_number: '1',
+        created_at: '2026-11-10T12:00:00.000Z',
+      }),
+      makeEpisode({
+        id: 'k2',
+        anime_name: '  Kaguya-sama:   É Amor  ',
+        episode_number: '2',
+        created_at: '2026-11-15T12:00:00.000Z',
+      }),
+      makeEpisode({
+        id: 'f1',
+        anime_name: 'Frieren',
+        episode_number: '1',
+        created_at: '2026-11-12T12:00:00.000Z',
+      }),
+    ];
+
+    const groups = groupEpisodesByAnime(episodes);
+    expect(groups).toHaveLength(2);
+
+    const kaguyaFolder = groups.find((g) => g.key === 'kaguya-sama: e amor');
+    expect(kaguyaFolder).toBeDefined();
+    expect(kaguyaFolder?.episodeCount).toBe(2);
+    expect(kaguyaFolder?.episodes.map((e) => e.id)).toEqual(['k1', 'k2']);
+
+    // Resolve entrada com variação de caixa/espaço/acento para o nome canônico da pasta existente
+    expect(resolveCanonicalAnimeName('  kaguya-sama: e   amor ', groups)).toBe(
+      kaguyaFolder?.name
+    );
+    expect(resolveCanonicalAnimeName('  Novo   Anime ', groups)).toBe('Novo Anime');
+    expect(resolveCanonicalAnimeName('   ', groups)).toBeNull();
+  });
+
+  it('13. garante navegação dentro/fora de pastas e bloqueio automático do nome do anime ao criar episódio dentro da pasta', () => {
+    const folderSearch = parseAdminSearch({ folder: 'Frieren' });
+    expect(folderSearch).toEqual({ folder: 'Frieren' });
+    expect(getActiveAdminView(folderSearch)).toBe('library');
+
+    const createInsideFolder = parseAdminSearch({ view: 'create', anime: 'Frieren' });
+    expect(createInsideFolder).toEqual({ view: 'create', anime: 'Frieren' });
+    expect(getActiveAdminView(createInsideFolder)).toBe('create');
+
+    const createOutsideFolder = parseAdminSearch({ view: 'create' });
+    expect(createOutsideFolder).toEqual({ view: 'create' });
+
+    const backPlan = resolveAdminBackPlan({ canGoBack: false, currentView: 'create' });
+    expect(backPlan).toEqual({
+      type: 'navigate_fallback',
+      to: '/admin',
+      search: {},
+      replace: true,
+    });
+
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    expect(adminSource).toContain('lockedFolderAnimeName');
+    expect(adminSource).toContain('Pasta fixa');
+    expect(adminSource).toContain('readOnly={Boolean(lockedFolderAnimeName)}');
+    expect(adminSource).toContain('aria-readonly={Boolean(lockedFolderAnimeName)}');
+    expect(adminSource).toContain('resolveCanonicalAnimeName(search.anime, animeGroups)');
+  });
+
+  it('14. associa/move episódio existente individualmente preservando ID, Players 1–5, referers, proxy, capa, opening e reprodução pública /e/:id', async () => {
+    let executedQuery = '';
+    let capturedAnimeName: unknown = null;
+
+    const existingEpisodeRow: PlayerEpisode = {
+      id: 'ep_preserve_01',
+      anime_name: null,
+      episode_number: '04',
+      opening_start_seconds: 85,
+      opening_end_seconds: 175,
+      title: 'Episódio Especial Dublado',
+      poster_url: 'https://cdn.example.com/poster-04.jpg',
+      video_url: 'https://cdn.example.com/p1.m3u8',
+      video_url_2: 'https://cdn.example.com/p2.mp4',
+      video_url_3: 'https://cdn.example.com/p3.php',
+      video_url_4: 'https://cdn.example.com/p4.m3u8',
+      video_url_5: 'https://cdn.example.com/p5.mp4',
+      source_kind: 'hls',
+      source_kind_2: 'mp4',
+      source_kind_3: 'iframe',
+      source_kind_4: 'hls',
+      source_kind_5: 'mp4',
+      source_referer: 'https://ref.example.com/p1',
+      source_referer_2: 'https://ref.example.com/p2',
+      source_referer_3: null,
+      source_referer_4: 'https://ref.example.com/p4',
+      source_referer_5: null,
+      force_proxy: true,
+      force_proxy_2: false,
+      force_proxy_3: true,
+      force_proxy_4: true,
+      force_proxy_5: false,
+      created_at: '2026-10-01T12:00:00.000Z',
+      updated_at: '2026-11-20T12:00:00.000Z',
+    };
+
+    const mockSql: DiagnosticSqlTag = async (strings, ...values) => {
+      executedQuery = strings.join(' ');
+      capturedAnimeName = values[0];
+      return [
+        {
+          ...existingEpisodeRow,
+          anime_name: String(values[0]),
+          updated_at: '2026-12-15T10:00:00.000Z',
+        },
+      ];
+    };
+
+    const updated = await updateEpisode(
+      existingEpisodeRow.id,
+      {
+        anime_name: 'Frieren',
+        episode_number: existingEpisodeRow.episode_number,
+        opening_start_seconds: existingEpisodeRow.opening_start_seconds,
+        opening_end_seconds: existingEpisodeRow.opening_end_seconds,
+        title: existingEpisodeRow.title,
+        poster_url: existingEpisodeRow.poster_url,
+        video_url: existingEpisodeRow.video_url,
+        source_kind: existingEpisodeRow.source_kind,
+        source_referer: existingEpisodeRow.source_referer,
+        force_proxy: existingEpisodeRow.force_proxy,
+      },
+      mockSql
+    );
+
+    expect(capturedAnimeName).toBe('Frieren');
+    expect(executedQuery).not.toContain('video_url_2 =');
+    expect(executedQuery).not.toContain('video_url_3 =');
+    expect(executedQuery).not.toContain('video_url_4 =');
+    expect(executedQuery).not.toContain('video_url_5 =');
+
+    expect(updated?.id).toBe('ep_preserve_01');
+    expect(updated?.anime_name).toBe('Frieren');
+    expect(updated?.video_url).toBe('https://cdn.example.com/p1.m3u8');
+    expect(updated?.video_url_2).toBe('https://cdn.example.com/p2.mp4');
+    expect(updated?.video_url_3).toBe('https://cdn.example.com/p3.php');
+    expect(updated?.video_url_4).toBe('https://cdn.example.com/p4.m3u8');
+    expect(updated?.video_url_5).toBe('https://cdn.example.com/p5.mp4');
+    expect(updated?.opening_start_seconds).toBe(85);
+    expect(updated?.opening_end_seconds).toBe(175);
+    expect(updated?.poster_url).toBe('https://cdn.example.com/poster-04.jpg');
+
+    const publicResult = buildPublicEpisodeResult(updated!);
+    expect(publicResult.status).toBe('ok');
+    if (publicResult.status === 'ok') {
+      expect(publicResult.episode.id).toBe('ep_preserve_01');
+      expect(publicResult.episode.anime_name).toBe('Frieren');
+      expect(publicResult.episode.opening_start_seconds).toBe(85);
+      expect(publicResult.episode.opening_end_seconds).toBe(175);
+      expect(publicResult.episode.sources).toHaveLength(5);
+    }
+
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    expect(adminSource).toContain('handleOpenFolderAssign');
+    expect(adminSource).toContain('handleSaveFolderAssign');
+    expect(adminSource).toContain('Associar à pasta');
+    expect(adminSource).toContain('Mover para pasta');
+  });
+
+  it('15. isola pastas por anime na aba/modal Mux exibindo exclusivamente episódios do anime selecionado sem misturar animes', () => {
+    const episodes: EpisodeDto[] = [
+      makeEpisode({
+        id: 'naruto_1_dub',
+        anime_name: 'Naruto',
+        episode_number: '1',
+        title: 'Naruto Ep 1 Dublado',
+        created_at: '2026-11-15T12:00:00.000Z',
+      }),
+      makeEpisode({
+        id: 'naruto_1_leg',
+        anime_name: 'naruto',
+        episode_number: '1',
+        title: 'Naruto Ep 1 Legendado',
+        created_at: '2026-11-10T12:00:00.000Z',
+      }),
+      makeEpisode({
+        id: 'bleach_1_leg',
+        anime_name: 'Bleach',
+        episode_number: '1',
+        title: 'Bleach Ep 1 Legendado',
+        created_at: '2026-11-12T12:00:00.000Z',
+      }),
+      makeEpisode({
+        id: 'sem_anime_1',
+        anime_name: null,
+        episode_number: '1',
+        title: 'Avulso',
+        created_at: '2026-11-01T12:00:00.000Z',
+      }),
+    ];
+
+    const folders = groupEpisodesByAnime(episodes).filter((g) => !g.isUnassigned);
+    expect(folders.map((f) => `${f.name}:${f.episodeCount}`)).toEqual([
+      'Naruto:2',
+      'Bleach:1',
+    ]);
+
+    const narutoFolder = folders.find((f) => f.key === 'naruto');
+    const bleachFolder = folders.find((f) => f.key === 'bleach');
+    expect(narutoFolder).toBeDefined();
+    expect(bleachFolder).toBeDefined();
+
+    const filteredInNaruto = filterEpisodesInFolder(narutoFolder!.episodes, 'dublado');
+    expect(filteredInNaruto.map((e) => e.id)).toEqual(['naruto_1_dub']);
+    expect(
+      narutoFolder!.episodes.every((ep) => areSameAnimeFolder(ep.anime_name, 'Naruto'))
+    ).toBe(true);
+    expect(
+      areSameAnimeFolder(narutoFolder!.episodes[0].anime_name, bleachFolder!.episodes[0].anime_name)
+    ).toBe(false);
+
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    expect(adminSource).toContain('muxAnimeFolders');
+    expect(adminSource).toContain('muxActiveFolder');
+    expect(adminSource).toContain('muxFolderEpisodes');
+    expect(adminSource).toContain('Voltar para pastas');
+    expect(adminSource).toContain('areSameAnimeFolder(ep1.anime_name, ep2.anime_name)');
+  });
 });
+

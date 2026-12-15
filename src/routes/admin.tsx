@@ -19,12 +19,14 @@ import {
   EyeOff,
   Film,
   Folder,
+  FolderInput,
   FolderOpen,
   Globe,
   Hash,
   Image as ImageIcon,
   ListPlus,
   Loader2,
+  Lock,
   LogOut,
   MoreVertical,
   Pause,
@@ -47,19 +49,24 @@ import {
 } from '@/lib/admin-navigation';
 import {
   type AnimeSortMode,
+  areSameAnimeFolder,
   countEpisodeSources,
   detectEpisodeLanguageVariant,
   filterEpisodesInFolder,
+  formatEpisodeDisplayTitle,
   formatEpisodeIdentification,
   groupAnimeEpisodesByNumber,
   groupEpisodesByAnime,
   isEpisodeMirrorPanelOpen,
+  normalizeAnimeKey,
   paginateItems,
+  resolveCanonicalAnimeName,
   sanitizeAnimeName,
   sanitizeEpisodeNumber,
   searchAndSortAnimeGroups,
   toggleSingleMirrorPanel,
   UNASSIGNED_ANIME_KEY,
+  UNASSIGNED_ANIME_LABEL,
 } from '@/lib/anime-library';
 import {
   BATCH_ITEM_DELAY_MS,
@@ -490,8 +497,31 @@ function AdminPage() {
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
+  // Individual folder assignment state ("Associar/Mover episódio para pasta")
+  const [folderAssignEpisodeId, setFolderAssignEpisodeId] = useState<string | null>(null);
+  const [folderAssignValue, setFolderAssignValue] = useState('');
+  const [folderAssignBusy, setFolderAssignBusy] = useState(false);
+  const [folderAssignError, setFolderAssignError] = useState<string | null>(null);
+  const [folderAssignSuccessNotice, setFolderAssignSuccessNotice] = useState<string | null>(null);
+  const folderAssignDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderAssignTimerRef = useRef<number | null>(null);
+  const folderAssignBusyRef = useRef(false);
+  folderAssignBusyRef.current = folderAssignBusy;
+
+  const folderAssignTargetEp = useMemo(
+    () =>
+      folderAssignEpisodeId
+        ? initialState.episodes.find((item) => item.id === folderAssignEpisodeId) ?? null
+        : null,
+    [initialState.episodes, folderAssignEpisodeId]
+  );
+  const isFolderAssignModalOpen = Boolean(folderAssignTargetEp);
+
   // Mux Mirror state
   const [muxModalOpen, setMuxModalOpen] = useState(false);
+  const [muxFolderKey, setMuxFolderKey] = useState<string | null>(null);
+  const [muxFolderSearchQuery, setMuxFolderSearchQuery] = useState('');
+  const [muxEpisodeSearchQuery, setMuxEpisodeSearchQuery] = useState('');
   const [muxEp1Id, setMuxEp1Id] = useState('');
   const [muxUrl1, setMuxUrl1] = useState('');
   const [muxEp2Id, setMuxEp2Id] = useState('');
@@ -756,6 +786,15 @@ function AdminPage() {
       return;
     }
 
+    const ep1 = initialState.episodes.find((ep) => ep.id === muxEp1Id) ?? null;
+    const ep2 = initialState.episodes.find((ep) => ep.id === muxEp2Id) ?? null;
+    if (!ep1 || !ep2 || !areSameAnimeFolder(ep1.anime_name, ep2.anime_name)) {
+      setMuxError(
+        'Selecione dois episódios pertencentes à mesma pasta de anime. Não é permitido misturar animes diferentes.'
+      );
+      return;
+    }
+
     setMuxBusy(true);
     setMuxJobData(null);
     try {
@@ -928,6 +967,80 @@ function AdminPage() {
         .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' })),
     [animeGroups]
   );
+
+  const lockedFolderAnimeName = useMemo(() => {
+    if (activeView !== 'create') return null;
+    return resolveCanonicalAnimeName(search.anime, animeGroups);
+  }, [activeView, animeGroups, search.anime]);
+
+  const formCanonicalAnimeMatch = useMemo(() => {
+    const cleaned = sanitizeAnimeName(form.anime_name);
+    if (!cleaned) return null;
+    const resolved = resolveCanonicalAnimeName(cleaned, animeGroups);
+    if (!resolved) return null;
+    const exists = animeGroups.some(
+      (g) => !g.isUnassigned && g.key === normalizeAnimeKey(resolved)
+    );
+    return {
+      cleaned,
+      resolved,
+      exists,
+      differsFromTyped: exists && resolved !== cleaned,
+    };
+  }, [animeGroups, form.anime_name]);
+
+  const folderAssignCanonicalMatch = useMemo(() => {
+    const cleaned = sanitizeAnimeName(folderAssignValue);
+    if (!cleaned) return null;
+    const resolved = resolveCanonicalAnimeName(cleaned, animeGroups);
+    if (!resolved) return null;
+    const exists = animeGroups.some(
+      (g) => !g.isUnassigned && g.key === normalizeAnimeKey(resolved)
+    );
+    return {
+      cleaned,
+      resolved,
+      exists,
+      differsFromTyped: exists && resolved !== cleaned,
+    };
+  }, [animeGroups, folderAssignValue]);
+
+  const muxAnimeFolders = useMemo(
+    () => animeGroups.filter((g) => !g.isUnassigned),
+    [animeGroups]
+  );
+
+  const muxFilteredFolders = useMemo(
+    () => searchAndSortAnimeGroups(muxAnimeFolders, muxFolderSearchQuery, sortBy),
+    [muxAnimeFolders, muxFolderSearchQuery, sortBy]
+  );
+
+  const muxActiveFolder = useMemo(
+    () => (muxFolderKey ? muxAnimeFolders.find((g) => g.key === muxFolderKey) ?? null : null),
+    [muxAnimeFolders, muxFolderKey]
+  );
+
+  const muxFolderEpisodes = useMemo(
+    () =>
+      muxActiveFolder
+        ? filterEpisodesInFolder(muxActiveFolder.episodes, muxEpisodeSearchQuery)
+        : [],
+    [muxActiveFolder, muxEpisodeSearchQuery]
+  );
+
+  const handleOpenMuxModal = useCallback(() => {
+    setMuxError(null);
+    setMuxFolderSearchQuery('');
+    setMuxEpisodeSearchQuery('');
+    if (activeFolderGroup && !activeFolderGroup.isUnassigned) {
+      setMuxFolderKey(activeFolderGroup.key);
+      setMuxEp1Id('');
+      setMuxEp2Id('');
+    } else {
+      setMuxFolderKey(null);
+    }
+    setMuxModalOpen(true);
+  }, [activeFolderGroup]);
 
   const runDiagnostic = async () => {
     setShowDiagnostic(true);
@@ -1192,6 +1305,9 @@ function AdminPage() {
       if (quickOpeningTimerRef.current !== null) {
         window.clearTimeout(quickOpeningTimerRef.current);
       }
+      if (folderAssignTimerRef.current !== null) {
+        window.clearTimeout(folderAssignTimerRef.current);
+      }
     };
   }, []);
 
@@ -1334,6 +1450,102 @@ function AdminPage() {
     }
   };
 
+  const handleOpenFolderAssign = (ep: EpisodeDto) => {
+    setOpenMenuId(null);
+    setMenuPosition(null);
+    setFolderAssignEpisodeId(ep.id);
+    setFolderAssignValue(ep.anime_name ?? '');
+    setFolderAssignError(null);
+    setFolderAssignSuccessNotice(null);
+  };
+
+  const handleCloseFolderAssign = useCallback(() => {
+    setFolderAssignEpisodeId(null);
+    setFolderAssignValue('');
+    setFolderAssignError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!isFolderAssignModalOpen) return;
+
+    const releaseScrollLock = acquireBodyScrollLock({
+      getAllowedContainer: () => folderAssignDialogRef.current,
+    });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !folderAssignBusyRef.current) {
+        handleCloseFolderAssign();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      releaseScrollLock();
+    };
+  }, [isFolderAssignModalOpen, handleCloseFolderAssign]);
+
+  const handleSaveFolderAssign = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!folderAssignEpisodeId) return;
+    setFolderAssignError(null);
+
+    const targetEp = initialState.episodes.find((item) => item.id === folderAssignEpisodeId);
+    if (!targetEp) {
+      setFolderAssignError('Episódio não encontrado.');
+      return;
+    }
+
+    const resolvedAnimeName = resolveCanonicalAnimeName(folderAssignValue, animeGroups);
+
+    setFolderAssignBusy(true);
+    try {
+      const res = await adminUpdateEpisodeFn({
+        data: {
+          id: targetEp.id,
+          anime_name: resolvedAnimeName,
+          episode_number: targetEp.episode_number,
+          title: targetEp.title,
+          poster_url: targetEp.poster_url,
+          video_url: targetEp.video_url,
+          source_kind: targetEp.source_kind,
+          source_referer: targetEp.source_referer,
+          force_proxy: targetEp.force_proxy,
+          opening_start_seconds: targetEp.opening_start_seconds,
+          opening_end_seconds: targetEp.opening_end_seconds,
+        },
+      });
+
+      if (!res.ok) {
+        setFolderAssignError(res.error);
+        return;
+      }
+
+      handleCloseFolderAssign();
+      setFolderAssignSuccessNotice(targetEp.id);
+      if (folderAssignTimerRef.current !== null) {
+        window.clearTimeout(folderAssignTimerRef.current);
+      }
+      folderAssignTimerRef.current = window.setTimeout(() => {
+        setFolderAssignSuccessNotice(null);
+      }, 3500);
+
+      setSavedBanner({
+        label: `${formatEpisodeIdentification(res.episode)} (${resolvedAnimeName ?? UNASSIGNED_ANIME_LABEL})`,
+        publicUrl: res.episode.public_url,
+        action: 'updated',
+      });
+
+      await router.invalidate();
+    } catch (err) {
+      setFolderAssignError(
+        err instanceof Error ? err.message : 'Erro ao associar episódio à pasta.'
+      );
+    } finally {
+      setFolderAssignBusy(false);
+    }
+  };
+
   const handleLogout = async () => {
     await adminLogoutFn();
     syncedFormRouteKeyRef.current = null;
@@ -1354,9 +1566,17 @@ function AdminPage() {
     setQuickOpeningEnd('');
     setQuickOpeningError(null);
     setQuickOpeningSuccessNotice(null);
+    setFolderAssignEpisodeId(null);
+    setFolderAssignValue('');
+    setFolderAssignError(null);
+    setFolderAssignSuccessNotice(null);
     if (quickOpeningTimerRef.current !== null) {
       window.clearTimeout(quickOpeningTimerRef.current);
       quickOpeningTimerRef.current = null;
+    }
+    if (folderAssignTimerRef.current !== null) {
+      window.clearTimeout(folderAssignTimerRef.current);
+      folderAssignTimerRef.current = null;
     }
     Object.values(episodeCopyTimersRef.current).forEach((timerId) => {
       window.clearTimeout(timerId);
@@ -1783,10 +2003,17 @@ function AdminPage() {
     setSaveBusy(true);
 
     try {
+      const normalizedAnimeName = lockedFolderAnimeName
+        ? lockedFolderAnimeName
+        : (resolveCanonicalAnimeName(form.anime_name, animeGroups) ?? '');
+
       const saveOutcome = await executeAdminEpisodeSave(
         {
           editingId,
-          form,
+          form: {
+            ...form,
+            anime_name: normalizedAnimeName,
+          },
           openingRange,
           selectedThumbnail,
           pendingUploadedThumb,
@@ -2220,7 +2447,7 @@ function AdminPage() {
 
                 <button
                   type="button"
-                  onClick={() => setMuxModalOpen(true)}
+                  onClick={handleOpenMuxModal}
                   className="min-h-[40px] sm:h-9 px-2.5 sm:px-3 rounded-xl border border-violet-500/40 bg-violet-600/15 text-violet-200 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors hover:bg-violet-600/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70"
                 >
                   <Film className="w-3.5 h-3.5 shrink-0" />
@@ -3149,29 +3376,81 @@ function AdminPage() {
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div className="sm:col-span-2">
-                        <label
-                          htmlFor="ep-anime-name"
-                          className="block text-xs font-medium text-slate-300 mb-1.5"
-                        >
-                          Nome do anime
-                        </label>
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <label
+                            htmlFor="ep-anime-name"
+                            className="block text-xs font-medium text-slate-300"
+                          >
+                            Nome do anime
+                          </label>
+                          {lockedFolderAnimeName && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#a855f7]/35 bg-[#a855f7]/15 text-[11px] font-medium text-[#c084fc]">
+                              <Lock className="w-3 h-3" />
+                              Pasta fixa
+                            </span>
+                          )}
+                        </div>
                         <input
                           id="ep-anime-name"
                           type="text"
-                          list="anime-names-datalist"
+                          list={lockedFolderAnimeName ? undefined : 'anime-names-datalist'}
                           maxLength={160}
-                          value={form.anime_name}
-                          onChange={(e) =>
-                            setForm((prev) => ({ ...prev, anime_name: e.target.value }))
-                          }
+                          readOnly={Boolean(lockedFolderAnimeName)}
+                          aria-readonly={Boolean(lockedFolderAnimeName)}
+                          value={lockedFolderAnimeName ?? form.anime_name}
+                          onChange={(e) => {
+                            if (lockedFolderAnimeName) return;
+                            setForm((prev) => ({ ...prev, anime_name: e.target.value }));
+                          }}
                           placeholder="Ex.: Frieren e a Jornada para o Além"
-                          className="w-full h-11 px-3.5 rounded-xl bg-[#090B10] border border-white/15 hover:border-white/25 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 transition-colors"
+                          className={`w-full h-11 px-3.5 rounded-xl border text-sm placeholder:text-slate-500 transition-colors ${
+                            lockedFolderAnimeName
+                              ? 'bg-[#090B10]/60 border-[#a855f7]/35 text-slate-200 cursor-not-allowed focus:outline-none'
+                              : 'bg-[#090B10] border-white/15 hover:border-white/25 text-white focus:outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                          }`}
                         />
-                        <datalist id="anime-names-datalist">
-                          {existingAnimeNames.map((name) => (
-                            <option key={name} value={name} />
-                          ))}
-                        </datalist>
+                        {lockedFolderAnimeName ? (
+                          <p className="mt-1.5 text-[11px] text-slate-400">
+                            Vinculado automaticamente à pasta <strong className="text-slate-200">{lockedFolderAnimeName}</strong> para evitar alterações acidentais.
+                          </p>
+                        ) : (
+                          <>
+                            <datalist id="anime-names-datalist">
+                              {existingAnimeNames.map((name) => (
+                                <option key={name} value={name} />
+                              ))}
+                            </datalist>
+                            {existingAnimeNames.length > 0 && (
+                              <div className="mt-2 flex flex-wrap items-center gap-2">
+                                <select
+                                  aria-label="Selecionar pasta existente"
+                                  value={
+                                    formCanonicalAnimeMatch?.exists
+                                      ? formCanonicalAnimeMatch.resolved
+                                      : ''
+                                  }
+                                  onChange={(e) => {
+                                    if (!e.target.value) return;
+                                    setForm((prev) => ({ ...prev, anime_name: e.target.value }));
+                                  }}
+                                  className="h-9 px-2.5 rounded-lg bg-[#090B10] border border-white/15 text-xs text-slate-300 focus:outline-none focus:border-rose-500"
+                                >
+                                  <option value="">Selecionar pasta existente...</option>
+                                  {existingAnimeNames.map((name) => (
+                                    <option key={name} value={name}>
+                                      {name}
+                                    </option>
+                                  ))}
+                                </select>
+                                {formCanonicalAnimeMatch?.differsFromTyped && (
+                                  <span className="text-[11px] text-emerald-300">
+                                    Será associado à pasta existente “{formCanonicalAnimeMatch.resolved}”.
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        )}
                       </div>
 
                       <div>
@@ -4481,54 +4760,76 @@ function AdminPage() {
                                             />
                                           </button>
 
-                                          {/* Three-dots secondary actions menu */}
-                                          <div className="relative" data-episode-menu-root="true">
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleToggleMenu(e, ep.id)}
-                                              aria-label={`Mais ações para ${epLabel}`}
-                                              aria-haspopup="menu"
-                                              aria-expanded={isMenuOpen}
-                                              className="min-h-[40px] min-w-[40px] sm:h-9 sm:w-9 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors"
-                                            >
-                                              <MoreVertical className="w-4 h-4" />
-                                            </button>
-
-                                            {isMenuOpen && menuPosition && (
-                                              <div
-                                                role="menu"
-                                                aria-label={`Ações de ${epLabel}`}
-                                                style={{
-                                                  position: 'fixed',
-                                                  top: `${menuPosition.top}px`,
-                                                  left: `${menuPosition.left}px`,
-                                                  width: '14rem',
-                                                }}
-                                                className="z-50 rounded-xl bg-[#0D1018] border border-white/15 shadow-2xl py-1"
+                                            {activeFolderGroup.isUnassigned && (
+                                              <button
+                                                type="button"
+                                                onClick={() => handleOpenFolderAssign(ep)}
+                                                aria-label={`Associar ${epLabel} a uma pasta`}
+                                                className="min-h-[40px] sm:h-9 px-3 rounded-xl border border-[#a855f7]/35 bg-[#a855f7]/15 hover:bg-[#a855f7]/25 text-xs font-medium text-[#c084fc] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                                               >
-                                                <button
-                                                  type="button"
-                                                  role="menuitem"
-                                                  onClick={() => {
-                                                    setOpenMenuId(null);
-                                                    setMenuPosition(null);
-                                                    handleEditStart(ep);
-                                                  }}
-                                                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2.5 cursor-pointer"
-                                                >
-                                                  <Pencil className="w-3.5 h-3.5 text-slate-400" />
-                                                  Editar
-                                                </button>
+                                                <FolderInput className="w-3.5 h-3.5 shrink-0" />
+                                                <span>Associar à pasta</span>
+                                              </button>
+                                            )}
 
-                                                <button
-                                                  type="button"
-                                                  role="menuitem"
-                                                  onClick={() => handleOpenQuickOpening(ep)}
-                                                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2.5 cursor-pointer"
+                                            {/* Three-dots secondary actions menu */}
+                                            <div className="relative" data-episode-menu-root="true">
+                                              <button
+                                                type="button"
+                                                onClick={(e) => handleToggleMenu(e, ep.id)}
+                                                aria-label={`Mais ações para ${epLabel}`}
+                                                aria-haspopup="menu"
+                                                aria-expanded={isMenuOpen}
+                                                className="min-h-[40px] min-w-[40px] sm:h-9 sm:w-9 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors"
+                                              >
+                                                <MoreVertical className="w-4 h-4" />
+                                              </button>
+
+                                              {isMenuOpen && menuPosition && (
+                                                <div
+                                                  role="menu"
+                                                  aria-label={`Ações de ${epLabel}`}
+                                                  style={{
+                                                    position: 'fixed',
+                                                    top: `${menuPosition.top}px`,
+                                                    left: `${menuPosition.left}px`,
+                                                    width: '14rem',
+                                                  }}
+                                                  className="z-50 rounded-xl bg-[#0D1018] border border-white/15 shadow-2xl py-1"
                                                 >
-                                                  <Clock className="w-3.5 h-3.5 text-slate-400" />
-                                                  Tempos da Opening
-                                                </button>
+                                                  <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    onClick={() => {
+                                                      setOpenMenuId(null);
+                                                      setMenuPosition(null);
+                                                      handleEditStart(ep);
+                                                    }}
+                                                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2.5 cursor-pointer"
+                                                  >
+                                                    <Pencil className="w-3.5 h-3.5 text-slate-400" />
+                                                    Editar
+                                                  </button>
+
+                                                  <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    onClick={() => handleOpenFolderAssign(ep)}
+                                                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2.5 cursor-pointer"
+                                                  >
+                                                    <FolderInput className="w-3.5 h-3.5 text-slate-400" />
+                                                    {ep.anime_name ? 'Mover para pasta' : 'Associar à pasta'}
+                                                  </button>
+
+                                                  <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    onClick={() => handleOpenQuickOpening(ep)}
+                                                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2.5 cursor-pointer"
+                                                  >
+                                                    <Clock className="w-3.5 h-3.5 text-slate-400" />
+                                                    Tempos da Opening
+                                                  </button>
 
                                                 <button
                                                   type="button"
@@ -4604,6 +4905,16 @@ function AdminPage() {
                                         >
                                           <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                                           <span>Tempos da opening atualizados com sucesso!</span>
+                                        </div>
+                                      )}
+
+                                      {folderAssignSuccessNotice === ep.id && (
+                                        <div
+                                          role="status"
+                                          className="rounded-xl border border-emerald-500/30 bg-emerald-950/25 px-3.5 py-2 text-xs text-emerald-300 flex items-center gap-2"
+                                        >
+                                          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                          <span>Pasta do episódio atualizada com sucesso!</span>
                                         </div>
                                       )}
 
@@ -5482,11 +5793,131 @@ function AdminPage() {
                       </button>
                     </div>
                   </div>
+                ) : !muxActiveFolder ? (
+                  <div className="space-y-4">
+                    <p className="text-xs text-slate-300">
+                      Selecione a pasta do anime abaixo para listar exclusivamente os episódios daquele anime e evitar misturar animes diferentes no espelhamento Mux.
+                    </p>
+
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={muxFolderSearchQuery}
+                        onChange={(e) => setMuxFolderSearchQuery(e.target.value)}
+                        placeholder="Pesquisar pasta de anime..."
+                        aria-label="Pesquisar pasta de anime no Mux"
+                        className="w-full h-10 pl-9 pr-9 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-violet-500"
+                      />
+                      {muxFolderSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setMuxFolderSearchQuery('')}
+                          aria-label="Limpar busca de pastas do Mux"
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {muxFilteredFolders.length === 0 ? (
+                      <div className="rounded-xl border border-white/10 bg-[#090B10] p-6 text-center text-xs text-slate-400">
+                        Nenhuma pasta de anime encontrada. Associe um anime aos episódios na biblioteca para espelhar pelo Mux.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                        {muxFilteredFolders.map((group) => (
+                          <button
+                            key={group.key}
+                            type="button"
+                            onClick={() => {
+                              setMuxFolderKey(group.key);
+                              setMuxEp1Id('');
+                              setMuxEp2Id('');
+                              setMuxEpisodeSearchQuery('');
+                              setMuxError(null);
+                            }}
+                            className="w-full p-3 rounded-xl bg-[#090B10] hover:bg-white/[0.04] border border-white/10 hover:border-violet-500/40 flex items-center gap-3 text-left transition-colors cursor-pointer"
+                          >
+                            <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs sm:text-sm font-medium text-white truncate">
+                                {group.name}
+                              </div>
+                              <div className="text-[11px] text-slate-400 tabular-nums">
+                                {group.episodeCount}{' '}
+                                {group.episodeCount === 1 ? 'episódio' : 'episódios'}
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setMuxModalOpen(false)}
+                        className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <form onSubmit={handleStartMuxMirror} className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+                      <button
+                        type="button"
+                        disabled={muxBusy}
+                        onClick={() => {
+                          setMuxFolderKey(null);
+                          setMuxEp1Id('');
+                          setMuxEp2Id('');
+                          setMuxEpisodeSearchQuery('');
+                          setMuxError(null);
+                        }}
+                        className="h-8 px-2.5 rounded-lg border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] disabled:opacity-50 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        Voltar para pastas
+                      </button>
+                      <div className="inline-flex items-center gap-2 text-xs text-slate-300 min-w-0">
+                        <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span className="font-semibold text-white truncate max-w-[200px]">
+                          {muxActiveFolder.name}
+                        </span>
+                        <span className="text-slate-400 tabular-nums shrink-0">
+                          ({muxActiveFolder.episodeCount}{' '}
+                          {muxActiveFolder.episodeCount === 1 ? 'episódio' : 'episódios'})
+                        </span>
+                      </div>
+                    </div>
+
                     <p className="text-xs text-slate-300">
-                      Selecione dois episódios existentes no Hikari Player e informe URLs diretas válidas (incluindo links temporários do R2). As URLs são validadas imediatamente ao enviar e baixadas em paralelo pelo runner do GitHub Actions para gerar links HLS independentes no Mux.
+                      Selecione dois episódios da pasta <strong>{muxActiveFolder.name}</strong> e informe URLs diretas válidas (incluindo links temporários do R2). As URLs são validadas imediatamente ao enviar e baixadas em paralelo pelo runner do GitHub Actions para gerar links HLS independentes no Mux.
                     </p>
+
+                    {muxActiveFolder.episodes.length < 2 && (
+                      <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
+                        Esta pasta possui apenas {muxActiveFolder.episodeCount} episódio. O espelhamento combinado no Mux requer 2 episódios distintos do mesmo anime.
+                      </div>
+                    )}
+
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={muxEpisodeSearchQuery}
+                        onChange={(e) => setMuxEpisodeSearchQuery(e.target.value)}
+                        placeholder={`Filtrar episódios de ${muxActiveFolder.name}...`}
+                        aria-label={`Filtrar episódios de ${muxActiveFolder.name} no Mux`}
+                        disabled={muxBusy}
+                        className="w-full h-9 pl-8 pr-8 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-violet-500"
+                      />
+                    </div>
 
                     <div className="space-y-3">
                       <div className="space-y-1.5">
@@ -5498,11 +5929,20 @@ function AdminPage() {
                           className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
                         >
                           <option value="">Selecione o episódio 1...</option>
-                          {initialState.episodes.map((ep) => (
-                            <option key={ep.id} value={ep.id}>
-                              {ep.anime_name ? `${ep.anime_name} - ` : ''}Ep {ep.episode_number || '?'}: {ep.title}
-                            </option>
-                          ))}
+                          {muxFolderEpisodes.map((ep) => {
+                            const variant = detectEpisodeLanguageVariant(ep);
+                            const variantLabel =
+                              variant === 'dublado'
+                                ? ' · Dublado'
+                                : variant === 'legendado'
+                                  ? ' · Legendado'
+                                  : '';
+                            return (
+                              <option key={ep.id} value={ep.id}>
+                                Ep {ep.episode_number || '?'}{variantLabel}: {ep.title || formatEpisodeDisplayTitle(ep)}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
 
@@ -5527,11 +5967,20 @@ function AdminPage() {
                           className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/10 text-white text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
                         >
                           <option value="">Selecione o episódio 2...</option>
-                          {initialState.episodes.map((ep) => (
-                            <option key={ep.id} value={ep.id}>
-                              {ep.anime_name ? `${ep.anime_name} - ` : ''}Ep {ep.episode_number || '?'}: {ep.title}
-                            </option>
-                          ))}
+                          {muxFolderEpisodes.map((ep) => {
+                            const variant = detectEpisodeLanguageVariant(ep);
+                            const variantLabel =
+                              variant === 'dublado'
+                                ? ' · Dublado'
+                                : variant === 'legendado'
+                                  ? ' · Legendado'
+                                  : '';
+                            return (
+                              <option key={ep.id} value={ep.id}>
+                                Ep {ep.episode_number || '?'}{variantLabel}: {ep.title || formatEpisodeDisplayTitle(ep)}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
 
@@ -5565,7 +6014,7 @@ function AdminPage() {
                       </button>
                       <button
                         type="submit"
-                        disabled={muxBusy}
+                        disabled={muxBusy || muxActiveFolder.episodes.length < 2}
                         className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
                       >
                         {muxBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -5808,6 +6257,147 @@ function AdminPage() {
                     >
                       {quickOpeningBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                       {quickOpeningBusy ? 'Salvando...' : 'Salvar'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>,
+            document.body
+          )}
+
+        {/* Individual Episode Folder Assignment Modal */}
+        {typeof document !== 'undefined' &&
+          folderAssignTargetEp &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 overscroll-contain"
+              data-folder-assign-overlay="true"
+            >
+              <div
+                aria-hidden="true"
+                className="fixed inset-0 bg-black/70 backdrop-blur-sm touch-none overscroll-none"
+              />
+              <div
+                ref={folderAssignDialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="folder-assign-modal-title"
+                className="relative z-10 w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl bg-[#11151E] border border-white/15 shadow-2xl p-5 sm:p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150"
+              >
+                <div className="flex items-center justify-between pb-3 border-b border-white/10">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <FolderInput className="w-4 h-4 text-[#a855f7] shrink-0" />
+                    <h2
+                      id="folder-assign-modal-title"
+                      className="text-sm font-semibold text-white truncate"
+                    >
+                      {folderAssignTargetEp.anime_name
+                        ? 'Mover episódio para pasta'
+                        : 'Associar episódio à pasta'}
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCloseFolderAssign}
+                    disabled={folderAssignBusy}
+                    aria-label="Fechar"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form onSubmit={handleSaveFolderAssign} className="space-y-4">
+                  <div className="rounded-xl bg-[#090B10] border border-white/10 px-3.5 py-2.5 text-xs space-y-1">
+                    <div className="font-medium text-white truncate">
+                      {formatEpisodeIdentification(folderAssignTargetEp)}
+                    </div>
+                    <div className="text-slate-400">
+                      Pasta atual:{' '}
+                      <span className="text-slate-200">
+                        {folderAssignTargetEp.anime_name || UNASSIGNED_ANIME_LABEL}
+                      </span>
+                    </div>
+                  </div>
+
+                  {existingAnimeNames.length > 0 && (
+                    <div>
+                      <label
+                        htmlFor="folder-assign-select"
+                        className="block text-xs font-medium text-slate-300 mb-1.5"
+                      >
+                        Pasta existente
+                      </label>
+                      <select
+                        id="folder-assign-select"
+                        value={
+                          folderAssignCanonicalMatch?.exists
+                            ? folderAssignCanonicalMatch.resolved
+                            : ''
+                        }
+                        onChange={(e) => setFolderAssignValue(e.target.value)}
+                        disabled={folderAssignBusy}
+                        className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/15 text-xs sm:text-sm text-white focus:outline-none focus:border-[#a855f7] disabled:opacity-50"
+                      >
+                        <option value="">Sem anime associado / Nova pasta...</option>
+                        {existingAnimeNames.map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label
+                      htmlFor="folder-assign-input"
+                      className="block text-xs font-medium text-slate-300 mb-1.5"
+                    >
+                      Nome do anime da pasta
+                    </label>
+                    <input
+                      id="folder-assign-input"
+                      type="text"
+                      maxLength={160}
+                      value={folderAssignValue}
+                      onChange={(e) => setFolderAssignValue(e.target.value)}
+                      placeholder="Digite ou escolha uma pasta (vazio remove da pasta)"
+                      disabled={folderAssignBusy}
+                      className="w-full h-10 px-3 rounded-xl bg-[#090B10] border border-white/15 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#a855f7] disabled:opacity-50"
+                    />
+                    {folderAssignCanonicalMatch?.differsFromTyped && (
+                      <p className="mt-1.5 text-[11px] text-emerald-300">
+                        Será associado à pasta existente “{folderAssignCanonicalMatch.resolved}” (evita duplicata).
+                      </p>
+                    )}
+                    <p className="mt-1.5 text-[11px] text-slate-400">
+                      Altera apenas o vínculo da pasta deste episódio. IDs, players, capas e opening permanecem preservados.
+                    </p>
+                  </div>
+
+                  {folderAssignError && (
+                    <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
+                      {folderAssignError}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/10">
+                    <button
+                      type="button"
+                      onClick={handleCloseFolderAssign}
+                      disabled={folderAssignBusy}
+                      className="min-h-[40px] sm:h-9 px-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 cursor-pointer transition-colors"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={folderAssignBusy}
+                      className="min-h-[40px] sm:h-9 px-4 rounded-xl bg-[#a855f7] hover:bg-[#9333ea] disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-2 cursor-pointer transition-colors"
+                    >
+                      {folderAssignBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {folderAssignBusy ? 'Salvando...' : 'Salvar pasta'}
                     </button>
                   </div>
                 </form>

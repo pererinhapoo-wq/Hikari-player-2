@@ -31,7 +31,30 @@ export function sanitizeEpisodeNumber(raw: unknown): string | null {
 export function normalizeAnimeKey(name: string | null | undefined): string {
   const cleaned = sanitizeAnimeName(name);
   if (!cleaned) return UNASSIGNED_ANIME_KEY;
-  return cleaned.toLocaleLowerCase('pt-BR');
+  return cleaned
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('pt-BR');
+}
+
+export function resolveCanonicalAnimeName(
+  inputName: string | null | undefined,
+  existingGroups: readonly Pick<AnimeGroup, 'key' | 'name' | 'isUnassigned'>[]
+): string | null {
+  const cleaned = sanitizeAnimeName(inputName);
+  if (!cleaned) return null;
+  const key = normalizeAnimeKey(cleaned);
+  const existing = existingGroups.find((group) => !group.isUnassigned && group.key === key);
+  return existing ? existing.name : cleaned;
+}
+
+export function areSameAnimeFolder(
+  animeA: string | null | undefined,
+  animeB: string | null | undefined
+): boolean {
+  const keyA = normalizeAnimeKey(animeA);
+  const keyB = normalizeAnimeKey(animeB);
+  return keyA !== UNASSIGNED_ANIME_KEY && keyA === keyB;
 }
 
 function normalizeSearchText(value: string): string {
@@ -165,7 +188,7 @@ export function groupEpisodesByAnime(episodes: EpisodeDto[]): AnimeGroup[] {
   for (const ep of episodes) {
     const cleanName = sanitizeAnimeName(ep.anime_name);
     const isUnassigned = !cleanName;
-    const key = isUnassigned ? UNASSIGNED_ANIME_KEY : cleanName.toLocaleLowerCase('pt-BR');
+    const key = isUnassigned ? UNASSIGNED_ANIME_KEY : normalizeAnimeKey(cleanName);
     const epTimestamp = Date.parse(ep.created_at) || 0;
     const posterCandidate = ep.poster_url?.trim() || null;
 
