@@ -88,6 +88,8 @@ export function EpisodePlayer({
   const hasPlaybackStartedRef = useRef(false);
   const hasCompletedRunRef = useRef(false);
   const isBufferingRef = useRef(false);
+  const seekStartTimeRef = useRef<number | null>(null);
+  const seekFragLoadTimeRef = useRef<number | null>(null);
   const pendingHlsRecoveryRef = useRef<'network' | 'media' | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const seekFeedbackTimerRef = useRef<number | null>(null);
@@ -983,6 +985,28 @@ export function EpisodePlayer({
             syncBufferedSegmentsRef.current(el);
           });
 
+          hls.on(Hls.Events.FRAG_LOADING, (_event, data) => {
+            if (cancelled) return;
+            if (seekStartTimeRef.current !== null && seekFragLoadTimeRef.current === null) {
+              seekFragLoadTimeRef.current = performance.now();
+              const elapsedMs = seekFragLoadTimeRef.current - seekStartTimeRef.current;
+              console.info(`[Hikari Player Telemetry] Tempo até iniciar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms (frag: ${data.frag?.start?.toFixed(1)}s)`);
+            }
+          });
+
+          hls.on(Hls.Events.FRAG_LOADED, () => {
+            if (cancelled) return;
+            if (seekStartTimeRef.current !== null && seekFragLoadTimeRef.current !== null) {
+              const elapsedMs = performance.now() - seekStartTimeRef.current;
+              console.info(`[Hikari Player Telemetry] Tempo total até carregar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms`);
+            }
+          });
+
+          hls.on(Hls.Events.BUFFER_APPENDED, () => {
+            if (cancelled) return;
+            syncBufferedSegmentsRef.current(el);
+          });
+
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (cancelled) return;
 
@@ -1140,6 +1164,9 @@ export function EpisodePlayer({
       const validDuration =
         Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
       const clamped = Math.max(0, Math.min(validDuration, targetTime));
+
+      seekStartTimeRef.current = performance.now();
+      seekFragLoadTimeRef.current = null;
 
       const alreadyBuffered = isTimeInBufferedRanges(
         video.buffered,
@@ -1989,6 +2016,11 @@ export function EpisodePlayer({
                 setIsPlaying(true);
                 setIsLoadingSource(false);
                 isBufferingRef.current = false;
+                if (seekStartTimeRef.current !== null) {
+                  const seekToPlayingMs = performance.now() - seekStartTimeRef.current;
+                  console.info(`[Hikari Player Telemetry] Tempo entre seek e playing: ${seekToPlayingMs.toFixed(1)}ms`);
+                  seekStartTimeRef.current = null;
+                }
                 if (!hasPlaybackStartedRef.current) {
                   hasPlaybackStartedRef.current = true;
                   const startAnchor = playClickedAtRef.current ?? sourceLoadStartedAtRef.current;
