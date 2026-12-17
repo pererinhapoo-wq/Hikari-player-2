@@ -113,9 +113,14 @@ export async function confirmPlayerricasPrefixUrl(
 
     const text = await res.text();
     const lowerText = text.toLowerCase();
+    const hasBlocked =
+      lowerText.includes('why have i been blocked') ||
+      lowerText.includes('attention required! | cloudflare') ||
+      lowerText.includes('cf-challenge') ||
+      lowerText.includes('just a moment...');
     const hasDeleted = lowerText.includes('deleted') || lowerText.includes('not found');
     const hasPlayerOrM3u = lowerText.includes('player') || lowerText.includes('extm3u');
-    if (text.trim().length > 0 && !hasDeleted && hasPlayerOrM3u) {
+    if (text.trim().length > 0 && !hasBlocked && !hasDeleted && hasPlayerOrM3u) {
       return { confirmed: true, prefix };
     }
   } catch {
@@ -261,10 +266,10 @@ export async function resolveVideoInputUrl(
     }
 
     // 2) Nunca aprovar prefixo (como "apphd") quando a resposta não for 200.
-    // Sem confirmação 200, retorna apenas a URL limpa do R2 com prefix: null e isConfirmed: false.
+    // Sem confirmação 200, preserva integralmente a URL R2 assinada original (incluindo X-Amz-* e response-*).
     if (!winningPrefix || !winningPlayerricasUrl) {
       return {
-        finalUrl: cleanUrl,
+        finalUrl: trimmed,
         prefix: null,
         isAttempt: true,
         isConfirmed: false,

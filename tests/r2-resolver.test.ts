@@ -59,7 +59,7 @@ describe('R2 Resolver and Prefix Verification', () => {
     expect(result.isAttempt).toBe(true);
   });
 
-  it('nunca aprova ou grava prefixo apphd quando nenhuma tentativa retorna 200', async () => {
+  it('nunca aprova prefixo apphd nem remove assinatura quando nenhuma tentativa retorna 200', async () => {
     const signed = 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/ziphonec/589829.mp4?X-Amz-Signature=abc';
 
     const fetchMock = vi.fn().mockResolvedValue(new Response('Forbidden', { status: 403 }));
@@ -67,10 +67,11 @@ describe('R2 Resolver and Prefix Verification', () => {
     const result = await resolveVideoInputUrl(signed, fetchMock);
     expect(result.isConfirmed).toBe(false);
     expect(result.prefix).toBeNull();
-    expect(result.finalUrl).toBe(
+    expect(result.finalUrl).toBe(signed);
+    expect(result.finalUrl).not.toContain('apphd');
+    expect(result.cleanR2Url).toBe(
       'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/ziphonec/589829.mp4'
     );
-    expect(result.finalUrl).not.toContain('apphd');
   });
 
   it('extrai prefixo do src do iframe da página do episódio e só confirma quando responde 200', async () => {
