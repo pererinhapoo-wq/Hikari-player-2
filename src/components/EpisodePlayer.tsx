@@ -846,13 +846,13 @@ export function EpisodePlayer({
             enableWorker: true,
             lowLatencyMode: false,
             backBufferLength: 30,
-            maxBufferLength: 20,
-            maxMaxBufferLength: 50,
-            maxBufferSize: 30 * 1000 * 1000,
-            maxBufferHole: 0.3,
-            maxFragLookUpTolerance: 0.2,
+            maxBufferLength: 15,
+            maxMaxBufferLength: 40,
+            maxBufferSize: 25 * 1000 * 1000,
+            maxBufferHole: 0.5,
+            maxFragLookUpTolerance: 0.4,
             startFragPrefetch: true,
-            fragLoadingTimeOut: 15000,
+            fragLoadingTimeOut: 10000,
             manifestLoadingTimeOut: 8000,
             levelLoadingTimeOut: 8000,
           });
@@ -1148,10 +1148,29 @@ export function EpisodePlayer({
       );
 
       const hls = hlsInstanceRef.current;
-      if (!alreadyBuffered && hls && typeof hls.stopLoad === 'function') {
-        try {
-          hls.stopLoad();
-        } catch {}
+      if (!alreadyBuffered && hls) {
+        if (typeof hls.stopLoad === 'function') {
+          try {
+            hls.stopLoad();
+          } catch {}
+        }
+        if (typeof hls.nextLoadPosition === 'number') {
+          hls.nextLoadPosition = clamped;
+        }
+        if (typeof hls.trigger === 'function') {
+          try {
+            hls.trigger('hlsBufferFlushing', {
+              startOffset: clamped,
+              endOffset: Number.POSITIVE_INFINITY,
+              type: 'video',
+            });
+            hls.trigger('hlsBufferFlushing', {
+              startOffset: clamped,
+              endOffset: Number.POSITIVE_INFINITY,
+              type: 'audio',
+            });
+          } catch {}
+        }
       }
 
       video.currentTime = clamped;
