@@ -1157,20 +1157,6 @@ export function EpisodePlayer({
         if (typeof hls.nextLoadPosition === 'number') {
           hls.nextLoadPosition = clamped;
         }
-        if (typeof hls.trigger === 'function') {
-          try {
-            hls.trigger('hlsBufferFlushing', {
-              startOffset: clamped,
-              endOffset: Number.POSITIVE_INFINITY,
-              type: 'video',
-            });
-            hls.trigger('hlsBufferFlushing', {
-              startOffset: clamped,
-              endOffset: Number.POSITIVE_INFINITY,
-              type: 'audio',
-            });
-          } catch {}
-        }
       }
 
       video.currentTime = clamped;
