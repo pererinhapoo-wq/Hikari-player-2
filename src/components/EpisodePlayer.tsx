@@ -980,29 +980,26 @@ export function EpisodePlayer({
             let targetIdx = -1;
             for (let i = 0; i < tracks.length; i++) {
               const track = tracks[i];
-              const trackUrl = track?.url || '';
-              const trackName = track?.name || '';
-              if (
-                trackUrl.includes('index-a1.m3u8') ||
-                audioPlaylistUrl.includes(trackUrl) ||
-                trackUrl.includes('_audio') ||
-                trackName.toLowerCase().includes('audio') ||
-                (tracks.length > 1 && i > 0)
-              ) {
+              const trackUrl = (track?.url || '').trim();
+              const trackName = (track?.name || '').trim().toLowerCase();
+
+              if (!trackUrl && !trackName) continue;
+
+              const matchesUrl =
+                (trackUrl && audioPlaylistUrl && (trackUrl === audioPlaylistUrl || audioPlaylistUrl.includes(trackUrl) || trackUrl.includes(audioPlaylistUrl))) ||
+                (trackUrl && (trackUrl.includes('index-a1.m3u8') || trackUrl.includes('_audio') || trackUrl.includes('.aac') || trackUrl.includes('.m4a')));
+
+              const matchesName = trackName.includes('audio') || trackName.includes('a1');
+
+              if (matchesUrl || matchesName) {
                 targetIdx = i;
                 break;
               }
             }
 
-            if (targetIdx === -1 && tracks.length > 1) {
-              targetIdx = 1;
-            } else if (targetIdx === -1 && tracks.length === 1) {
-              targetIdx = 0;
-            }
-
             if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
               console.info(
-                `[Hikari Player] Ativando faixa de áudio HLS explícita (index=${targetIdx}, total=${tracks.length}).`
+                `[Hikari Player] Ativando faixa de áudio HLS verificada (index=${targetIdx}, total=${tracks.length}).`
               );
               hls.audioTrack = targetIdx;
             }

@@ -539,4 +539,16 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
     expect(playerSource).toContain('hls.audioTrack =');
     expect(playerSource).toContain('audioPlaylistUrl');
   });
+
+  it('8. garante que a seleção de faixa de áudio elimina fallback posicional (i > 0) e valida correspondência verificável', () => {
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).not.toContain('i > 0');
+    expect(playerSource).not.toContain('tracks.length > 1 && i > 0');
+    expect(playerSource).toContain('matchesUrl');
+    expect(playerSource).toContain('matchesName');
+    expect(playerSource).toContain('(!audioPlaylistUrl) return');
+  });
 });
