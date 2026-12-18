@@ -22,10 +22,16 @@ import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import { isAllowedProxyMediaUrl, safeFetchWithRedirects } from '@/lib/ssrf';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import type { PlayerEpisode } from '@/lib/types';
+import { sanitizeEpisodeInput } from '@/lib/db';
 import {
   detectSourceKind,
+  extractRawQueryParam,
+  isRemoteControlEndpointUrl,
   isRemoteControlMp4Url,
   normalizeVideoSource,
+  preserveRawUrlQuery,
+  validateHttpUrl,
+  validateRemoteControlUrl,
 } from '@/lib/video-sources';
 import { Route as EpisodeRoute } from '@/routes/e/$id';
 
@@ -853,5 +859,136 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     expect(playerSource).toContain('[Hikari Player MP4 Diagnostic]');
     expect(playerSource).toContain('data-buffer-segment="true"');
     expect(playerSource).toContain('const performSeek = useCallback(');
+  });
+
+  it('16. preserva query string opaca byte a byte (%2F, %2B, +, ordem, duplicados e fragmento)', () => {
+    const rawOpaqueUrl =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=a%2Bb+c&lr=0&cv2=def%2f456&file=%2Fvideos%2F1086&tag=one&tag=two+three&cv4=jkl%2B012#t=10';
+
+    expect(preserveRawUrlQuery(`  ${rawOpaqueUrl}  `)).toBe(rawOpaqueUrl);
+
+    const check = validateHttpUrl(`  ${rawOpaqueUrl}  `);
+    expect(check.valid).toBe(true);
+    expect(check.normalizedUrl).toBe(rawOpaqueUrl);
+
+    const normalized = normalizeVideoSource(rawOpaqueUrl, 1);
+    expect(normalized).not.toBeNull();
+    expect(normalized?.rawUrl).toBe(rawOpaqueUrl);
+    expect(normalized?.resolvedUrl).toBe(rawOpaqueUrl);
+    expect(normalized?.kind).toBe('mp4');
+    expect(normalized?.provider).toBe('remote_control');
+
+    // Extração bruta sem decodificar %2F/%2B nem converter '+' em espaço
+    expect(extractRawQueryParam(rawOpaqueUrl, 'file')).toBe('%2Fvideos%2F1086');
+    expect(extractRawQueryParam(rawOpaqueUrl, 'cv')).toBe('a%2Bb+c');
+    expect(extractRawQueryParam(rawOpaqueUrl, 'cv2')).toBe('def%2f456');
+    expect(extractRawQueryParam(rawOpaqueUrl, 'cv4')).toBe('jkl%2B012');
+    expect(extractRawQueryParam(rawOpaqueUrl, 'tag')).toBe('two+three');
+    expect(extractRawQueryParam(rawOpaqueUrl, 'cv3')).toBeNull();
+
+    // Preserva interrogação final vazia
+    expect(validateHttpUrl('https://cdn.example.com/video.mp4?').normalizedUrl).toBe(
+      'https://cdn.example.com/video.mp4?'
+    );
+  });
+
+  it('17. reconhece remote_control.php mesmo sem extensão .mp4/.m4v e exige file, time, cv2 e cv4 no gate pré-reprodução', () => {
+    const noExtValid =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2F1086&cv4=jkl012';
+    expect(isRemoteControlEndpointUrl(noExtValid)).toBe(true);
+    expect(isRemoteControlMp4Url(noExtValid)).toBe(true);
+    expect(detectSourceKind(noExtValid)).toBe('mp4');
+
+    // Válida sem cv3 e sem .mp4
+    const okResult = validateRemoteControlUrl(noExtValid);
+    expect(okResult).toEqual({
+      applies: true,
+      valid: true,
+      missingParams: [],
+      reason: null,
+    });
+
+    // Faltando cv4 (caso real truncado)
+    const missingCv4 =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2F1086';
+    expect(isRemoteControlMp4Url(missingCv4)).toBe(true);
+    const cv4Result = validateRemoteControlUrl(missingCv4);
+    expect(cv4Result.applies).toBe(true);
+    expect(cv4Result.valid).toBe(false);
+    expect(cv4Result.missingParams).toEqual(['cv4']);
+    expect(cv4Result.reason).toContain('cv4');
+
+    // Faltando file (caso "connected.")
+    const missingFile =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv2=def456&cv4=jkl012';
+    expect(isRemoteControlEndpointUrl(missingFile)).toBe(true);
+    expect(validateRemoteControlUrl(missingFile)).toMatchObject({
+      applies: true,
+      valid: false,
+      missingParams: ['file'],
+    });
+
+    // Faltando time e cv2
+    const missingTimeAndCv2 =
+      'https://a72.filevideo1.com/remote_control.php?file=%2Fvideos%2F1086&cv4=jkl012';
+    expect(validateRemoteControlUrl(missingTimeAndCv2)).toMatchObject({
+      applies: true,
+      valid: false,
+      missingParams: ['time', 'cv2'],
+    });
+
+    // Parâmetro obrigatório vazio ou sobrescrito por duplicata vazia
+    const emptyCv4 = `${noExtValid}&cv4=`;
+    expect(validateRemoteControlUrl(emptyCv4)).toMatchObject({
+      applies: true,
+      valid: false,
+      missingParams: ['cv4'],
+    });
+
+    // Fontes que não são remote_control.php não são afetadas pelo gate
+    expect(
+      validateRemoteControlUrl('https://cdn.example.com/videos/ep01.mp4?token=abc')
+    ).toEqual({
+      applies: false,
+      valid: true,
+      missingParams: [],
+      reason: null,
+    });
+    expect(
+      validateRemoteControlUrl('https://cdn.example.com/hls/master.m3u8?exp=123&sig=xyz')
+    ).toEqual({
+      applies: false,
+      valid: true,
+      missingParams: [],
+      reason: null,
+    });
+
+    // Admin/db.ts continua permitindo salvar URL remote_control.php incompleta, preservando a query intacta
+    const sanitized = sanitizeEpisodeInput({
+      anime_name: 'Anime Teste',
+      episode_number: '01',
+      title: 'Episódio 01',
+      poster_url: 'https://images.example.test/poster.jpg',
+      video_url: missingCv4,
+    });
+    expect(sanitized.video_url).toBe(missingCv4);
+
+    // EpisodePlayer aplica o gate antes de setResolvedRuntime/tocar no <video> e usa triggerFailover
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    const prepareIdx = playerSource.indexOf('async function prepareActiveSource(');
+    const gateIdx = playerSource.indexOf(
+      'const remoteControlCheck = validateRemoteControlUrl(source.playUrl);',
+      prepareIdx
+    );
+    const firstSetRuntimeIdx = playerSource.indexOf('setResolvedRuntime({', prepareIdx);
+    expect(prepareIdx).toBeGreaterThan(-1);
+    expect(gateIdx).toBeGreaterThan(prepareIdx);
+    expect(gateIdx).toBeLessThan(firstSetRuntimeIdx);
+    const gateBlock = playerSource.slice(gateIdx, firstSetRuntimeIdx);
+    expect(gateBlock).toContain('setResolvedRuntime(null);');
+    expect(gateBlock).toContain('triggerFailover(');
   });
 });

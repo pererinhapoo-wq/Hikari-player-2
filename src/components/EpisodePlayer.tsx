@@ -77,6 +77,7 @@ import {
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
+  validateRemoteControlUrl,
 } from '@/lib/video-sources';
 
 interface EpisodePlayerProps {
@@ -868,6 +869,21 @@ export function EpisodePlayer({
     setBufferedSegments([]);
 
     async function prepareActiveSource(source: PlayableSource) {
+      const remoteControlCheck = validateRemoteControlUrl(source.playUrl);
+      if (remoteControlCheck.applies && !remoteControlCheck.valid) {
+        clearIframeLoadTimer();
+        if (!cancelled) {
+          setResolvedRuntime(null);
+          setIsLoadingSource(false);
+          triggerFailover(
+            source.slot,
+            remoteControlCheck.reason ??
+              'URL remote_control.php incompleta: parâmetros obrigatórios ausentes.'
+          );
+        }
+        return;
+      }
+
       const isBlobDirect =
         Boolean(source.resolvedUrl && isDirectMediaUrl(source.resolvedUrl)) ||
         Boolean(source.rawUrl && isDirectMediaUrl(source.rawUrl)) ||

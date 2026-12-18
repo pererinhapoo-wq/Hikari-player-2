@@ -265,6 +265,40 @@ export function isVercelBlobUrl(rawUrl: string | null | undefined): boolean {
   return isBlockedBlobUrl(rawUrl);
 }
 
+export function preserveRawUrlQuery(raw: string, parsed?: URL): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  const urlObj = parsed ?? new URL(trimmed);
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const rawHash = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+  const queryIdx = beforeHash.indexOf('?');
+  const rawQuery = queryIdx >= 0 ? beforeHash.slice(queryIdx) : '';
+  return `${urlObj.origin}${urlObj.pathname}${rawQuery}${rawHash}`;
+}
+
+export function extractRawQueryParam(rawUrl: string, paramName: string): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string' || !paramName) return null;
+  const hashIdx = rawUrl.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const queryIdx = beforeHash.indexOf('?');
+  if (queryIdx < 0) return null;
+  const rawQuery = beforeHash.slice(queryIdx + 1);
+  if (!rawQuery) return null;
+
+  const pairs = rawQuery.split('&');
+  let lastValue: string | null = null;
+  for (const pair of pairs) {
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+    if (rawKey === paramName) {
+      lastValue = eqIdx === -1 ? '' : pair.slice(eqIdx + 1);
+    }
+  }
+  return lastValue;
+}
+
 export function validateHttpUrl(
   raw: string,
   maxLength = MAX_VIDEO_SOURCE_URL_LENGTH
@@ -283,7 +317,7 @@ export function validateHttpUrl(
     if (parsed.username || parsed.password) {
       return { valid: false, error: 'Credenciais na URL não permitidas.' };
     }
-    return { valid: true, normalizedUrl: parsed.toString() };
+    return { valid: true, normalizedUrl: preserveRawUrlQuery(trimmed, parsed) };
   } catch {
     return { valid: false, error: 'URL malformada.' };
   }
@@ -477,7 +511,18 @@ export function isGoogleVideoPlaybackUrl(rawUrl: string): boolean {
   return isGoogleVideoUrl(rawUrl);
 }
 
-export function isRemoteControlMp4Url(rawUrl: string | URL): boolean {
+export const REMOTE_CONTROL_REQUIRED_PARAMS = ['file', 'time', 'cv2', 'cv4'] as const;
+
+export type RemoteControlRequiredParam = (typeof REMOTE_CONTROL_REQUIRED_PARAMS)[number];
+
+export interface RemoteControlValidationResult {
+  applies: boolean;
+  valid: boolean;
+  missingParams: RemoteControlRequiredParam[];
+  reason: string | null;
+}
+
+export function isRemoteControlEndpointUrl(rawUrl: string | URL): boolean {
   try {
     const parsed =
       typeof rawUrl === 'string'
@@ -485,12 +530,60 @@ export function isRemoteControlMp4Url(rawUrl: string | URL): boolean {
         : rawUrl;
     const protocol = parsed.protocol.toLowerCase();
     if (protocol !== 'http:' && protocol !== 'https:') return false;
-    if (!parsed.pathname.toLowerCase().endsWith('/remote_control.php')) {
+    return parsed.pathname.toLowerCase().endsWith('/remote_control.php');
+  } catch {
+    return false;
+  }
+}
+
+export function validateRemoteControlUrl(rawUrl: string): RemoteControlValidationResult {
+  const cleanUrl = typeof rawUrl === 'string' ? parseSourceUrlWithPipes(rawUrl).cleanUrl : '';
+  if (!cleanUrl || !isRemoteControlEndpointUrl(cleanUrl)) {
+    return {
+      applies: false,
+      valid: true,
+      missingParams: [],
+      reason: null,
+    };
+  }
+
+  const missingParams: RemoteControlRequiredParam[] = [];
+  for (const param of REMOTE_CONTROL_REQUIRED_PARAMS) {
+    const rawValue = extractRawQueryParam(cleanUrl, param);
+    if (rawValue === null || rawValue.trim().length === 0) {
+      missingParams.push(param);
+    }
+  }
+
+  if (missingParams.length > 0) {
+    return {
+      applies: true,
+      valid: false,
+      missingParams,
+      reason: `URL remote_control.php incompleta: parâmetro(s) obrigatório(s) ausente(s): ${missingParams.join(', ')}.`,
+    };
+  }
+
+  return {
+    applies: true,
+    valid: true,
+    missingParams: [],
+    reason: null,
+  };
+}
+
+export function isRemoteControlMp4Url(rawUrl: string | URL): boolean {
+  try {
+    const rawClean =
+      typeof rawUrl === 'string'
+        ? parseSourceUrlWithPipes(rawUrl).cleanUrl
+        : rawUrl.toString();
+    const parsed = typeof rawUrl === 'string' ? new URL(rawClean) : rawUrl;
+    if (!isRemoteControlEndpointUrl(parsed)) {
       return false;
     }
-    const fileParam = parsed.searchParams.get('file')?.trim().toLowerCase() ?? '';
-    if (!fileParam) return false;
-    return fileParam.includes('.mp4') || fileParam.includes('.m4v');
+    const fileParam = extractRawQueryParam(rawClean, 'file');
+    return fileParam !== null && fileParam.trim().length > 0;
   } catch {
     return false;
   }
@@ -666,7 +759,7 @@ export function detectSourceKind(
     const path = parsed.pathname.toLowerCase();
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
-    if (isRemoteControlMp4Url(parsed)) return 'mp4';
+    if (isRemoteControlMp4Url(trimmed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
     if (
       isLatencywriterUplinkHost(host) &&
@@ -924,7 +1017,7 @@ export function normalizeVideoSource(
       provider = 'hls';
       formatLabel = 'Stream · HLS';
       needsProxy = true;
-    } else if (isRemoteControlMp4Url(parsed) && kind !== 'iframe') {
+    } else if (isRemoteControlMp4Url(resolvedUrl) && kind !== 'iframe') {
       const hasCustomPipeHeaders = Boolean(
         parsedInput.customReferer || parsedInput.customOrigin || parsedInput.customUserAgent
       );
