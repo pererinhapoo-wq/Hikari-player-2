@@ -458,4 +458,106 @@ describe('Compatibilidade MP4 remote_control.php', () => {
 
     clearPlaybackDiagnosticsStore();
   });
+
+  it('12. encaminha AbortSignal e interrompe retries ao abortar remote_control.php no proxy sem afetar MP4 convencional', async () => {
+    const prevSecret = process.env.SESSION_SECRET;
+    process.env.SESSION_SECRET = 'test-remote-control-abort-secret-1234567890';
+    try {
+      const signedRemotePath = buildSignedProxyPath(REMOTE_CONTROL_URL);
+      const signedRegularMp4Path = buildSignedProxyPath(
+        'https://cdn.example.com/videos/ep01.mp4'
+      );
+
+      // 12a. Requisição ativa de seek encaminha signal do cliente e mantém timeoutMs=30000
+      const activeController = new AbortController();
+      const fetchActive = vi.fn(async (_url: string, _init?: unknown) => ({
+        finalUrl: REMOTE_CONTROL_URL,
+        response: new Response(new Uint8Array([0x00, 0x00, 0x00, 0x18]), {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Range': 'bytes 1000-1003/1048576',
+            'Content-Length': '4',
+            'Accept-Ranges': 'bytes',
+          },
+        }),
+      }));
+
+      const activeReq = new Request(`https://hikari.example${signedRemotePath}`, {
+        method: 'GET',
+        headers: { Range: 'bytes=1000-1003' },
+        signal: activeController.signal,
+      });
+      const activeRes = await handleProxyStreamRequest(activeReq, {
+        fetchWithRedirects: fetchActive,
+      });
+      expect(activeRes.status).toBe(206);
+      expect(fetchActive).toHaveBeenCalledTimes(1);
+      const activeInit = fetchActive.mock.calls[0][1] as {
+        signal?: AbortSignal;
+        timeoutMs?: number;
+        headers?: Record<string, string>;
+      };
+      expect(activeInit.signal).toBe(activeReq.signal);
+      expect(activeInit.signal?.aborted).toBe(false);
+      activeController.abort();
+      expect(activeInit.signal?.aborted).toBe(true);
+      expect(activeInit.timeoutMs).toBe(30000);
+      expect(activeInit.headers?.['Range']).toBe('bytes=1000-1003');
+
+      // 12b. Abort antes da tentativa não dispara fetch upstream
+      const abortedController = new AbortController();
+      abortedController.abort();
+      const fetchAborted = vi.fn(async () => {
+        throw new Error('should not be called');
+      });
+      const abortedRes = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedRemotePath}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=2000-2003' },
+          signal: abortedController.signal,
+        }),
+        { fetchWithRedirects: fetchAborted }
+      );
+      expect(fetchAborted).not.toHaveBeenCalled();
+      expect(abortedRes.status).toBe(502);
+
+      // 12c. MP4 convencional permanece sem encaminhamento de signal por esta mudança
+      const regularController = new AbortController();
+      const fetchRegular = vi.fn(async (_url: string, _init?: unknown) => ({
+        finalUrl: 'https://cdn.example.com/videos/ep01.mp4',
+        response: new Response(new Uint8Array([0x00, 0x00, 0x00, 0x18]), {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Range': 'bytes 0-3/1024',
+            'Content-Length': '4',
+            'Accept-Ranges': 'bytes',
+          },
+        }),
+      }));
+      const regularRes = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedRegularMp4Path}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-3' },
+          signal: regularController.signal,
+        }),
+        { fetchWithRedirects: fetchRegular }
+      );
+      expect(regularRes.status).toBe(206);
+      expect(fetchRegular).toHaveBeenCalledTimes(1);
+      const regularInit = fetchRegular.mock.calls[0][1] as {
+        signal?: AbortSignal;
+        timeoutMs?: number;
+      };
+      expect(regularInit.signal).toBeUndefined();
+      expect(regularInit.timeoutMs).toBe(30000);
+    } finally {
+      if (prevSecret === undefined) {
+        delete process.env.SESSION_SECRET;
+      } else {
+        process.env.SESSION_SECRET = prevSecret;
+      }
+    }
+  });
 });

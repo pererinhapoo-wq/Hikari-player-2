@@ -458,6 +458,15 @@ export function EpisodePlayer({
         isLoading,
       });
 
+      const currentTimeSec =
+        typeof v?.currentTime === 'number' && Number.isFinite(v.currentTime)
+          ? Number(v.currentTime.toFixed(2))
+          : null;
+      const forwardBufferSec =
+        v && currentTimeSec !== null
+          ? Number(getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2))
+          : null;
+
       console.info('[Hikari Player MP4 Diagnostic]', {
         provider: 'remote_control',
         deliveryMode,
@@ -466,6 +475,8 @@ export function EpisodePlayer({
         networkState,
         mediaErrorCode,
         isLoading,
+        currentTimeSec,
+        forwardBufferSec,
       });
 
       emitDiagnostic({

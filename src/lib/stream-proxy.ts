@@ -1341,11 +1341,13 @@ async function fetchWith403RefererFallback(
   );
 
   const isBCdnTarget = isBCdnHost(hostname);
+  const isRemoteControlTarget = isRemoteControlMp4Url(targetUrl);
+  const shouldForwardClientAbort = isBCdnTarget || isRemoteControlTarget;
   const upstreamTimeoutMs = isBCdnTarget ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS : 30000;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
-    if (isBCdnTarget && incomingRequest.signal?.aborted) {
+    if (shouldForwardClientAbort && incomingRequest.signal?.aborted) {
       break;
     }
     const candidateRef = refererCandidates[i];
@@ -1364,7 +1366,9 @@ async function fetchWith403RefererFallback(
       method: incomingRequest.method,
       headers,
       timeoutMs: upstreamTimeoutMs,
-      ...(isBCdnTarget && incomingRequest.signal ? { signal: incomingRequest.signal } : {}),
+      ...(shouldForwardClientAbort && incomingRequest.signal
+        ? { signal: incomingRequest.signal }
+        : {}),
     });
 
     if (lastResult.response.status !== 403) {
@@ -1406,7 +1410,11 @@ async function fetchWith403RefererFallback(
   }
 
   if (!lastResult) {
-    throw new Error('Requisição BunnyCDN cancelada pelo cliente.');
+    throw new Error(
+      isRemoteControlTarget
+        ? 'Requisição MP4 remote_control cancelada pelo cliente.'
+        : 'Requisição BunnyCDN cancelada pelo cliente.'
+    );
   }
 
   if (allowLearnedCache && learnedStore && learnedReferer !== null) {
