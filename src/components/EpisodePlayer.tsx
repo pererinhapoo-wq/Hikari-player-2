@@ -22,7 +22,6 @@ import {
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
   resolveLatencywriterDirectRequestUrl,
-  sanitizeUrlForConsole,
   buildHlsMasterPlaylistContent,
   type PlaybackStrategy,
 } from '@/lib/hls-playback';
@@ -49,7 +48,6 @@ import {
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
 } from '@/lib/video-sources';
-import { AudioDiagnosticPanel } from '@/components/AudioDiagnosticPanel';
 
 interface EpisodePlayerProps {
   title: string;
@@ -86,7 +84,6 @@ export function EpisodePlayer({
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<any>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
-  const diagPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
@@ -203,13 +200,6 @@ export function EpisodePlayer({
   const activeScrubPointerIdRef = useRef<number | null>(null);
 
   const cleanupHls = useCallback(() => {
-    if (diagPollTimerRef.current !== null) {
-      clearInterval(diagPollTimerRef.current);
-      diagPollTimerRef.current = null;
-    }
-    if (typeof window !== 'undefined' && (window as any).__hls === hlsInstanceRef.current) {
-      (window as any).__hls = null;
-    }
     if (activeMasterBlobUrlRef.current) {
       try {
         URL.revokeObjectURL(activeMasterBlobUrlRef.current);
@@ -876,8 +866,6 @@ export function EpisodePlayer({
             : undefined;
         let finalMasterUrl = videoPlaylistUrl;
         let masterContent = '';
-        const sourceAudioPresent = Boolean(activeSourceRef.current?.audioUrl);
-        const resolvedAudioPresent = Boolean(audioPlaylistUrl);
 
         if (audioPlaylistUrl) {
           masterContent = buildHlsMasterPlaylistContent(
@@ -904,23 +892,6 @@ export function EpisodePlayer({
             blobBaseOrigin
           );
           activeMasterBlobUrlRef.current = finalMasterUrl;
-        }
-
-        const loadArgIsBlob = finalMasterUrl.startsWith('blob:');
-        const loadArgMatchesMaster = Boolean(audioPlaylistUrl ? loadArgIsBlob : !loadArgIsBlob);
-
-        if (typeof window !== 'undefined') {
-          (window as any).__hikariPhase0Audit = {
-            ...(window as any).__hikariPhase0Audit,
-            sourceAudioUrlPresent: sourceAudioPresent,
-            resolvedAudioUrlPresent: resolvedAudioPresent,
-            masterManifestStartsWithExtm3u: masterContent ? masterContent.startsWith('#EXTM3U') : false,
-            masterManifestContainsAudio: masterContent ? masterContent.includes('#EXT-X-MEDIA:TYPE=AUDIO') : false,
-            loadSourceArgumentType: typeof finalMasterUrl,
-            loadSourceArgumentIsBlob: loadArgIsBlob,
-            loadSourceArgumentMatchesGeneratedMaster: loadArgMatchesMaster,
-            audioTracksCount: 0,
-          };
         }
 
         if (Hls.isSupported()) {
@@ -1034,177 +1005,6 @@ export function EpisodePlayer({
           });
           hlsInstanceRef.current = hls;
 
-          const hlsInstanceId = `hls_${Math.random().toString(36).slice(2, 8)}`;
-          (hls as any).__instanceId = hlsInstanceId;
-          let loadSourceCallsCount = 0;
-          const loadSourceHistory: any[] = [];
-          const originalLoadSource = hls.loadSource.bind(hls);
-          hls.loadSource = (url: string) => {
-            loadSourceCallsCount++;
-            const isBlob = url.startsWith('blob:');
-            const audioPresent = Boolean(resolvedRuntime?.audioUrl);
-            const entry = {
-              instanceId: hlsInstanceId,
-              callIndex: loadSourceCallsCount,
-              arg: sanitizeUrlForConsole(url) ?? url,
-              isBlob,
-              audioUrlPresent: audioPresent,
-              matchesGeneratedMaster: audioPresent ? (isBlob && url === finalMasterUrl) : !isBlob,
-              timestamp: new Date().toISOString().split('T')[1].slice(0, 12),
-            };
-            loadSourceHistory.push(entry);
-            console.info(`[HIKARI-LOADSOURCE-PROVE]`, entry);
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.instanceId = hlsInstanceId;
-              (window as any).__hikariPhase0Audit.loadSourceCallsCount = loadSourceCallsCount;
-              (window as any).__hikariPhase0Audit.loadSourceHistory = loadSourceHistory;
-              (window as any).__hikariPhase0Audit.lastLoadSourceArg = sanitizeUrlForConsole(url);
-            }
-            originalLoadSource(url);
-          };
-
-          // Phase 0: Mandatory Manifest & Audio Audit Instrumentation
-          const rawMasterContent = audioPlaylistUrl
-            ? masterContent ||
-              buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl, blobBaseOrigin)
-            : videoPlaylistUrl;
-          const sanitizedMasterContent = rawMasterContent.replace(/([?&](token|sig|key|auth|secure)=)[^&]+/gi, '$1[scrubbed]');
-
-          if (typeof window !== 'undefined') {
-            (window as any).__hikariPhase0Audit = {
-              ...(window as any).__hikariPhase0Audit,
-              audioUrlPresent: Boolean(audioPlaylistUrl),
-              masterManifestGenerated: Boolean(audioPlaylistUrl && finalMasterUrl.startsWith('blob:')),
-              masterManifestHasAudioGroup: Boolean(sanitizedMasterContent.includes('#EXT-X-MEDIA') && sanitizedMasterContent.includes('AUDIO="audio"')),
-              loadSourceUsesBlob: finalMasterUrl.startsWith('blob:'),
-              audioTracksCount: hls.audioTracks?.length ?? 0,
-              audioTrackIndex: hls.audioTrack ?? -1,
-              audioPlaylistLoading: 0,
-              audioPlaylistLoaded: 0,
-              audioFragmentLoading: 0,
-              audioFragmentLoaded: 0,
-              masterContent: sanitizedMasterContent,
-              masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl),
-              events: [],
-            };
-          }
-
-          const pushAuditEvt = (category: string, message: string, data?: any) => {
-            const entry = { timestamp: new Date().toISOString().split('T')[1].slice(0, 12), category, message, data };
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit?.events) {
-              (window as any).__hikariPhase0Audit.events.push(entry);
-            }
-          };
-
-          if (audioPlaylistUrl) {
-            console.info('[HIKARI-PHASE0] Master Playlist Generated:', {
-              masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl),
-              masterContentSanitized: sanitizedMasterContent,
-            });
-            pushAuditEvt('master', 'Master Playlist Generated', { masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl) });
-          }
-
-          hls.on(Hls.Events.MANIFEST_LOADING, (_e: any, d: any) => {
-            const url = sanitizeUrlForConsole(d?.url);
-            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { instanceId: hlsInstanceId, url });
-            pushAuditEvt('manifest', `MANIFEST_LOADING [${hlsInstanceId}]: ${url}`, { instanceId: hlsInstanceId, url });
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.manifestLoadingInstanceId = hlsInstanceId;
-              (window as any).__hikariPhase0Audit.manifestLoadingUrl = url;
-              (window as any).__hikariPhase0Audit.sameInstanceLoadedBlob = hlsInstanceId === (window as any).__hikariPhase0Audit.instanceId && (d?.url?.startsWith('blob:') || finalMasterUrl.startsWith('blob:'));
-            }
-          });
-
-          hls.on(Hls.Events.MANIFEST_LOADED, (_e: any, d: any) => {
-            const net = d?.networkDetails;
-            const status = net?.status ?? 200;
-            const respUrl = sanitizeUrlForConsole(net?.responseURL || d?.url);
-            console.info('[HIKARI-PHASE0] MANIFEST_LOADED', { url: respUrl, status });
-            pushAuditEvt('manifest', `MANIFEST_LOADED: Status=${status}, URL=${respUrl}`, { status, responseURL: respUrl });
-          });
-
-          hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
-            const firstLevel = d?.levels?.[0];
-            const firstLevelAttrs = firstLevel?.attrs;
-            const audioTracks = hls.audioTracks;
-            const effectiveAudioTracksCount =
-              d?.audioTracks?.length || audioTracks?.length || 0;
-            const parsedInfo = {
-              levelsCount: d?.levels?.length,
-              eventAudioTracksCount: d?.audioTracks?.length ?? 0,
-              eventAudioTracks: (d?.audioTracks || []).map((t: any) => ({ name: t.name, groupId: t.groupId })),
-              levelAudioTracksCount: (hls.levels?.[0] as any)?.audioTracks?.length ?? 0,
-              sameInstance: hls === hlsInstanceRef.current,
-              parsedCount: ((window as any).__parsedCount = ((window as any).__parsedCount || 0) + 1),
-              manifestLoadingCount: ((window as any).__mlCount = ((window as any).__mlCount || 0) + 1),
-              audioGroupId: firstLevelAttrs?.AUDIO,
-              audioTracksCount: effectiveAudioTracksCount,
-              audioTrackIndex: hls.audioTrack,
-            };
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioTracksCount = effectiveAudioTracksCount;
-              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
-            }
-            console.info('[HIKARI-PHASE0] MANIFEST_PARSED', parsedInfo);
-            pushAuditEvt('manifest', `MANIFEST_PARSED: Levels=${d?.levels?.length}, AudioTracks=${effectiveAudioTracksCount}, ActiveTrack=${hls.audioTrack}`, parsedInfo);
-          });
-
-          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
-            const sourceTracks = hls.audioTracks?.length ? hls.audioTracks : (d?.audioTracks ?? []);
-            const tracks = sourceTracks.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId }));
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioTracksCount = tracks.length;
-              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
-            }
-            console.info('[HIKARI-PHASE0] AUDIO_TRACKS_UPDATED', { tracks });
-            pushAuditEvt('event', `AUDIO_TRACKS_UPDATED: Total=${tracks?.length}`, { tracks });
-          });
-
-          const audioTrackLoadingEvent = Hls.Events.AUDIO_TRACK_LOADING || 'audioTrackLoading';
-          const audioTrackLoadedEvent = Hls.Events.AUDIO_TRACK_LOADED || 'audioTrackLoaded';
-
-          hls.on(audioTrackLoadingEvent, (_e: any, d: any) => {
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioPlaylistLoading = ((window as any).__hikariPhase0Audit.audioPlaylistLoading || 0) + 1;
-            }
-            const url = sanitizeUrlForConsole(d?.url);
-            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADING', { id: d?.id, url });
-            pushAuditEvt('event', `AUDIO_TRACK_LOADING [ID=${d?.id}]: ${url}`);
-          });
-
-          hls.on(audioTrackLoadedEvent, (_e: any, d: any) => {
-            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioPlaylistLoaded = ((window as any).__hikariPhase0Audit.audioPlaylistLoaded || 0) + 1;
-              if (hls.audioTracks) {
-                (window as any).__hikariPhase0Audit.audioTracksCount = hls.audioTracks.length;
-              }
-              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
-            }
-            const net = d?.networkDetails;
-            const status = net?.status ?? 200;
-            const respUrl = sanitizeUrlForConsole(net?.responseURL || d?.url);
-            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADED', { id: d?.id, status, responseURL: respUrl });
-            pushAuditEvt('event', `AUDIO_TRACK_LOADED [ID=${d?.id}]: Status=${status}, URL=${respUrl}`, { status, responseURL: respUrl });
-          });
-
-          hls.on(Hls.Events.ERROR, (_e: any, d: any) => {
-            const net = d?.networkDetails;
-            const errInfo = {
-              type: d?.type,
-              details: d?.details,
-              fatal: d?.fatal,
-              url: sanitizeUrlForConsole(d?.url || d?.frag?.url),
-              status: net?.status ?? null,
-            };
-            console.warn('[HIKARI-PHASE0] ERROR', errInfo);
-            pushAuditEvt('error', `HLS ERROR [${d?.type}]: ${d?.details} (Fatal=${d?.fatal})`, errInfo);
-
-            if (d?.details?.toLowerCase().includes('audiotrack') || d?.details?.toLowerCase().includes('audio')) {
-              console.warn('[HIKARI-PHASE0] AUDIO_TRACK_ERROR', errInfo);
-              pushAuditEvt('error', `AUDIO_TRACK_ERROR: ${d?.details}`, errInfo);
-            }
-          });
-
           const selectAudioTrackIfNeeded = () => {
             if (!audioPlaylistUrl) return;
             const tracks = hls.audioTracks;
@@ -1252,205 +1052,6 @@ export function EpisodePlayer({
             if (cancelled) return;
             console.info(`[Hikari Player] Faixa de áudio HLS alternada com sucesso (id=${(data as any)?.id ?? (data as any)?.index}).`);
           });
-
-          // Expose hls instance on window.__hls for development debugging
-          if (typeof window !== 'undefined') {
-            (window as any).__hls = hls;
-          }
-
-          const sanitizeDiagUrl = (raw: string | undefined | null) => {
-            if (!raw) return '';
-            try {
-              const u = new URL(raw, 'http://localhost');
-              if (u.protocol === 'blob:') {
-                return `blob:${u.pathname}`;
-              }
-              if (u.protocol === 'data:') {
-                return 'data:[omitted]';
-              }
-              return `${u.origin}${u.pathname}? [sanitized]`;
-            } catch {
-              return raw.replace(/[?#].*$/, '? [sanitized]');
-            }
-          };
-
-          const probePayload = (payload: any, fType: string) => {
-            if (!payload) return 'No payload';
-            try {
-              const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
-              const total = bytes.byteLength || bytes.length;
-              const sample = bytes.subarray(0, Math.min(32, total));
-              const hex = Array.from(sample).map(b => b.toString(16).padStart(2, '0')).join(' ');
-              let cls = 'Unknown';
-              if (bytes[0] === 0x47) cls = 'MPEG-TS';
-              else if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) cls = 'ID3';
-              else if (bytes[0] === 0xFF && (bytes[1] & 0xF0) === 0xF0) cls = 'AAC ADTS';
-              else {
-                const txt = Array.from(bytes.subarray(0, Math.min(128, total))).map(b => String.fromCharCode(b)).join('');
-                const boxes = [];
-                if (txt.includes('ftyp')) boxes.push('ftyp');
-                if (txt.includes('styp')) boxes.push('styp');
-                if (txt.includes('moof')) boxes.push('moof');
-                if (txt.includes('moov')) boxes.push('moov');
-                if (txt.includes('mdat')) boxes.push('mdat');
-                if (boxes.length > 0) cls = `fMP4 (${boxes.join(', ')})`;
-              }
-              return `Type: ${fType}, Size: ${total} bytes, Class: ${cls}, Hex(32): [${hex}]`;
-            } catch (err) {
-              return `Probe error: ${err}`;
-            }
-          };
-
-          hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] MANIFEST_PARSED', {
-              levels: d?.levels?.length,
-              audioTracks: hls.audioTracks?.map((t: any, idx: number) => ({ index: idx, name: t.name, url: sanitizeDiagUrl(t.url), default: t.default })),
-              selectedAudioTrack: hls.audioTrack,
-              masterUrl: sanitizeDiagUrl(finalMasterUrl),
-              audioPlaylistUrl: sanitizeDiagUrl(audioPlaylistUrl),
-            });
-          });
-
-          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] AUDIO_TRACKS_UPDATED', {
-              tracks: hls.audioTracks?.map((t: any, idx: number) => ({ index: idx, name: t.name, url: sanitizeDiagUrl(t.url) })),
-            });
-          });
-
-          hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] AUDIO_TRACK_SWITCHED', {
-              id: d?.id,
-              index: d?.index,
-              selectedAudioTrack: hls.audioTrack,
-            });
-          });
-
-          hls.on(Hls.Events.LEVEL_LOADED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] LEVEL_LOADED', {
-              level: d?.level,
-              details: {
-                url: sanitizeDiagUrl(d?.details?.url),
-                totalduration: d?.details?.totalduration,
-                fragments: d?.details?.fragments?.length,
-                audioCodec: d?.details?.audioCodec,
-                videoCodec: d?.details?.videoCodec,
-              },
-            });
-          });
-
-          hls.on(Hls.Events.FRAG_LOADING, (_e: any, d: any) => {
-            if (cancelled) return;
-            if (d?.frag?.type === 'audio' && typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioFragmentLoading = ((window as any).__hikariPhase0Audit.audioFragmentLoading || 0) + 1;
-            }
-            const u = d?.frag?.url;
-            let hostPath = '';
-            try {
-              const parsed = new URL(u);
-              hostPath = `${parsed.host}${parsed.pathname}`;
-            } catch {
-              hostPath = u;
-            }
-            console.info('[HIKARI-AUDIO-DIAG] FRAG_LOADING', {
-              type: d?.frag?.type,
-              sn: d?.frag?.sn,
-              url: sanitizeDiagUrl(u),
-              hostPath,
-            });
-          });
-
-          hls.on(Hls.Events.FRAG_LOADED, (_e: any, d: any) => {
-            if (cancelled) return;
-            if (d?.frag?.type === 'audio' && typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
-              (window as any).__hikariPhase0Audit.audioFragmentLoaded = ((window as any).__hikariPhase0Audit.audioFragmentLoaded || 0) + 1;
-            }
-            const payload = d?.payload;
-            const probeStr = probePayload(payload, d?.frag?.type ?? 'unknown');
-            console.info('[HIKARI-AUDIO-DIAG] FRAG_LOADED', {
-              type: d?.frag?.type,
-              sn: d?.frag?.sn,
-              stats: d?.stats,
-              probe: probeStr,
-            });
-          });
-
-          hls.on(Hls.Events.FRAG_PARSING_INIT_SEGMENT, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] FRAG_PARSING_INIT_SEGMENT', {
-              tracks: d?.tracks,
-            });
-          });
-
-          hls.on(Hls.Events.FRAG_PARSING_USERDATA, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] FRAG_PARSING_USERDATA', {
-              samples: d?.samples?.length,
-            });
-          });
-
-          hls.on(Hls.Events.BUFFER_CREATED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] BUFFER_CREATED', {
-              tracks: d?.tracks,
-            });
-          });
-
-          hls.on(Hls.Events.BUFFER_APPENDING, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] BUFFER_APPENDING', {
-              type: d?.type,
-              byteLength: d?.data?.byteLength || d?.data?.length,
-            });
-          });
-
-          hls.on(Hls.Events.BUFFER_APPENDED, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.info('[HIKARI-AUDIO-DIAG] BUFFER_APPENDED', {
-              type: d?.type,
-            });
-          });
-
-          hls.on(Hls.Events.ERROR, (_e: any, d: any) => {
-            if (cancelled) return;
-            console.warn('[HIKARI-AUDIO-DIAG] ERROR', {
-              type: d?.type,
-              details: d?.details,
-              fatal: d?.fatal,
-              url: sanitizeDiagUrl(d?.url || d?.frag?.url),
-              reason: d?.reason,
-              error: d?.error?.message,
-            });
-          });
-
-          // State polling timer for 15s
-          let diagPollCount = 0;
-          diagPollTimerRef.current = setInterval(() => {
-            diagPollCount++;
-            if (diagPollCount > 15 || !videoRef.current) {
-              if (diagPollTimerRef.current) {
-                clearInterval(diagPollTimerRef.current);
-                diagPollTimerRef.current = null;
-              }
-              return;
-            }
-            const v = videoRef.current;
-            const decodedBytes = 'webkitAudioDecodedByteCount' in v ? (v as any).webkitAudioDecodedByteCount : 'not available';
-            console.info('[HIKARI-AUDIO-DIAG] [POLL]', {
-              elapsedSeconds: diagPollCount,
-              webkitAudioDecodedByteCount: decodedBytes,
-              muted: v.muted,
-              volume: v.volume,
-              defaultMuted: v.defaultMuted,
-              readyState: v.readyState,
-              currentTime: v.currentTime,
-              paused: v.paused,
-              error: v.error ? { code: v.error.code, message: v.error.message } : null,
-            });
-          }, 1000);
 
           if (isLatencywriterDirect) {
             hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
@@ -3188,14 +2789,6 @@ export function EpisodePlayer({
           {statusNotice}
         </p>
       )}
-
-      {/* Temporary Audio Diagnostic Panel for Mobile/Android */}
-      <AudioDiagnosticPanel
-        hlsInstanceRef={hlsInstanceRef}
-        videoRef={videoRef}
-        activeSource={activeSource}
-        resolvedRuntime={resolvedRuntime}
-      />
     </div>
   );
 }

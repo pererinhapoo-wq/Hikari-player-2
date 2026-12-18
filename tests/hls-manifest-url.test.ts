@@ -1,7 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { sanitizeUrlForDiag } from '@/lib/audio-diagnostic';
 import {
   buildHlsMasterPlaylistContent,
   resolvePlaylistUriForBlobMaster,
@@ -77,7 +74,7 @@ describe('Resolução de URLs do manifesto master HLS, sanitização de blob: e 
     expect(proxiedMaster).not.toContain(`${HIKARI_ORIGIN}${HIKARI_ORIGIN}`);
   });
 
-  it('6. sanitizeUrlForConsole, sanitizeUrlForDiag (video.currentSrc) e sanitizeDiagUrl não duplicam domínio em URLs blob:', () => {
+  it('6. sanitizeUrlForConsole não duplica domínio em URLs blob: e trata data:', () => {
     expect(sanitizeUrlForConsole(BLOB_MANIFEST_URL)).toBe(BLOB_MANIFEST_URL);
     expect(sanitizeUrlForConsole(BLOB_MANIFEST_URL)).not.toContain(
       `${HIKARI_ORIGIN}${HIKARI_ORIGIN}`
@@ -86,21 +83,6 @@ describe('Resolução de URLs do manifesto master HLS, sanitização de blob: e 
     expect(sanitizeUrlForConsole('data:application/vnd.apple.mpegurl;base64,AAAA')).toBe(
       'data:[omitted]'
     );
-
-    expect(sanitizeUrlForDiag(BLOB_MANIFEST_URL)).toBe(BLOB_MANIFEST_URL);
-    expect(sanitizeUrlForDiag(BLOB_CURRENT_SRC_URL)).toBe(BLOB_CURRENT_SRC_URL);
-    expect(sanitizeUrlForDiag(BLOB_CURRENT_SRC_URL)).not.toContain(
-      `${HIKARI_ORIGIN}${HIKARI_ORIGIN}`
-    );
-    expect(sanitizeUrlForDiag('data:application/vnd.apple.mpegurl;base64,AAAA')).toBe(
-      'data:[omitted]'
-    );
-
-    const playerSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
-      'utf8'
-    );
-    expect(playerSource).toMatch(/if\s*\(u\.protocol\s*===\s*'blob:'\)\s*\{\s*return\s*`blob:\$\{u\.pathname\}`;/);
   });
 
   it('7. CSP de produção permite blob: em connect-src para que HLS.js carregue o manifesto master blob:', () => {
