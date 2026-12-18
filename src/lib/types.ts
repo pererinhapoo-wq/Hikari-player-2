@@ -2,6 +2,7 @@ import type { ExplicitSourceKind, NormalizedVideoSource } from '@/lib/video-sour
 
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
+  proxyPlayUrl?: string;
 }
 
 export type PublicSafeSourceFields = Omit<
@@ -15,6 +16,7 @@ export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
   rawUrl?: never;
   resolvedUrl?: never;
   fallbackIframeUrl?: never;
+  proxyPlayUrl?: never;
 }
 
 export interface DirectPublicPlayableSource extends Omit<
@@ -23,6 +25,7 @@ export interface DirectPublicPlayableSource extends Omit<
 > {
   needsProxy: false;
   playUrl: string;
+  proxyPlayUrl?: string;
 }
 
 export type PublicPlayableSource =
@@ -34,6 +37,7 @@ export interface PlayableSource extends PublicSafeSourceFields {
   rawUrl?: string;
   resolvedUrl?: string;
   fallbackIframeUrl?: string;
+  proxyPlayUrl?: string;
 }
 
 export interface EpisodeDto {

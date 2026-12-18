@@ -1,5 +1,10 @@
 import type { PlayableSource } from '@/lib/types';
-import { isMaximaimgHost, validateHttpUrl } from '@/lib/video-sources';
+import {
+  isLatencywriterUplinkUrl,
+  isMaximaimgHost,
+  resolveLatencywriterAuthorizedUrl,
+  validateHttpUrl,
+} from '@/lib/video-sources';
 
 export type PlaybackStrategy = 'proxy' | 'direct' | 'iframe';
 
@@ -32,6 +37,7 @@ export type HlsErrorAction =
   | { action: 'recover_media' }
   | { action: 'retry_load'; attempt: number; delayMs: number }
   | { action: 'fallback_direct'; reason: string }
+  | { action: 'fallback_proxy'; reason: string }
   | { action: 'failover'; reason: string };
 
 export const MAX_HLS_NETWORK_RETRIES = 2;
@@ -187,6 +193,47 @@ export function canUseDirectMaximaimgFallback(
   }
 }
 
+export function canUseProxyFallback(
+  source:
+    | Pick<PlayableSource, 'provider' | 'kind' | 'playUrl' | 'proxyPlayUrl'>
+    | null
+    | undefined,
+  currentStrategy: PlaybackStrategy,
+  alreadyAttemptedProxy: boolean
+): boolean {
+  if (!source) return false;
+  if (source.provider !== 'latencywriter' || source.kind !== 'hls') {
+    return false;
+  }
+  if (currentStrategy !== 'direct' || alreadyAttemptedProxy) {
+    return false;
+  }
+  const candidate = source.proxyPlayUrl?.trim();
+  if (!candidate || candidate === source.playUrl) {
+    return false;
+  }
+  return (
+    candidate.startsWith('/api/proxy/stream?') ||
+    candidate.startsWith('https://') ||
+    candidate.startsWith('http://')
+  );
+}
+
+export function resolveLatencywriterDirectRequestUrl(
+  requestUrl: string,
+  masterBaseUrl: string,
+  fragBaseUrl?: string | null
+): string {
+  let nextUrl = requestUrl;
+  if (fragBaseUrl && isLatencywriterUplinkUrl(fragBaseUrl)) {
+    nextUrl = resolveLatencywriterAuthorizedUrl(nextUrl, fragBaseUrl);
+  }
+  if (masterBaseUrl && isLatencywriterUplinkUrl(masterBaseUrl)) {
+    nextUrl = resolveLatencywriterAuthorizedUrl(nextUrl, masterBaseUrl);
+  }
+  return nextUrl;
+}
+
 function shouldFallbackToDirectOnCategory(category: HlsErrorCategory): boolean {
   return (
     category === 'auth_forbidden' ||
@@ -197,9 +244,13 @@ function shouldFallbackToDirectOnCategory(category: HlsErrorCategory): boolean {
 }
 
 export function decideHlsErrorAction(params: {
-  source: Pick<PlayableSource, 'provider' | 'kind' | 'resolvedUrl' | 'playUrl'> | null | undefined;
+  source:
+    | Pick<PlayableSource, 'provider' | 'kind' | 'resolvedUrl' | 'playUrl' | 'proxyPlayUrl'>
+    | null
+    | undefined;
   strategy: PlaybackStrategy;
   alreadyAttemptedDirect: boolean;
+  alreadyAttemptedProxy?: boolean;
   networkRetriesUsed: number;
   mediaRecoveriesUsed: number;
   diagnostic: HlsDiagnosticInfo;
@@ -208,6 +259,7 @@ export function decideHlsErrorAction(params: {
     source,
     strategy,
     alreadyAttemptedDirect,
+    alreadyAttemptedProxy = false,
     networkRetriesUsed,
     mediaRecoveriesUsed,
     diagnostic,
@@ -222,13 +274,24 @@ export function decideHlsErrorAction(params: {
     strategy,
     alreadyAttemptedDirect
   );
+  const eligibleForProxyFallback = canUseProxyFallback(
+    source,
+    strategy,
+    alreadyAttemptedProxy
+  );
 
-  // Erros de autorização (403/401/451) no proxy Maximaimg não devem repetir startLoad():
-  // avançar imediatamente para uma única tentativa direta ou para o failover de slots.
+  // Erros de autorização (403/401/451) no proxy Maximaimg ou no acesso direto Latencywriter
+  // não devem repetir startLoad(): avançam imediatamente para a alternativa configurada ou failover.
   if (diagnostic.category === 'auth_forbidden') {
     if (eligibleForDirectFallback) {
       return {
         action: 'fallback_direct',
+        reason: diagnostic.userMessage,
+      };
+    }
+    if (eligibleForProxyFallback) {
+      return {
+        action: 'fallback_proxy',
         reason: diagnostic.userMessage,
       };
     }
@@ -246,6 +309,18 @@ export function decideHlsErrorAction(params: {
   ) {
     return {
       action: 'fallback_direct',
+      reason: diagnostic.userMessage,
+    };
+  }
+
+  if (
+    eligibleForProxyFallback &&
+    shouldFallbackToDirectOnCategory(diagnostic.category) &&
+    (diagnostic.details.toLowerCase().includes('manifest') ||
+      diagnostic.details.toLowerCase().includes('level'))
+  ) {
+    return {
+      action: 'fallback_proxy',
       reason: diagnostic.userMessage,
     };
   }
@@ -270,6 +345,13 @@ export function decideHlsErrorAction(params: {
     };
   }
 
+  if (eligibleForProxyFallback && shouldFallbackToDirectOnCategory(diagnostic.category)) {
+    return {
+      action: 'fallback_proxy',
+      reason: diagnostic.userMessage,
+    };
+  }
+
   return {
     action: 'failover',
     reason: diagnostic.userMessage,
@@ -287,9 +369,13 @@ export interface HlsTimerApi {
 }
 
 export interface CreateHlsRecoveryControllerOptions {
-  source: Pick<PlayableSource, 'provider' | 'kind' | 'resolvedUrl' | 'playUrl'> | null | undefined;
+  source:
+    | Pick<PlayableSource, 'provider' | 'kind' | 'resolvedUrl' | 'playUrl' | 'proxyPlayUrl'>
+    | null
+    | undefined;
   strategy: PlaybackStrategy;
   alreadyAttemptedDirect: boolean;
+  alreadyAttemptedProxy?: boolean;
   hls: HlsRecoveryTarget;
   onRetryScheduled?: (info: {
     attempt: number;
@@ -309,6 +395,7 @@ export interface CreateHlsRecoveryControllerOptions {
     diagnostic: HlsDiagnosticInfo;
   }) => void;
   onFallbackDirect: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
+  onFallbackProxy?: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
   onFailover: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
   timers?: HlsTimerApi;
 }
@@ -350,6 +437,7 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
       source: options.source,
       strategy: options.strategy,
       alreadyAttemptedDirect: options.alreadyAttemptedDirect,
+      alreadyAttemptedProxy: options.alreadyAttemptedProxy,
       networkRetriesUsed,
       mediaRecoveriesUsed,
       diagnostic,
@@ -398,6 +486,16 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
     if (decision.action === 'fallback_direct') {
       clearPendingTimer();
       options.onFallbackDirect(decision.reason, diagnostic);
+      return decision;
+    }
+
+    if (decision.action === 'fallback_proxy') {
+      clearPendingTimer();
+      if (options.onFallbackProxy) {
+        options.onFallbackProxy(decision.reason, diagnostic);
+      } else {
+        options.onFailover(decision.reason, diagnostic);
+      }
       return decision;
     }
 

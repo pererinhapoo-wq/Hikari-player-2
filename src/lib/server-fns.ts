@@ -333,19 +333,10 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
     const isMirrorSource = Boolean(
       src.isMirror || isDirectMediaUrl(src.resolvedUrl)
     );
-    const shouldProxy =
-      src.kind !== 'iframe' &&
-      !src.requiresServerResolve &&
-      !isMirrorSource &&
-      forceProxyBySlot[src.slot] !== false &&
-      src.needsProxy;
     let customRefererForProxy = src.customReferer ?? sourceRefererBySlot[src.slot] ?? null;
-    let customOriginForProxy = src.customOrigin ?? null;
-    let customUserAgentForProxy = src.customUserAgent ?? null;
-    if (shouldProxy && sourceRefererBySlot[src.slot] && !customRefererForProxy) {
-      customRefererForProxy = sourceRefererBySlot[src.slot];
-    }
-    if (shouldProxy && customRefererForProxy) {
+    const customOriginForProxy = src.customOrigin ?? null;
+    const customUserAgentForProxy = src.customUserAgent ?? null;
+    if (customRefererForProxy) {
       try {
         const defaultRef = resolveUpstreamReferer(new URL(src.resolvedUrl));
         if (customRefererForProxy === defaultRef && !src.customReferer) {
@@ -355,6 +346,17 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         // Ignora URL inválida ao resolver referer
       }
     }
+    const hasCustomProxyHeaders = Boolean(
+      customRefererForProxy || customOriginForProxy || customUserAgentForProxy
+    );
+    const shouldProxy =
+      src.kind !== 'iframe' &&
+      !src.requiresServerResolve &&
+      !isMirrorSource &&
+      (src.provider === 'latencywriter'
+        ? forceProxyBySlot[src.slot] === true ||
+          (forceProxyBySlot[src.slot] !== false && (src.needsProxy || hasCustomProxyHeaders))
+        : forceProxyBySlot[src.slot] !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'
         ? buildIframePlayUrl(src.resolvedUrl)
@@ -369,11 +371,27 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
               customUserAgentForProxy
             )
           : src.resolvedUrl;
+    const proxyPlayUrl =
+      !shouldProxy &&
+      src.provider === 'latencywriter' &&
+      src.kind === 'hls' &&
+      forceProxyBySlot[src.slot] !== false
+        ? resolveProxyPlayUrl(
+            src.resolvedUrl,
+            undefined,
+            undefined,
+            customRefererForProxy,
+            Boolean(src.isExpirable),
+            customOriginForProxy,
+            customUserAgentForProxy
+          )
+        : undefined;
     const internalSource: InternalPlayableSource = {
       ...src,
       isMirror: isMirrorSource,
       needsProxy: shouldProxy,
       playUrl,
+      ...(proxyPlayUrl ? { proxyPlayUrl } : {}),
     };
     return sanitizePlayableSourceForPublic(internalSource);
   });

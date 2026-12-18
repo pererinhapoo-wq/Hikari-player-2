@@ -17,8 +17,10 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   canUseDirectMaximaimgFallback,
+  canUseProxyFallback,
   classifyHlsError,
   createHlsRecoveryController,
+  resolveLatencywriterDirectRequestUrl,
   type PlaybackStrategy,
 } from '@/lib/hls-playback';
 import {
@@ -42,6 +44,7 @@ import {
   getIframeElementProps,
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
+  isLatencywriterUplinkUrl,
 } from '@/lib/video-sources';
 
 interface EpisodePlayerProps {
@@ -122,6 +125,7 @@ export function EpisodePlayer({
   } | null>(null);
 
   const attemptedDirectSlotsRef = useRef<Set<number>>(new Set());
+  const attemptedProxySlotsRef = useRef<Set<number>>(new Set());
   const iframeLoadTimerRef = useRef<number | null>(null);
 
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
@@ -844,6 +848,12 @@ export function EpisodePlayer({
         if (cancelled) return;
 
         if (Hls.isSupported()) {
+          const isLatencywriterDirect =
+            resolvedRuntime.strategy === 'direct' &&
+            (activeSourceRef.current?.provider === 'latencywriter' ||
+              isLatencywriterUplinkUrl(resolvedRuntime.url));
+          let latencywriterMasterBaseUrl = resolvedRuntime.url;
+
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
@@ -857,13 +867,50 @@ export function EpisodePlayer({
             fragLoadingTimeOut: 10000,
             manifestLoadingTimeOut: 8000,
             levelLoadingTimeOut: 8000,
+            ...(isLatencywriterDirect
+              ? {
+                  xhrSetup: (xhr, url, context) => {
+                    const fragBaseUrl =
+                      context && typeof context === 'object' && 'frag' in context
+                        ? (context as { frag?: { baseurl?: string } }).frag?.baseurl
+                        : undefined;
+                    const rewrittenUrl = resolveLatencywriterDirectRequestUrl(
+                      url,
+                      latencywriterMasterBaseUrl,
+                      fragBaseUrl
+                    );
+                    if (rewrittenUrl !== url) {
+                      context.url = rewrittenUrl;
+                      xhr.open('GET', rewrittenUrl, true);
+                    }
+                  },
+                }
+              : {}),
           });
           hlsInstanceRef.current = hls;
+
+          if (isLatencywriterDirect) {
+            hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
+              if (cancelled) return;
+              const responseUrl =
+                (data?.networkDetails as { responseURL?: string } | null)?.responseURL ||
+                data?.url;
+              if (responseUrl && isLatencywriterUplinkUrl(responseUrl)) {
+                latencywriterMasterBaseUrl = resolveLatencywriterDirectRequestUrl(
+                  responseUrl,
+                  resolvedRuntime.url
+                );
+              }
+            });
+          }
 
           const recoveryController = createHlsRecoveryController({
             source: activeSourceRef.current,
             strategy: resolvedRuntime.strategy,
             alreadyAttemptedDirect: attemptedDirectSlotsRef.current.has(
+              resolvedRuntime.slot
+            ),
+            alreadyAttemptedProxy: attemptedProxySlotsRef.current.has(
               resolvedRuntime.slot
             ),
             hls,
@@ -922,6 +969,34 @@ export function EpisodePlayer({
                 mode: 'hls',
                 url: source.resolvedUrl,
                 strategy: 'direct',
+              });
+            },
+            onFallbackProxy: (_reason, diagnostic) => {
+              const source = activeSourceRef.current;
+              if (!source || !source.proxyPlayUrl) {
+                triggerFailoverRef.current(resolvedRuntime.slot, diagnostic.userMessage);
+                return;
+              }
+              attemptedProxySlotsRef.current.add(resolvedRuntime.slot);
+              emitDiagnosticRef.current({
+                type: 'source_switch',
+                slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+                source,
+                strategy: 'proxy',
+                fromSlot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+                toSlot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+                switchReason: 'proxy_fallback',
+              });
+              console.warn(
+                `[Hikari Player] Reprodução direta HLS falhou (${diagnostic.category}, HTTP ${diagnostic.httpCode ?? 'N/A'}); tentando rota proxy alternativa (tentativa única).`
+              );
+              cleanupHls();
+              setStatusNotice('Tentando reprodução via proxy do servidor...');
+              setResolvedRuntime({
+                slot: resolvedRuntime.slot,
+                mode: 'hls',
+                url: source.proxyPlayUrl,
+                strategy: 'proxy',
               });
             },
             onFailover: (reason) => {
@@ -1669,6 +1744,7 @@ export function EpisodePlayer({
     if (!target) return;
     clearIframeLoadTimer();
     attemptedDirectSlotsRef.current.delete(target.slot);
+    attemptedProxySlotsRef.current.delete(target.slot);
     if (activeSource && activeSource.slot !== target.slot) {
       emitDiagnostic({
         type: 'source_switch',
@@ -1722,6 +1798,7 @@ export function EpisodePlayer({
   const retryPlayback = () => {
     clearIframeLoadTimer();
     attemptedDirectSlotsRef.current.clear();
+    attemptedProxySlotsRef.current.clear();
     playClickedAtRef.current = Date.now();
     sourceLoadStartedAtRef.current = Date.now();
     if (sources[0]) {
@@ -2163,6 +2240,39 @@ export function EpisodePlayer({
                     mode: 'hls',
                     url: activeSource.resolvedUrl,
                     strategy: 'direct',
+                  });
+                  return;
+                }
+                if (
+                  activeSource &&
+                  activeSource.proxyPlayUrl &&
+                  resolvedRuntime?.mode === 'hls' &&
+                  canUseProxyFallback(
+                    activeSource,
+                    resolvedRuntime.strategy,
+                    attemptedProxySlotsRef.current.has(activeSource.slot)
+                  )
+                ) {
+                  attemptedProxySlotsRef.current.add(activeSource.slot);
+                  emitDiagnostic({
+                    type: 'source_switch',
+                    slot: activeSource.slot,
+                    source: activeSource,
+                    strategy: 'proxy',
+                    fromSlot: activeSource.slot,
+                    toSlot: activeSource.slot,
+                    switchReason: 'proxy_fallback',
+                  });
+                  console.warn(
+                    `[Hikari Player] Reprodução HLS direta falhou no elemento de vídeo (slot=${activeSource.slot}); tentando rota proxy alternativa.`
+                  );
+                  cleanupHls();
+                  setStatusNotice('Tentando reprodução via proxy do servidor...');
+                  setResolvedRuntime({
+                    slot: activeSource.slot,
+                    mode: 'hls',
+                    url: activeSource.proxyPlayUrl,
+                    strategy: 'proxy',
                   });
                   return;
                 }

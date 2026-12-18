@@ -28,6 +28,7 @@ import {
   inspectGoogleVideoSourceUrl,
   inspectR2SourceUrl,
   isGoogleVideoUrl,
+  isLatencywriterUplinkHost,
   isR2StorageUrl,
   isVercelBlobUrl,
   MAX_VIDEO_SOURCE_URL_LENGTH,
@@ -575,6 +576,25 @@ export function classifySourceDiagnostic(
       verdict: 'direto_ok',
       verdictLabel: 'direto ok',
       verdictReason: 'Origem respondeu 2xx com Access-Control-Allow-Origin na requisição direta.',
+    };
+  }
+
+  const statusCode = withHeaders.status ?? noHeaders.status ?? null;
+  let targetHost = '';
+  try {
+    targetHost = new URL(targetOrigin).hostname;
+  } catch {
+    targetHost = '';
+  }
+  if (
+    targetHost &&
+    isLatencywriterUplinkHost(targetHost) &&
+    (statusCode === 401 || statusCode === 403)
+  ) {
+    return {
+      verdict: 'bloqueado',
+      verdictLabel: 'bloqueado',
+      verdictReason: `Origem latencywriter-uplink.com retornou HTTP ${statusCode} para o IP do servidor (URL assinada vinculada a i=/asn= do cliente); a reprodução direta no navegador é usada por padrão.`,
     };
   }
 

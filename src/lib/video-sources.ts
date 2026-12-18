@@ -350,6 +350,87 @@ export function isLatencywriterUplinkUrl(rawUrl: string): boolean {
   }
 }
 
+export function isLatencywriterAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
+  return (
+    (baseObj.protocol === 'http:' || baseObj.protocol === 'https:') &&
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    !resolved.username &&
+    !resolved.password &&
+    isLatencywriterUplinkHost(baseObj.hostname) &&
+    isLatencywriterUplinkHost(resolved.hostname)
+  );
+}
+
+function decodeRawQueryKey(rawKey: string): string {
+  const plusAsSpace = rawKey.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plusAsSpace);
+  } catch {
+    return rawKey;
+  }
+}
+
+export function propagateMissingQueryParamsExact(baseObj: URL, resolved: URL): string {
+  if (!baseObj.search || baseObj.search === '?') {
+    return resolved.toString();
+  }
+
+  if (!resolved.search || resolved.search === '?') {
+    resolved.search = baseObj.search;
+    return resolved.toString();
+  }
+
+  const existingLowerKeys = new Set<string>();
+  for (const existingKey of resolved.searchParams.keys()) {
+    existingLowerKeys.add(existingKey.toLowerCase());
+  }
+
+  const missingPairs: string[] = [];
+  for (const rawPair of baseObj.search.slice(1).split('&')) {
+    if (!rawPair) continue;
+    const eqIdx = rawPair.indexOf('=');
+    const rawKey = eqIdx === -1 ? rawPair : rawPair.slice(0, eqIdx);
+    const decodedKey = decodeRawQueryKey(rawKey);
+    if (!existingLowerKeys.has(decodedKey.toLowerCase())) {
+      missingPairs.push(rawPair);
+    }
+  }
+
+  if (missingPairs.length > 0) {
+    const cleanedExisting = resolved.search.slice(1).replace(/&+$/, '');
+    resolved.search = cleanedExisting
+      ? `?${cleanedExisting}&${missingPairs.join('&')}`
+      : `?${missingPairs.join('&')}`;
+  }
+
+  return resolved.toString();
+}
+
+export function resolveLatencywriterAuthorizedUrl(rawUri: string, baseUrl: string): string {
+  const trimmed = typeof rawUri === 'string' ? rawUri.trim() : '';
+  if (!trimmed || !baseUrl) return rawUri;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('data:') ||
+    lower.startsWith('skd:') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('javascript:')
+  ) {
+    return rawUri;
+  }
+  try {
+    const baseObj = new URL(baseUrl);
+    const resolved = new URL(trimmed, baseObj);
+    if (!isLatencywriterAuthorizedTarget(baseObj, resolved)) {
+      return resolved.toString();
+    }
+    return propagateMissingQueryParamsExact(baseObj, resolved);
+  } catch {
+    return rawUri;
+  }
+}
+
 export function isGoogleVideoHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
   return lower === 'googlevideo.com' || lower.endsWith('.googlevideo.com');
@@ -736,6 +817,15 @@ export function normalizeVideoSource(
       kind = normalizedExplicit ?? 'hls';
       needsProxy = false;
       requiresServerResolve = false;
+    } else if (isLatencywriterUplinkHost(host)) {
+      const hasCustomPipeHeaders = Boolean(
+        parsedInput.customReferer || parsedInput.customOrigin || parsedInput.customUserAgent
+      );
+      provider = 'latencywriter';
+      kind = normalizedExplicit ?? (kind === 'iframe' ? 'hls' : kind);
+      formatLabel = kind === 'hls' ? 'Latencywriter · HLS' : 'Latencywriter · Vídeo';
+      needsProxy = kind !== 'iframe' && hasCustomPipeHeaders;
+      requiresServerResolve = false;
     } else if (isMaximaimgHost(host)) {
       provider = 'maximaimg';
       formatLabel = kind === 'hls' ? 'Maximaimg · HLS' : 'Maximaimg · Vídeo';
@@ -896,6 +986,7 @@ export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
   rawUrl?: never;
   resolvedUrl?: never;
   fallbackIframeUrl?: never;
+  proxyPlayUrl?: never;
 }
 
 export interface DirectPublicPlayableSource extends Omit<
@@ -904,6 +995,7 @@ export interface DirectPublicPlayableSource extends Omit<
 > {
   needsProxy: false;
   playUrl: string;
+  proxyPlayUrl?: string;
 }
 
 export type PublicPlayableSource =
@@ -912,6 +1004,7 @@ export type PublicPlayableSource =
 
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
+  proxyPlayUrl?: string;
 }
 
 export function sanitizePlayableSourceForPublic(
@@ -945,5 +1038,6 @@ export function sanitizePlayableSourceForPublic(
     resolvedUrl: source.resolvedUrl ?? '',
     fallbackIframeUrl: source.fallbackIframeUrl ?? '',
     playUrl: source.playUrl,
+    ...(source.proxyPlayUrl ? { proxyPlayUrl: source.proxyPlayUrl } : {}),
   };
 }

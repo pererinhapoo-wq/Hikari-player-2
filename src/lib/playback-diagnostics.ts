@@ -42,7 +42,7 @@ export type PlaybackDiagnosticEventType =
   | 'fatal_playback_failure'
   | 'playback_completed';
 
-export type PlaybackSwitchReason = 'manual' | 'failover' | 'direct_fallback' | 'mux_embed';
+export type PlaybackSwitchReason = 'manual' | 'failover' | 'direct_fallback' | 'proxy_fallback' | 'mux_embed';
 
 export type HlsResourceType = 'manifest' | 'segment';
 
@@ -140,6 +140,7 @@ const VALID_SWITCH_REASONS = new Set<PlaybackSwitchReason>([
   'manual',
   'failover',
   'direct_fallback',
+  'proxy_fallback',
   'mux_embed',
 ]);
 

@@ -1,11 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { classifyHlsError, decideHlsErrorAction } from '@/lib/hls-playback';
+import type { PlayerEpisode } from '@/lib/db';
+import {
+  canUseProxyFallback,
+  classifyHlsError,
+  createHlsRecoveryController,
+  decideHlsErrorAction,
+  resolveLatencywriterDirectRequestUrl,
+} from '@/lib/hls-playback';
 import {
   buildSignedProxyPath,
   rewriteM3u8Playlist,
   verifyProxySignature,
 } from '@/lib/proxy-signing';
-import { resolveProxyPlayUrl } from '@/lib/server-fns';
+import { buildPublicEpisodeResult, resolveProxyPlayUrl } from '@/lib/server-fns';
+import { diagnoseVideoSource } from '@/lib/source-diagnostics';
 import { isTrustedMediaHost } from '@/lib/ssrf';
 import {
   clearLearnedRefererCache,
@@ -21,6 +29,7 @@ import {
   isLatencywriterUplinkHost,
   isLatencywriterUplinkUrl,
   normalizeVideoSource,
+  resolveLatencywriterAuthorizedUrl,
 } from '@/lib/video-sources';
 import {
   createWorkerProxySignature,
@@ -90,16 +99,25 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
     expect(isTrustedMediaHost('latencywriter-uplink.com.evil.com')).toBe(false);
   });
 
-  it('2. classifica corretamente caminho /engine/hls2/ e index-v1.m3u8 como HLS com proxy e marcadores expirables', () => {
+  it('2. classifica corretamente caminho /engine/hls2/ e index-v1.m3u8 como Latencywriter HLS direto-primeiro com fallback proxy assinado', () => {
     expect(detectSourceKind(LW_MASTER_URL)).toBe('hls');
     expect(detectSourceKind(`https://${LW_HOST_1}/engine/hls2/01/04512/stream?${LW_SIGNED_QUERY}`)).toBe('hls');
     expect(hasExpirableHlsTokens(LW_MASTER_URL)).toBe(true);
 
     const normalized = normalizeVideoSource(LW_MASTER_URL, 1);
     expect(normalized).not.toBeNull();
+    expect(normalized?.provider).toBe('latencywriter');
     expect(normalized?.kind).toBe('hls');
-    expect(normalized?.needsProxy).toBe(true);
+    expect(normalized?.needsProxy).toBe(false);
     expect(normalized?.isExpirable).toBe(true);
+
+    // Com cabeçalhos customizados via pipe, força proxy porque XHR direto não pode setar Referer/Origin/UA
+    const withPipeHeaders = normalizeVideoSource(
+      `${LW_MASTER_URL}|Referer=https://player.example.com/`,
+      1
+    );
+    expect(withPipeHeaders?.provider).toBe('latencywriter');
+    expect(withPipeHeaders?.needsProxy).toBe(true);
 
     const signedPath = buildSignedProxyPath(LW_MASTER_URL);
     const signedUrl = new URL(`http://localhost${signedPath}`);
@@ -359,25 +377,30 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
     }
 
     // Classificação no player exibe exatamente "Fonte indisponível por restrição de acesso."
-    const source = toPlayable(LW_MASTER_URL, 1);
+    // Em proxy (ou após fallback proxy já tentado), 401/403 faz failover sem loop
+    const source: PlayableSource = {
+      ...toPlayable(LW_MASTER_URL, 1),
+      proxyPlayUrl: signedMaster,
+    };
     for (const httpCode of [401, 403] as const) {
       const diag = classifyHlsError({
         type: 'networkError',
         details: 'fragLoadError',
         httpCode,
-        url: source.playUrl,
+        url: signedMaster,
       });
       expect(diag.category).toBe('auth_forbidden');
       expect(diag.userMessage).toBe('Fonte indisponível por restrição de acesso.');
-      const decision = decideHlsErrorAction({
+      const decisionAfterProxy = decideHlsErrorAction({
         source,
         strategy: 'proxy',
         alreadyAttemptedDirect: false,
+        alreadyAttemptedProxy: true,
         networkRetriesUsed: 0,
         mediaRecoveriesUsed: 0,
         diagnostic: diag,
       });
-      expect(decision.action).toBe('failover');
+      expect(decisionAfterProxy.action).toBe('failover');
     }
   });
 
@@ -650,5 +673,205 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
     expect(targets[1].hostname).toBe('external.example.com');
     expect(targets[1].searchParams.has('verify')).toBe(false);
     expect(targets[1].searchParams.has('token')).toBe(false);
+  });
+
+  it('13. modo direto no navegador para latencywriter-uplink.com + fallback para proxy assinado + respeito ao force_proxy e ALTO-03', () => {
+    const baseEpisode: PlayerEpisode = {
+      id: 'ep_lw_01',
+      anime_name: 'Anime Teste',
+      episode_number: '01',
+      opening_start_seconds: null,
+      opening_end_seconds: null,
+      title: 'Episódio 01',
+      poster_url: 'https://images.example.test/poster.jpg',
+      video_url: LW_MASTER_URL,
+      video_url_2: null,
+      video_url_3: null,
+      video_url_4: null,
+      video_url_5: null,
+      source_kind: null,
+      source_kind_2: null,
+      source_kind_3: null,
+      source_kind_4: null,
+      source_kind_5: null,
+      force_proxy: null,
+      force_proxy_2: null,
+      force_proxy_3: null,
+      force_proxy_4: null,
+      force_proxy_5: null,
+      is_mirror: false,
+      is_mirror_2: false,
+      is_mirror_3: false,
+      is_mirror_4: false,
+      is_mirror_5: false,
+      source_referer: null,
+      source_referer_2: null,
+      source_referer_3: null,
+      source_referer_4: null,
+      source_referer_5: null,
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+
+    // 13a. Padrão: reprodução direta no navegador (ip/asn do usuário) + proxyPlayUrl alternativo assinado
+    const directRes = buildPublicEpisodeResult(baseEpisode);
+    expect(directRes.status).toBe('ok');
+    if (directRes.status !== 'ok') return;
+    const directSrc = directRes.episode.sources[0];
+    expect(directSrc.provider).toBe('latencywriter');
+    expect(directSrc.needsProxy).toBe(false);
+    expect(directSrc.playUrl).toBe(LW_MASTER_URL);
+    expect(directSrc.proxyPlayUrl).toMatch(/^\/api\/proxy\/stream\?/);
+    const parsedFallback = new URL(`http://localhost${directSrc.proxyPlayUrl}`);
+    expect(parsedFallback.searchParams.get('url')).toBe(LW_MASTER_URL);
+    expect(
+      verifyProxySignature(
+        parsedFallback.searchParams.get('url') ?? '',
+        parsedFallback.searchParams.get('exp'),
+        parsedFallback.searchParams.get('sig')
+      )
+    ).toBe(true);
+
+    // 13b. force_proxy=true força modo proxy e aplica sanitização estrita ALTO-03
+    const forcedProxyRes = buildPublicEpisodeResult({
+      ...baseEpisode,
+      force_proxy: true,
+    });
+    expect(forcedProxyRes.status).toBe('ok');
+    if (forcedProxyRes.status !== 'ok') return;
+    const forcedSrc = forcedProxyRes.episode.sources[0];
+    expect(forcedSrc.needsProxy).toBe(true);
+    expect(forcedSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+    expect('rawUrl' in forcedSrc).toBe(false);
+    expect('resolvedUrl' in forcedSrc).toBe(false);
+    expect('fallbackIframeUrl' in forcedSrc).toBe(false);
+    expect('proxyPlayUrl' in forcedSrc).toBe(false);
+
+    // 13c. source_referer customizado também força modo proxy e mantém ALTO-03
+    const refererProxyRes = buildPublicEpisodeResult({
+      ...baseEpisode,
+      source_referer: 'https://player-origin.example.com/',
+    });
+    expect(refererProxyRes.status).toBe('ok');
+    if (refererProxyRes.status !== 'ok') return;
+    const refSrc = refererProxyRes.episode.sources[0];
+    expect(refSrc.needsProxy).toBe(true);
+    expect('rawUrl' in refSrc).toBe(false);
+    expect('resolvedUrl' in refSrc).toBe(false);
+  });
+
+  it('14. preserva query assinada no modo direto HLS.js (xhrSetup), acompanha redirect entre nós e isola domínios externos', () => {
+    const redirectedNodeUrl = `https://${LW_HOST_2}/engine/hls2/01/04512/abcdef/1080/index-v1-a1.m3u8?q=1080p`;
+    const segmentWithoutQuery = `https://${LW_HOST_2}/engine/hls2/01/04512/abcdef/1080/seg-0001.ts`;
+    const segmentWithPart = `https://${LW_HOST_2}/engine/hls2/01/04512/abcdef/1080/seg-0002.ts?part=2&t=OverrideDest`;
+    const externalKeyUrl = 'https://keys.external-attacker.com/enc.key';
+    const spoofedHostUrl = 'https://latencywriter-uplink.com.evil.com/engine/hls2/seg.ts';
+
+    const redirectedResolved = resolveLatencywriterAuthorizedUrl(redirectedNodeUrl, LW_MASTER_URL);
+    const seg1Resolved = resolveLatencywriterDirectRequestUrl(
+      segmentWithoutQuery,
+      LW_MASTER_URL,
+      redirectedResolved
+    );
+    const seg1Url = new URL(seg1Resolved);
+    for (const [k, v] of EXPECTED_LW_PARAMS) {
+      expect(seg1Url.searchParams.get(k)).toBe(v);
+    }
+
+    const seg2Url = new URL(
+      resolveLatencywriterDirectRequestUrl(segmentWithPart, LW_MASTER_URL, redirectedResolved)
+    );
+    expect(seg2Url.searchParams.get('part')).toBe('2');
+    expect(seg2Url.searchParams.get('t')).toBe('OverrideDest');
+    expect(seg2Url.searchParams.get('asn')).toBe('26599');
+    expect(seg2Url.searchParams.get('i')).toBe('198.51.100.77');
+
+    // Nunca vaza assinatura para domínios externos ou falsificados
+    const extResolved = new URL(
+      resolveLatencywriterDirectRequestUrl(externalKeyUrl, LW_MASTER_URL, redirectedResolved)
+    );
+    const spoofResolved = new URL(
+      resolveLatencywriterDirectRequestUrl(spoofedHostUrl, LW_MASTER_URL, redirectedResolved)
+    );
+    for (const [k] of EXPECTED_LW_PARAMS) {
+      expect(extResolved.searchParams.has(k)).toBe(false);
+      expect(spoofResolved.searchParams.has(k)).toBe(false);
+    }
+  });
+
+  it('15. controlador HLS executa fallback único direto -> proxy em erro de CORS/403 no Latencywriter sem entrar em loop', () => {
+    const src: PlayableSource = {
+      ...toPlayable(LW_MASTER_URL, 1),
+      proxyPlayUrl: buildSignedProxyPath(LW_MASTER_URL),
+    };
+
+    expect(canUseProxyFallback(src, 'direct', false)).toBe(true);
+    expect(canUseProxyFallback(src, 'direct', true)).toBe(false);
+    expect(canUseProxyFallback(src, 'proxy', false)).toBe(false);
+
+    // Erro de CORS / rede no manifesto em modo direto vai direto para fallback_proxy
+    const onFallbackProxy = vi.fn();
+    const onFailover = vi.fn();
+    const directController = createHlsRecoveryController({
+      source: src,
+      strategy: 'direct',
+      alreadyAttemptedDirect: false,
+      alreadyAttemptedProxy: false,
+      hls: { startLoad: vi.fn(), recoverMediaError: vi.fn() },
+      onFallbackDirect: vi.fn(),
+      onFallbackProxy,
+      onFailover,
+    });
+
+    const firstAction = directController.handleFatalError({
+      type: 'networkError',
+      details: 'manifestLoadError',
+      httpCode: 0,
+      url: src.playUrl,
+    });
+    expect(firstAction?.action).toBe('fallback_proxy');
+    expect(onFallbackProxy).toHaveBeenCalledTimes(1);
+    expect(onFailover).not.toHaveBeenCalled();
+
+    // Em seguida, se o fallback proxy retornar 403, faz failover imediato (sem loop de volta para direto)
+    const onFallbackProxy2 = vi.fn();
+    const onFailover2 = vi.fn();
+    const proxyController = createHlsRecoveryController({
+      source: src,
+      strategy: 'proxy',
+      alreadyAttemptedDirect: false,
+      alreadyAttemptedProxy: true,
+      hls: { startLoad: vi.fn(), recoverMediaError: vi.fn() },
+      onFallbackDirect: vi.fn(),
+      onFallbackProxy: onFallbackProxy2,
+      onFailover: onFailover2,
+    });
+
+    const secondAction = proxyController.handleFatalError({
+      type: 'networkError',
+      details: 'manifestLoadError',
+      httpCode: 403,
+      url: src.proxyPlayUrl,
+    });
+    expect(secondAction?.action).toBe('failover');
+    expect(onFallbackProxy2).not.toHaveBeenCalled();
+    expect(onFailover2).toHaveBeenCalledTimes(1);
+  });
+
+  it('16. diagnóstico administrativo informa restrição por i=/asn= quando o IP do servidor recebe 403 do latencywriter-uplink.com', async () => {
+    const report = await diagnoseVideoSource(
+      { slot: 1, url: LW_MASTER_URL },
+      {
+        fetchWithRedirects: async (url) => ({
+          finalUrl: url,
+          response: new Response('Forbidden', { status: 403 }),
+        }),
+      }
+    );
+    expect(report.verdict).toBe('bloqueado');
+    expect(report.withHeaders.status).toBe(403);
+    expect(report.verdictReason).toContain('i=/asn=');
+    expect(report.verdictReason).not.toContain('abc123Token');
+    expect(report.verdictReason).not.toContain('Sig_Plus');
   });
 });

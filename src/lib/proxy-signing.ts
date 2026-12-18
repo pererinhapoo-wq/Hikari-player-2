@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import {
   hasExpirableHlsTokens,
   isGoogleVideoUrl,
+  isLatencywriterAuthorizedTarget,
   isLatencywriterUplinkHost,
   isLatencywriterUplinkUrl,
   isR2StorageUrl,
+  propagateMissingQueryParamsExact,
 } from '@/lib/video-sources';
 
 let ephemeralDevSecret: string | null = null;
@@ -401,62 +403,6 @@ function isAniStreamAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
     normalizeAniStreamHostname(baseObj.hostname) === ANISTREAM_HOST &&
     normalizeAniStreamHostname(resolved.hostname) === ANISTREAM_HOST
   );
-}
-
-function isLatencywriterAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
-  return (
-    baseObj.protocol === resolved.protocol &&
-    baseObj.port === resolved.port &&
-    !resolved.username &&
-    !resolved.password &&
-    isLatencywriterUplinkHost(baseObj.hostname) &&
-    isLatencywriterUplinkHost(resolved.hostname)
-  );
-}
-
-function decodeRawQueryKey(rawKey: string): string {
-  const plusAsSpace = rawKey.replace(/\+/g, ' ');
-  try {
-    return decodeURIComponent(plusAsSpace);
-  } catch {
-    return rawKey;
-  }
-}
-
-function propagateMissingQueryParamsExact(baseObj: URL, resolved: URL): string {
-  if (!baseObj.search || baseObj.search === '?') {
-    return resolved.toString();
-  }
-
-  if (!resolved.search || resolved.search === '?') {
-    resolved.search = baseObj.search;
-    return resolved.toString();
-  }
-
-  const existingLowerKeys = new Set<string>();
-  for (const existingKey of resolved.searchParams.keys()) {
-    existingLowerKeys.add(existingKey.toLowerCase());
-  }
-
-  const missingPairs: string[] = [];
-  for (const rawPair of baseObj.search.slice(1).split('&')) {
-    if (!rawPair) continue;
-    const eqIdx = rawPair.indexOf('=');
-    const rawKey = eqIdx === -1 ? rawPair : rawPair.slice(0, eqIdx);
-    const decodedKey = decodeRawQueryKey(rawKey);
-    if (!existingLowerKeys.has(decodedKey.toLowerCase())) {
-      missingPairs.push(rawPair);
-    }
-  }
-
-  if (missingPairs.length > 0) {
-    const cleanedExisting = resolved.search.slice(1).replace(/&+$/, '');
-    resolved.search = cleanedExisting
-      ? `?${cleanedExisting}&${missingPairs.join('&')}`
-      : `?${missingPairs.join('&')}`;
-  }
-
-  return resolved.toString();
 }
 
 function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
