@@ -299,14 +299,16 @@ export function AudioDiagnosticPanel({
       url: sanitizeUrlForDiag(t.url),
     })) || [];
 
+    const phase0Audit = typeof window !== 'undefined' ? (window as any).__hikariPhase0Audit : null;
     const reportObj = {
       title: 'HIKARI PLAYER — AUDITORIA DEFINITIVA DO MANIFESTO E HLS',
       timestamp: new Date().toISOString(),
       '1_browser': navInfo,
       '2_mediaElement': mediaInfo,
-      '3_masterManifestContent': manifestTextContentRef.current || 'Não capturado',
+      '3_masterManifestContent': phase0Audit?.masterContent || manifestTextContentRef.current || 'Não capturado',
+      '3b_masterPlaylistUrl': phase0Audit?.masterPlaylistUrl || 'Não capturado',
       '4_audioTracksDetected': audioTracksList,
-      '5_hlsEventsChronological': capturedEventsRef.current,
+      '5_hlsEventsChronological': phase0Audit?.events?.length > 0 ? phase0Audit.events : capturedEventsRef.current,
       '6_fragmentHexInspections': fragInspectionsRef.current,
       '7_pollSnapshots': pollSnapshotsRef.current,
     };

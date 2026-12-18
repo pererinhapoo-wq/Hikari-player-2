@@ -985,81 +985,104 @@ export function EpisodePlayer({
           hlsInstanceRef.current = hls;
 
           // Phase 0: Mandatory Manifest & Audio Audit Instrumentation
+          const rawMasterContent = audioPlaylistUrl
+            ? buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl)
+            : videoPlaylistUrl;
+          const sanitizedMasterContent = rawMasterContent.replace(/([?&](token|sig|key|auth|secure)=)[^&]+/gi, '$1[scrubbed]');
+          
+          if (typeof window !== 'undefined') {
+            (window as any).__hikariPhase0Audit = {
+              masterContent: sanitizedMasterContent,
+              masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
+              events: [],
+            };
+          }
+
+          const pushAuditEvt = (category: string, message: string, data?: any) => {
+            const entry = { timestamp: new Date().toISOString().split('T')[1].slice(0, 12), category, message, data };
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit?.events) {
+              (window as any).__hikariPhase0Audit.events.push(entry);
+            }
+          };
+
           if (audioPlaylistUrl) {
-            const rawMasterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
-            const sanitizedMasterContent = rawMasterContent.replace(/([?&](token|sig|key|auth|secure)=)[^&]+/gi, '$1[scrubbed]');
             console.info('[HIKARI-PHASE0] Master Playlist Generated:', {
               masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
               masterContentSanitized: sanitizedMasterContent,
             });
+            pushAuditEvt('master', 'Master Playlist Generated', { masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl) });
           }
 
           hls.on(Hls.Events.MANIFEST_LOADING, (_e: any, d: any) => {
-            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { url: sanitizeUrlForConsole(d?.url) });
+            const url = sanitizeUrlForConsole(d?.url);
+            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { url });
+            pushAuditEvt('manifest', `MANIFEST_LOADING: ${url}`);
           });
 
           hls.on(Hls.Events.MANIFEST_LOADED, (_e: any, d: any) => {
             const net = d?.networkDetails;
-            console.info('[HIKARI-PHASE0] MANIFEST_LOADED', {
-              url: sanitizeUrlForConsole(d?.url),
-              status: net?.status ?? 200,
-              responseURL: sanitizeUrlForConsole(net?.responseURL || d?.url),
-              textSample: d?.text ? d.text.slice(0, 400) : 'N/A',
-            });
+            const status = net?.status ?? 200;
+            const respUrl = sanitizeUrlForConsole(net?.responseURL || d?.url);
+            console.info('[HIKARI-PHASE0] MANIFEST_LOADED', { url: respUrl, status });
+            pushAuditEvt('manifest', `MANIFEST_LOADED: Status=${status}, URL=${respUrl}`, { status, responseURL: respUrl });
           });
 
           hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
-            const firstLevelAttrs = d?.levels?.[0]?.attrs;
-            console.info('[HIKARI-PHASE0] MANIFEST_PARSED', {
+            const firstLevel = d?.levels?.[0];
+            const firstLevelAttrs = firstLevel?.attrs;
+            const audioCodec = firstLevel?.audioCodec;
+            const audioTracks = hls.audioTracks;
+            const parsedInfo = {
               levelsCount: d?.levels?.length,
               firstLevelAttrs,
+              audioCodec,
               audioGroupId: firstLevelAttrs?.AUDIO,
-              audioTracksCount: hls.audioTracks?.length ?? 0,
+              audioTracksCount: audioTracks?.length ?? 0,
               audioTrackIndex: hls.audioTrack,
-              audioTracks: hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
-            });
+              audioTracks: audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
+            };
+            console.info('[HIKARI-PHASE0] MANIFEST_PARSED', parsedInfo);
+            pushAuditEvt('manifest', `MANIFEST_PARSED: Levels=${d?.levels?.length}, AudioTracks=${audioTracks?.length ?? 0}, ActiveTrack=${hls.audioTrack}`, parsedInfo);
           });
 
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
-            console.info('[HIKARI-PHASE0] AUDIO_TRACKS_UPDATED', {
-              tracks: hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
-            });
+            const tracks = hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId }));
+            console.info('[HIKARI-PHASE0] AUDIO_TRACKS_UPDATED', { tracks });
+            pushAuditEvt('event', `AUDIO_TRACKS_UPDATED: Total=${tracks?.length}`, { tracks });
           });
 
           const audioTrackLoadingEvent = Hls.Events.AUDIO_TRACK_LOADING || 'audioTrackLoading';
           const audioTrackLoadedEvent = Hls.Events.AUDIO_TRACK_LOADED || 'audioTrackLoaded';
-          const audioTrackLoadErrorEvent = 'audioTrackLoadError';
 
           hls.on(audioTrackLoadingEvent, (_e: any, d: any) => {
-            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADING', { id: d?.id, url: sanitizeUrlForConsole(d?.url) });
+            const url = sanitizeUrlForConsole(d?.url);
+            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADING', { id: d?.id, url });
+            pushAuditEvt('event', `AUDIO_TRACK_LOADING [ID=${d?.id}]: ${url}`);
           });
 
           hls.on(audioTrackLoadedEvent, (_e: any, d: any) => {
             const net = d?.networkDetails;
-            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADED', {
-              id: d?.id,
-              status: net?.status ?? 200,
-              responseURL: sanitizeUrlForConsole(net?.responseURL || d?.url),
-            });
+            const status = net?.status ?? 200;
+            const respUrl = sanitizeUrlForConsole(net?.responseURL || d?.url);
+            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADED', { id: d?.id, status, responseURL: respUrl });
+            pushAuditEvt('event', `AUDIO_TRACK_LOADED [ID=${d?.id}]: Status=${status}, URL=${respUrl}`, { status, responseURL: respUrl });
           });
 
           hls.on(Hls.Events.ERROR, (_e: any, d: any) => {
             const net = d?.networkDetails;
-            console.warn('[HIKARI-PHASE0] ERROR', {
+            const errInfo = {
               type: d?.type,
               details: d?.details,
               fatal: d?.fatal,
               url: sanitizeUrlForConsole(d?.url || d?.frag?.url),
               status: net?.status ?? null,
-            });
+            };
+            console.warn('[HIKARI-PHASE0] ERROR', errInfo);
+            pushAuditEvt('error', `HLS ERROR [${d?.type}]: ${d?.details} (Fatal=${d?.fatal})`, errInfo);
+
             if (d?.details?.toLowerCase().includes('audiotrack') || d?.details?.toLowerCase().includes('audio')) {
-              console.warn('[HIKARI-PHASE0] AUDIO_TRACK_ERROR', {
-                details: d?.details,
-                type: d?.type,
-                fatal: d?.fatal,
-                status: net?.status ?? null,
-                url: sanitizeUrlForConsole(d?.url || d?.frag?.url),
-              });
+              console.warn('[HIKARI-PHASE0] AUDIO_TRACK_ERROR', errInfo);
+              pushAuditEvt('error', `AUDIO_TRACK_ERROR: ${d?.details}`, errInfo);
             }
           });
 
