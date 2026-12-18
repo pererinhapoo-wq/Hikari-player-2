@@ -3145,7 +3145,7 @@ export function EpisodePlayer({
                       <div
                         role="menu"
                         aria-label="Configurações"
-                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-2xl min-w-[150px] sm:min-w-[170px] z-40 space-y-0.5 text-xs"
+                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-2xl min-w-[150px] sm:min-w-[170px] max-h-[220px] sm:max-h-[250px] overflow-y-auto z-40 space-y-0.5 text-xs"
                       >
                         {settingsSubmenu === 'main' && (
                           <div className="space-y-0.5">
@@ -3184,7 +3184,7 @@ export function EpisodePlayer({
                             <button
                               type="button"
                               onClick={() => setSettingsSubmenu('main')}
-                              className="w-full text-left px-2 py-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1.5"
+                              className="w-full text-left px-2 py-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1"
                             >
                               <ChevronLeft className="w-3.5 h-3.5" />
                               <span>Qualidade</span>
@@ -3200,7 +3200,7 @@ export function EpisodePlayer({
                                     selectQuality(entry.quality);
                                     setSettingsSubmenu('main');
                                   }}
-                                  className={`w-full text-left px-2.5 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                  className={`w-full text-left px-2.5 py-1 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
                                     isSelected
                                       ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
                                       : 'text-slate-300 hover:bg-white/10 hover:text-white'
@@ -3215,11 +3215,11 @@ export function EpisodePlayer({
                         )}
 
                         {settingsSubmenu === 'speed' && (
-                          <div className="space-y-0.5 max-h-[220px] overflow-y-auto">
+                          <div className="space-y-0.5">
                             <button
                               type="button"
                               onClick={() => setSettingsSubmenu('main')}
-                              className="w-full text-left px-2 py-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1.5 sticky top-0 bg-[#11151E] z-10"
+                              className="w-full text-left px-2 py-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1 sticky top-0 bg-[#11151E] z-10"
                             >
                               <ChevronLeft className="w-3.5 h-3.5" />
                               <span>Velocidade</span>
@@ -3235,7 +3235,7 @@ export function EpisodePlayer({
                                     changePlaybackRate(rate);
                                     setSettingsSubmenu('main');
                                   }}
-                                  className={`w-full text-left px-2.5 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                  className={`w-full text-left px-2.5 py-1 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
                                     isSelected
                                       ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
                                       : 'text-slate-300 hover:bg-white/10 hover:text-white'
