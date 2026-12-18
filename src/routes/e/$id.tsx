@@ -9,12 +9,23 @@ function hasRemoteControlSource(loaderData: unknown): boolean {
   if (!loaderData || typeof loaderData !== 'object') return false;
   const candidate = loaderData as {
     status?: string;
-    episode?: { sources?: Array<{ provider?: string }> };
+    episode?: {
+      sources?: Array<{ provider?: string }>;
+      qualities?: Array<{ source?: { provider?: string } }>;
+    };
   };
-  if (candidate.status !== 'ok' || !Array.isArray(candidate.episode?.sources)) {
+  if (candidate.status !== 'ok') {
     return false;
   }
-  return candidate.episode.sources.some((src) => src?.provider === 'remote_control');
+  const hasInSources =
+    Array.isArray(candidate.episode?.sources) &&
+    candidate.episode.sources.some((src) => src?.provider === 'remote_control');
+  const hasInQualities =
+    Array.isArray(candidate.episode?.qualities) &&
+    candidate.episode.qualities.some(
+      (entry) => entry?.source?.provider === 'remote_control'
+    );
+  return hasInSources || hasInQualities;
 }
 
 export const Route = createFileRoute('/e/$id')({
@@ -121,6 +132,7 @@ function PublicEpisodePage() {
           title={episode.title}
           posterUrl={episode.poster_url}
           sources={episode.sources}
+          qualities={episode.qualities}
           openingStartSeconds={episode.opening_start_seconds}
           openingEndSeconds={episode.opening_end_seconds}
         />

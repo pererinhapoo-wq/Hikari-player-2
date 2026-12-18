@@ -109,14 +109,21 @@ import type {
 import { resolveThumbnailSourceForAdmin } from '@/lib/thumbnails';
 import type { ThumbnailSourcePlan } from '@/lib/thumbnail-utils';
 import {
+  extractFilledQualityUrls,
+  type PublicQualitySource,
+} from '@/lib/video-qualities';
+import {
   buildIframePlayUrl,
   collectEpisodeSources,
   type ExplicitSourceKind,
   hasExpirableHlsTokens,
+  isBlockedBlobUrl,
   isDirectMediaUrl,
   isGoogleVideoUrl,
   isLatencywriterUplinkUrl,
   isR2StorageUrl,
+  normalizeVideoSource,
+  type NormalizedVideoSource,
   sanitizePlayableSourceForPublic,
 } from '@/lib/video-sources';
 import { startGumletImport, getGumletAssetStatus } from '@/lib/gumlet';
@@ -328,12 +335,15 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
     5: episode.source_referer_5 ?? null,
   };
 
-  const normalizedSources = collectEpisodeSources(episode);
-  const sources: PublicPlayableSource[] = normalizedSources.map((src) => {
+  const buildSinglePublicPlayableSource = (
+    src: NormalizedVideoSource,
+    forceProxyFlag: boolean | null,
+    slotReferer: string | null
+  ): PublicPlayableSource => {
     const isMirrorSource = Boolean(
       src.isMirror || isDirectMediaUrl(src.resolvedUrl)
     );
-    let customRefererForProxy = src.customReferer ?? sourceRefererBySlot[src.slot] ?? null;
+    let customRefererForProxy = src.customReferer ?? slotReferer ?? null;
     const customOriginForProxy = src.customOrigin ?? null;
     const customUserAgentForProxy = src.customUserAgent ?? null;
     if (customRefererForProxy) {
@@ -359,7 +369,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
           ? Boolean(hasCustomProxyHeaders)
           : src.provider === 'remote_control'
             ? Boolean(hasCustomProxyHeaders)
-            : forceProxyBySlot[src.slot] !== false && src.needsProxy);
+            : forceProxyFlag !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'
         ? buildIframePlayUrl(src.resolvedUrl)
@@ -378,7 +388,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       !shouldProxy &&
       src.provider === 'latencywriter' &&
       src.kind === 'hls' &&
-      forceProxyBySlot[src.slot] !== false
+      forceProxyFlag !== false
         ? resolveProxyPlayUrl(
             src.resolvedUrl,
             undefined,
@@ -425,7 +435,50 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       ...(audioProxyPlayUrl ? { audioProxyPlayUrl } : {}),
     };
     return sanitizePlayableSourceForPublic(internalSource);
-  });
+  };
+
+  const normalizedSources = collectEpisodeSources(episode);
+  const sources: PublicPlayableSource[] = normalizedSources.map((src) =>
+    buildSinglePublicPlayableSource(
+      src,
+      forceProxyBySlot[src.slot],
+      sourceRefererBySlot[src.slot] ?? null
+    )
+  );
+
+  const filledQualities = extractFilledQualityUrls(episode);
+  const qualities: PublicQualitySource[] = [];
+  for (const entry of filledQualities) {
+    if (isBlockedBlobUrl(entry.url)) continue;
+    const normalized = normalizeVideoSource(entry.url, 1, null, null);
+    if (!normalized) continue;
+    const qualitySlotReferer = (() => {
+      if (normalized.customReferer) return normalized.customReferer;
+      const fallbackRef = episode.source_referer ?? null;
+      if (!fallbackRef) return null;
+      if (!episode.video_url?.trim()) return fallbackRef;
+      try {
+        return new URL(normalized.resolvedUrl).hostname ===
+          new URL(episode.video_url).hostname
+          ? fallbackRef
+          : null;
+      } catch {
+        return null;
+      }
+    })();
+    qualities.push({
+      quality: entry.quality,
+      label: entry.label,
+      source: buildSinglePublicPlayableSource(
+        normalized,
+        episode.force_proxy,
+        qualitySlotReferer
+      ),
+    });
+  }
+
+  const effectiveSources =
+    sources.length > 0 ? sources : qualities.length > 0 ? [qualities[0].source] : [];
 
   const cleanAnimeName = sanitizeAnimeName(episode.anime_name);
   const cleanEpisodeNumber = sanitizeEpisodeNumber(episode.episode_number);
@@ -449,7 +502,8 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       poster_url: resolvePlayerPosterUrl(episode.poster_url),
       opening_start_seconds: episode.opening_start_seconds,
       opening_end_seconds: episode.opening_end_seconds,
-      sources,
+      sources: effectiveSources,
+      qualities,
     },
   };
 }

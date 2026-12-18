@@ -54,6 +54,14 @@ import {
   type BufferedSegmentPercent,
 } from '@/lib/buffer-indicator';
 import {
+  computeRestoredPlaybackTime,
+  getSelectableQualities,
+  resolveInitialQualityKey,
+  shouldShowQualitySelector,
+  type PublicQualitySource,
+  type VideoQualityKey,
+} from '@/lib/video-qualities';
+import {
   buildIframeSrcWithFreshTime,
   getIframeElementProps,
   getNextFallbackSourceIndex,
@@ -65,6 +73,7 @@ interface EpisodePlayerProps {
   title: string;
   posterUrl: string;
   sources: PlayableSource[];
+  qualities?: PublicQualitySource[];
   openingStartSeconds?: number | null;
   openingEndSeconds?: number | null;
 }
@@ -85,6 +94,7 @@ export function EpisodePlayer({
   title,
   posterUrl,
   sources,
+  qualities = [],
   openingStartSeconds = null,
   openingEndSeconds = null,
 }: EpisodePlayerProps) {
@@ -174,6 +184,20 @@ export function EpisodePlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+
+  const selectableQualities = useMemo(
+    () => getSelectableQualities(qualities),
+    [qualities]
+  );
+  const showQualitySelector = shouldShowQualitySelector(selectableQualities);
+  const [selectedQuality, setSelectedQuality] = useState<VideoQualityKey | null>(() =>
+    resolveInitialQualityKey(qualities, sources[0] ?? null)
+  );
+  const pendingQualityRestoreRef = useRef<{
+    time: number;
+    wasPlaying: boolean;
+  } | null>(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -190,12 +214,19 @@ export function EpisodePlayer({
 
   const safeActiveIndex =
     activeIndex >= 0 && activeIndex < sources.length ? activeIndex : 0;
-  const activeSource = sources[safeActiveIndex] ?? null;
+  const selectedQualityEntry = useMemo(() => {
+    if (!showQualitySelector || !selectedQuality) return null;
+    return selectableQualities.find((entry) => entry.quality === selectedQuality) ?? null;
+  }, [showQualitySelector, selectedQuality, selectableQualities]);
+  const selectedQualitySource: PlayableSource | null = selectedQualityEntry?.source ?? null;
+  const activeSource = selectedQualitySource ?? sources[safeActiveIndex] ?? null;
   const activeSourceRef = useRef(activeSource);
   activeSourceRef.current = activeSource;
-  const runtimeSource = resolvedRuntime
-    ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)
-    : activeSource;
+  const runtimeSource = selectedQualitySource
+    ? selectedQualitySource
+    : resolvedRuntime
+      ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)
+      : activeSource;
   const videoReferrerPolicyProps = {
     referrerPolicy:
       runtimeSource?.provider === 'remote_control' ? 'no-referrer' : undefined,
@@ -206,6 +237,9 @@ export function EpisodePlayer({
 
   const speedMenuOpenRef = useRef(speedMenuOpen);
   speedMenuOpenRef.current = speedMenuOpen;
+
+  const qualityMenuOpenRef = useRef(qualityMenuOpen);
+  qualityMenuOpenRef.current = qualityMenuOpen;
 
   const isSeekingRef = useRef(isSeeking);
   isSeekingRef.current = isSeeking;
@@ -586,6 +620,7 @@ export function EpisodePlayer({
             videoRef.current &&
             !videoRef.current.paused &&
             !speedMenuOpenRef.current &&
+            !qualityMenuOpenRef.current &&
             !isSeekingRef.current &&
             !isAdjustingVolumeRef.current &&
             !isHoveringControlsRef.current
@@ -613,6 +648,7 @@ export function EpisodePlayer({
     if (
       !isPlaying ||
       speedMenuOpen ||
+      qualityMenuOpen ||
       isSeeking ||
       isAdjustingVolume ||
       isHoveringControls
@@ -628,6 +664,7 @@ export function EpisodePlayer({
     resolvedRuntime?.mode,
     isPlaying,
     speedMenuOpen,
+    qualityMenuOpen,
     isSeeking,
     isAdjustingVolume,
     isHoveringControls,
@@ -649,20 +686,23 @@ export function EpisodePlayer({
     };
   }, [isAdjustingVolume]);
 
-  // Close speed menu when clicking outside
+  // Close speed and quality menus when clicking outside
   useEffect(() => {
-    if (!speedMenuOpen) return;
+    if (!speedMenuOpen && !qualityMenuOpen) return;
     const handleClickOutside = (e: MouseEvent | TouchEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest('[data-speed-control]')) {
         setSpeedMenuOpen(false);
+      }
+      if (!target?.closest('[data-quality-control]')) {
+        setQualityMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', handleClickOutside);
     return () => {
       document.removeEventListener('pointerdown', handleClickOutside);
     };
-  }, [speedMenuOpen]);
+  }, [speedMenuOpen, qualityMenuOpen]);
 
   const triggerFailover = useCallback(
     (failedSlot: number, reason: string, errorKind: 'iframe' | 'media' = 'media') => {
@@ -752,10 +792,12 @@ export function EpisodePlayer({
     setFatalError(null);
     setFatalErrorKind(null);
     setIsLoadingSource(true);
-    setCurrentTime(0);
+    if (!pendingQualityRestoreRef.current) {
+      setCurrentTime(0);
+      setIsPlaying(false);
+    }
     setDuration(0);
     setBufferedSegments([]);
-    setIsPlaying(false);
 
     async function prepareActiveSource(source: PlayableSource) {
       const isBlobDirect =
@@ -776,6 +818,7 @@ export function EpisodePlayer({
       }
 
       if (source.kind === 'iframe') {
+        pendingQualityRestoreRef.current = null;
         clearIframeLoadTimer();
         if (!cancelled) {
           const freshUrl = buildIframeSrcWithFreshTime(source.playUrl);
@@ -948,7 +991,9 @@ export function EpisodePlayer({
         video.load();
       }
       setIsLoadingSource(false);
-      void startPlayback();
+      if (!pendingQualityRestoreRef.current) {
+        void startPlayback();
+      }
       return () => {
         video.pause();
       };
@@ -1026,6 +1071,10 @@ export function EpisodePlayer({
             : null;
           segmentTelemetryRef.current = segmentTelemetry;
 
+          const pendingStartTime =
+            pendingQualityRestoreRef.current && pendingQualityRestoreRef.current.time > 0
+              ? pendingQualityRestoreRef.current.time
+              : -1;
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
@@ -1036,6 +1085,7 @@ export function EpisodePlayer({
             maxBufferHole: 0.5,
             maxFragLookUpTolerance: 0.4,
             startFragPrefetch: true,
+            ...(pendingStartTime > 0 ? { startPosition: pendingStartTime } : {}),
             ...(isAniStreamSource
               ? ANISTREAM_HLS_LOAD_POLICIES
               : {
@@ -1367,7 +1417,11 @@ export function EpisodePlayer({
             if (resolvedRuntime.strategy === 'direct') {
               setStatusNotice(null);
             }
-            void startPlayback();
+            if (!pendingQualityRestoreRef.current) {
+              void startPlayback();
+            } else if (!pendingQualityRestoreRef.current.wasPlaying) {
+              el.pause();
+            }
           });
 
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -1589,7 +1643,9 @@ export function EpisodePlayer({
           el.src = finalMasterUrl;
           el.load();
           setIsLoadingSource(false);
-          void startPlayback();
+          if (!pendingQualityRestoreRef.current) {
+            void startPlayback();
+          }
           return;
         }
 
@@ -1790,6 +1846,50 @@ export function EpisodePlayer({
     [reportActivity]
   );
 
+  const selectQuality = useCallback(
+    (quality: VideoQualityKey) => {
+      const targetEntry = selectableQualities.find((entry) => entry.quality === quality);
+      if (!targetEntry) return;
+      setQualityMenuOpen(false);
+      if (selectedQuality === quality) {
+        reportActivity();
+        return;
+      }
+      const videoEl = videoRef.current;
+      const savedTime =
+        videoEl && Number.isFinite(videoEl.currentTime)
+          ? videoEl.currentTime
+          : currentTime;
+      const savedWasPlaying = videoEl ? !videoEl.paused : isPlaying;
+      pendingQualityRestoreRef.current = {
+        time: Math.max(0, savedTime),
+        wasPlaying: savedWasPlaying,
+      };
+      clearIframeLoadTimer();
+      attemptedDirectSlotsRef.current.delete(targetEntry.source.slot);
+      attemptedProxySlotsRef.current.delete(targetEntry.source.slot);
+      setStatusNotice(null);
+      setFatalError(null);
+      setFatalErrorKind(null);
+      setIframeLoaded(false);
+      setIframeReloadKey((prev) => prev + 1);
+      setSelectedQuality(quality);
+      if (!hasStarted) {
+        setHasStarted(true);
+      }
+      reportActivity();
+    },
+    [
+      selectableQualities,
+      selectedQuality,
+      currentTime,
+      isPlaying,
+      clearIframeLoadTimer,
+      hasStarted,
+      reportActivity,
+    ]
+  );
+
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current;
     const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
@@ -1969,6 +2069,9 @@ export function EpisodePlayer({
       if (speedMenuOpenRef.current) {
         setSpeedMenuOpen(false);
       }
+      if (qualityMenuOpenRef.current) {
+        setQualityMenuOpen(false);
+      }
 
       const container = containerRef.current;
       if (!container) return;
@@ -2112,9 +2215,10 @@ export function EpisodePlayer({
         return;
       }
 
-      if (e.key === 'Escape' && speedMenuOpenRef.current) {
+      if (e.key === 'Escape' && (speedMenuOpenRef.current || qualityMenuOpenRef.current)) {
         e.preventDefault();
         setSpeedMenuOpen(false);
+        setQualityMenuOpen(false);
         reportActivity();
         return;
       }
@@ -2196,6 +2300,9 @@ export function EpisodePlayer({
     }
     setFatalError(null);
     setFatalErrorKind(null);
+    pendingQualityRestoreRef.current = null;
+    setSelectedQuality(null);
+    setQualityMenuOpen(false);
     setIframeLoaded(false);
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(index);
@@ -2251,7 +2358,7 @@ export function EpisodePlayer({
   const displayedTime = scrubTime ?? currentTime;
 
   const isControlsOverlayVisible =
-    controlsVisible || speedMenuOpen || isSeeking || isAdjustingVolume;
+    controlsVisible || speedMenuOpen || qualityMenuOpen || isSeeking || isAdjustingVolume;
 
   const showSkipOpening = isOpeningSkipVisible({
     currentTime,
@@ -2639,6 +2746,28 @@ export function EpisodePlayer({
                 setDuration(Number.isFinite(v.duration) ? v.duration : 0);
                 syncBufferedSegments(v);
                 emitRemoteControlVideoDiagnostic('loadedmetadata', e.currentTarget);
+                if (pendingQualityRestoreRef.current) {
+                  const pending = pendingQualityRestoreRef.current;
+                  pendingQualityRestoreRef.current = null;
+                  const targetTime = computeRestoredPlaybackTime(pending.time, v.duration);
+                  if (targetTime > 0) {
+                    try {
+                      v.currentTime = targetTime;
+                      setCurrentTime(targetTime);
+                    } catch {
+                      // Ignore seek errors on unseekable media
+                    }
+                  }
+                  v.playbackRate = playbackRateRef.current;
+                  if (pending.wasPlaying) {
+                    void v.play().catch(() => {
+                      setControlsVisible(true);
+                    });
+                  } else {
+                    v.pause();
+                    setIsPlaying(false);
+                  }
+                }
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -2995,12 +3124,63 @@ export function EpisodePlayer({
                   </div>
                 </div>
 
-                {/* Right controls: Speed + Fullscreen */}
+                {/* Right controls: Quality (when >= 2) + Speed + Fullscreen */}
                 <div className="flex items-center gap-1 relative shrink-0">
+                  {showQualitySelector && (
+                    <div className="relative" data-quality-control>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSpeedMenuOpen(false);
+                          setQualityMenuOpen((prev) => !prev);
+                        }}
+                        aria-label="Qualidade de vídeo"
+                        aria-expanded={qualityMenuOpen}
+                        className={`px-1.5 sm:px-2 h-7 sm:h-8 rounded-lg text-[11px] sm:text-xs font-mono tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center ${
+                          qualityMenuOpen
+                            ? 'bg-[#a855f7]/30 text-white border border-[#a855f7]/60'
+                            : 'text-slate-200 hover:text-white hover:bg-white/10 border border-transparent'
+                        }`}
+                      >
+                        {selectedQualityEntry?.label ?? 'Qualidade'}
+                      </button>
+
+                      {qualityMenuOpen && (
+                        <div
+                          role="menu"
+                          aria-label="Opções de qualidade"
+                          className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-lg p-1 shadow-2xl min-w-[68px] sm:min-w-[76px] max-h-[140px] sm:max-h-[160px] overflow-y-auto z-40 space-y-0.5"
+                        >
+                          {selectableQualities.map((entry) => {
+                            const isSelected = selectedQuality === entry.quality;
+                            return (
+                              <button
+                                key={entry.quality}
+                                type="button"
+                                role="menuitem"
+                                onClick={() => selectQuality(entry.quality)}
+                                className={`w-full text-center px-1.5 py-1 rounded-md text-[11px] sm:text-xs font-mono tabular-nums transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                }`}
+                              >
+                                {entry.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="relative" data-speed-control>
                     <button
                       type="button"
-                      onClick={() => setSpeedMenuOpen((prev) => !prev)}
+                      onClick={() => {
+                        setQualityMenuOpen(false);
+                        setSpeedMenuOpen((prev) => !prev);
+                      }}
                       aria-label="Velocidade de reprodução"
                       aria-expanded={speedMenuOpen}
                       className={`px-1.5 sm:px-2 h-7 sm:h-8 rounded-lg text-[11px] sm:text-xs font-mono tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center ${

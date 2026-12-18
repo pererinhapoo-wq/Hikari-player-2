@@ -198,6 +198,9 @@ interface SinglePlayerFormState {
   opening_end: string;
   poster_url: string;
   video_url: string;
+  video_url_480p: string;
+  video_url_720p: string;
+  video_url_1080p: string;
   audio_url: string;
   source_kind: ExplicitSourceKind | '';
   source_referer: string;
@@ -212,6 +215,9 @@ const EMPTY_FORM: SinglePlayerFormState = {
   opening_end: '',
   poster_url: '',
   video_url: '',
+  video_url_480p: '',
+  video_url_720p: '',
+  video_url_1080p: '',
   audio_url: '',
   source_kind: '',
   source_referer: '',
@@ -1629,6 +1635,9 @@ function AdminPage() {
       opening_end: formatOpeningTimestamp(ep.opening_end_seconds),
       poster_url: ep.poster_url,
       video_url: ep.video_url,
+      video_url_480p: ep.video_url_480p ?? '',
+      video_url_720p: ep.video_url_720p ?? '',
+      video_url_1080p: ep.video_url_1080p ?? '',
       audio_url: ep.audio_url ?? '',
       source_kind: ep.source_kind ?? '',
       source_referer: ep.source_referer ?? '',
@@ -1842,6 +1851,9 @@ function AdminPage() {
           opening_end: formatOpeningTimestamp(editingEpisode.opening_end_seconds),
           poster_url: editingEpisode.poster_url,
           video_url: editingEpisode.video_url,
+          video_url_480p: editingEpisode.video_url_480p ?? '',
+          video_url_720p: editingEpisode.video_url_720p ?? '',
+          video_url_1080p: editingEpisode.video_url_1080p ?? '',
           audio_url: editingEpisode.audio_url ?? '',
           source_kind: editingEpisode.source_kind ?? '',
           source_referer: editingEpisode.source_referer ?? '',
@@ -1990,10 +2002,25 @@ function AdminPage() {
     e.preventDefault();
     setFormError(null);
 
+    const qualityEntries: Array<{ label: string; value: string }> = [
+      { label: '480p', value: form.video_url_480p.trim() },
+      { label: '720p', value: form.video_url_720p.trim() },
+      { label: '1080p', value: form.video_url_1080p.trim() },
+    ];
+    for (const q of qualityEntries) {
+      if (!q.value) continue;
+      const qCheck = validateVideoSourceUrl(q.value, MAX_VIDEO_SOURCE_URL_LENGTH);
+      if (!qCheck.valid) {
+        setFormError(`Qualidade ${q.label} inválida: ${qCheck.error}`);
+        return;
+      }
+    }
+    const hasQualityUrl = qualityEntries.some((q) => q.value.length > 0);
+
     const trimmedPrimaryUrl = form.video_url.trim() || form.audio_url.trim();
     if (!trimmedPrimaryUrl) {
-      if (!(editingId && editingHasFallbackSources)) {
-        setFormError('Informe a URL da fonte de vídeo ou áudio.');
+      if (!hasQualityUrl && !(editingId && editingHasFallbackSources)) {
+        setFormError('Informe a URL da fonte de vídeo, áudio ou ao menos uma qualidade.');
         return;
       }
     } else if (primarySourceInfo && !primarySourceInfo.check.valid) {
@@ -3620,7 +3647,12 @@ function AdminPage() {
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                         <input
                           type="url"
-                          required={!editingHasFallbackSources}
+                          required={
+                            !editingHasFallbackSources &&
+                            !form.video_url_480p.trim() &&
+                            !form.video_url_720p.trim() &&
+                            !form.video_url_1080p.trim()
+                          }
                           value={form.video_url}
                           onChange={(e) => {
                             setForm({ ...form, video_url: e.target.value });
@@ -3669,6 +3701,83 @@ function AdminPage() {
                           placeholder="https://.../index-a1.m3u8"
                           className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
                         />
+                      </div>
+
+                      <div className="mt-3 pt-3 border-t border-white/10 space-y-2">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-300">
+                            Qualidades de vídeo{' '}
+                            <span className="text-slate-500 font-normal">(opcional)</span>
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            O seletor aparece no player quando 2 ou mais qualidades estiverem preenchidas
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2">
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="admin-video-url-480p"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              480p
+                            </label>
+                            <input
+                              id="admin-video-url-480p"
+                              type="url"
+                              value={form.video_url_480p}
+                              onChange={(e) =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  video_url_480p: e.target.value,
+                                }))
+                              }
+                              placeholder="https://... (480p)"
+                              className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="admin-video-url-720p"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              720p
+                            </label>
+                            <input
+                              id="admin-video-url-720p"
+                              type="url"
+                              value={form.video_url_720p}
+                              onChange={(e) =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  video_url_720p: e.target.value,
+                                }))
+                              }
+                              placeholder="https://... (720p)"
+                              className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="admin-video-url-1080p"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              1080p
+                            </label>
+                            <input
+                              id="admin-video-url-1080p"
+                              type="url"
+                              value={form.video_url_1080p}
+                              onChange={(e) =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  video_url_1080p: e.target.value,
+                                }))
+                              }
+                              placeholder="https://... (1080p)"
+                              className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
+                            />
+                          </div>
+                        </div>
                       </div>
                       {primarySourceInfo && !primarySourceInfo.check.valid && (
                         <p className="text-xs text-rose-400" role="alert">

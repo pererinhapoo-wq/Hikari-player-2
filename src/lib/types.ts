@@ -1,4 +1,5 @@
 import type { ExplicitSourceKind, NormalizedVideoSource } from '@/lib/video-sources';
+import type { PublicQualitySource } from '@/lib/video-qualities';
 
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
@@ -64,6 +65,9 @@ export interface EpisodeDto {
   video_url_3: string | null;
   video_url_4: string | null;
   video_url_5: string | null;
+  video_url_480p?: string | null;
+  video_url_720p?: string | null;
+  video_url_1080p?: string | null;
   audio_url: string | null;
   audio_url_2: string | null;
   audio_url_3: string | null;
@@ -121,6 +125,9 @@ export interface EpisodeFormPayload {
   video_url_3?: string | null;
   video_url_4?: string | null;
   video_url_5?: string | null;
+  video_url_480p?: string | null;
+  video_url_720p?: string | null;
+  video_url_1080p?: string | null;
   audio_url?: string | null;
   audio_url_2?: string | null;
   audio_url_3?: string | null;
@@ -152,6 +159,7 @@ export type PublicEpisodeResult =
         opening_start_seconds: number | null;
         opening_end_seconds: number | null;
         sources: PublicPlayableSource[];
+        qualities?: PublicQualitySource[];
       };
     }
   | { status: 'not_found' }

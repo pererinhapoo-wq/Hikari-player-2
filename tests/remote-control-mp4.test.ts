@@ -206,7 +206,7 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     );
 
     expect(playerSource).toContain(
-      'const runtimeSource = resolvedRuntime\n    ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)\n    : activeSource;'
+      'const runtimeSource = selectedQualitySource\n    ? selectedQualitySource\n    : resolvedRuntime\n      ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)\n      : activeSource;'
     );
     expect(playerSource).toContain(
       "const videoReferrerPolicyProps = {\n    referrerPolicy:\n      runtimeSource?.provider === 'remote_control' ? 'no-referrer' : undefined,\n  } as Record<'referrerPolicy', 'no-referrer' | undefined>;"

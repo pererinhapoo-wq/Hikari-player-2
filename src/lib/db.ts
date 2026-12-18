@@ -41,6 +41,9 @@ export interface PlayerEpisode {
   video_url_3: string | null;
   video_url_4: string | null;
   video_url_5: string | null;
+  video_url_480p?: string | null;
+  video_url_720p?: string | null;
+  video_url_1080p?: string | null;
   audio_url: string | null;
   audio_url_2: string | null;
   audio_url_3: string | null;
@@ -82,6 +85,9 @@ export interface EpisodeWriteInput {
   video_url_3?: string | null;
   video_url_4?: string | null;
   video_url_5?: string | null;
+  video_url_480p?: string | null;
+  video_url_720p?: string | null;
+  video_url_1080p?: string | null;
   audio_url?: string | null;
   audio_url_2?: string | null;
   audio_url_3?: string | null;
@@ -197,11 +203,50 @@ export function sanitizeEpisodeInput(
     sanitizedOptional[key] = check.normalizedUrl;
   }
 
+  const qualitySlots: Array<
+    ['video_url_480p' | 'video_url_720p' | 'video_url_1080p', string]
+  > = [
+    ['video_url_480p', 'Qualidade 480p'],
+    ['video_url_720p', 'Qualidade 720p'],
+    ['video_url_1080p', 'Qualidade 1080p'],
+  ];
+
+  const sanitizedQualities: Record<
+    'video_url_480p' | 'video_url_720p' | 'video_url_1080p',
+    string | null | undefined
+  > = {
+    video_url_480p: undefined,
+    video_url_720p: undefined,
+    video_url_1080p: undefined,
+  };
+  for (const [key, label] of qualitySlots) {
+    const raw = input[key];
+    if (raw === undefined) {
+      sanitizedQualities[key] = undefined;
+      continue;
+    }
+    if (raw === null || typeof raw !== 'string' || !raw.trim()) {
+      sanitizedQualities[key] = null;
+      continue;
+    }
+    const check = validateVideoSourceUrl(raw, MAX_VIDEO_SOURCE_URL_LENGTH);
+    if (!check.valid || !check.normalizedUrl) {
+      throw new Error(`${label} inválida: ${check.error}`);
+    }
+    sanitizedQualities[key] = check.normalizedUrl;
+  }
+
+  const hasQualityInputSources = Boolean(
+    sanitizedQualities.video_url_480p ||
+      sanitizedQualities.video_url_720p ||
+      sanitizedQualities.video_url_1080p
+  );
   const hasOtherInputSources = Boolean(
     sanitizedOptional.video_url_2 ||
       sanitizedOptional.video_url_3 ||
       sanitizedOptional.video_url_4 ||
-      sanitizedOptional.video_url_5
+      sanitizedOptional.video_url_5 ||
+      hasQualityInputSources
   );
   const allowEmptyPrimary =
     hasOtherInputSources ||
@@ -291,6 +336,9 @@ export function sanitizeEpisodeInput(
     video_url_3: sanitizedOptional.video_url_3,
     video_url_4: sanitizedOptional.video_url_4,
     video_url_5: sanitizedOptional.video_url_5,
+    video_url_480p: sanitizedQualities.video_url_480p,
+    video_url_720p: sanitizedQualities.video_url_720p,
+    video_url_1080p: sanitizedQualities.video_url_1080p,
     audio_url:
       input.audio_url === undefined
         ? undefined
@@ -354,6 +402,9 @@ function mapEpisodeRow(row: Record<string, unknown>): PlayerEpisode {
     video_url_3: row.video_url_3 ? String(row.video_url_3) : null,
     video_url_4: row.video_url_4 ? String(row.video_url_4) : null,
     video_url_5: row.video_url_5 ? String(row.video_url_5) : null,
+    video_url_480p: normalizeOptionalText(row.video_url_480p),
+    video_url_720p: normalizeOptionalText(row.video_url_720p),
+    video_url_1080p: normalizeOptionalText(row.video_url_1080p),
     audio_url: row.audio_url ? String(row.audio_url) : null,
     audio_url_2: row.audio_url_2 ? String(row.audio_url_2) : null,
     audio_url_3: row.audio_url_3 ? String(row.audio_url_3) : null,
@@ -391,6 +442,7 @@ export async function listEpisodes(): Promise<PlayerEpisode[]> {
       SELECT id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
              title, poster_url,
              video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+             video_url_480p, video_url_720p, video_url_1080p,
              audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
              source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
              COALESCE(force_proxy, true) AS force_proxy,
@@ -432,6 +484,9 @@ export async function listEpisodes(): Promise<PlayerEpisode[]> {
           episode_number: data.episode_number ?? null,
           opening_start_seconds: data.opening_start_seconds ?? null,
           opening_end_seconds: data.opening_end_seconds ?? null,
+          video_url_480p: data.video_url_480p ?? null,
+          video_url_720p: data.video_url_720p ?? null,
+          video_url_1080p: data.video_url_1080p ?? null,
           audio_url: data.audio_url ?? null,
           audio_url_2: data.audio_url_2 ?? null,
           audio_url_3: data.audio_url_3 ?? null,
@@ -479,6 +534,7 @@ export async function getEpisodeById(
       SELECT id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
              title, poster_url,
              video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+             video_url_480p, video_url_720p, video_url_1080p,
              audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
              source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
              COALESCE(force_proxy, true) AS force_proxy,
@@ -518,6 +574,9 @@ export async function getEpisodeById(
         episode_number: data.episode_number ?? null,
         opening_start_seconds: data.opening_start_seconds ?? null,
         opening_end_seconds: data.opening_end_seconds ?? null,
+        video_url_480p: data.video_url_480p ?? null,
+        video_url_720p: data.video_url_720p ?? null,
+        video_url_1080p: data.video_url_1080p ?? null,
         audio_url: data.audio_url ?? null,
         audio_url_2: data.audio_url_2 ?? null,
         audio_url_3: data.audio_url_3 ?? null,
@@ -605,6 +664,28 @@ function assertAudioFieldsPersisted(
   }
 }
 
+function assertQualityFieldsPersisted(
+  input: EpisodeWriteInput,
+  persisted: PlayerEpisode
+): void {
+  const qualityKeys = ['video_url_480p', 'video_url_720p', 'video_url_1080p'] as const;
+
+  for (const key of qualityKeys) {
+    const expected = input[key];
+    const actual = persisted[key] ?? null;
+    if (expected !== undefined && expected !== null && actual !== expected) {
+      throw new Error(
+        `A URL de qualidade (${key}) não foi persistida no banco de dados. Execute a migração 0015_add_quality_urls.sql.`
+      );
+    }
+    if (expected === null && actual !== null) {
+      throw new Error(
+        `A limpeza da URL de qualidade (${key}) não foi persistida no banco de dados.`
+      );
+    }
+  }
+}
+
 export class EpisodeConflictError extends Error {
   constructor(message: string) {
     super(message);
@@ -635,6 +716,7 @@ async function insertEpisodeRecord(
     const mapped = mapEpisodeRow(row);
     assertOpeningFieldsPersisted(input, mapped);
     assertAudioFieldsPersisted(input, mapped);
+    assertQualityFieldsPersisted(input, mapped);
     return mapped;
   };
 
@@ -647,7 +729,8 @@ async function insertEpisodeRecord(
         source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
         force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
         source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
-        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
+        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+        video_url_480p, video_url_720p, video_url_1080p
       ) VALUES (
         ${id},
         ${input.anime_name ?? null},
@@ -680,11 +763,15 @@ async function insertEpisodeRecord(
         ${input.audio_url_2 ?? null},
         ${input.audio_url_3 ?? null},
         ${input.audio_url_4 ?? null},
-        ${input.audio_url_5 ?? null}
+        ${input.audio_url_5 ?? null},
+        ${input.video_url_480p ?? null},
+        ${input.video_url_720p ?? null},
+        ${input.video_url_1080p ?? null}
       )
       RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                 title, poster_url,
                 video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                video_url_480p, video_url_720p, video_url_1080p,
                 audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                 source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                 COALESCE(force_proxy, true) AS force_proxy,
@@ -699,6 +786,83 @@ async function insertEpisodeRecord(
   } catch (err: unknown) {
     if (!isUndefinedColumnError(err)) {
       throw err;
+    }
+
+    const hasQualityUrls = Boolean(
+      input.video_url_480p || input.video_url_720p || input.video_url_1080p
+    );
+    const errMsg = String((err as { message?: unknown } | null)?.message ?? '');
+    if (hasQualityUrls && /video_url_(480|720|1080)p/i.test(errMsg)) {
+      throw new Error(
+        'Não foi possível salvar as URLs de qualidade porque as colunas video_url_480p, video_url_720p e video_url_1080p ainda não existem no banco de dados. Execute a migração 0015_add_quality_urls.sql.'
+      );
+    }
+
+    // Legacy compatibility: if no quality URLs were provided and only 0015 is pending, retry without quality columns
+    if (!hasQualityUrls && /video_url_(480|720|1080)p/i.test(errMsg)) {
+      try {
+        const rows = await sql`
+          INSERT INTO public.player_episodes (
+            id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+            title, poster_url,
+            video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+            source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+            force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
+            source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+            audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
+          ) VALUES (
+            ${id},
+            ${input.anime_name ?? null},
+            ${input.episode_number ?? null},
+            ${input.opening_start_seconds ?? null},
+            ${input.opening_end_seconds ?? null},
+            ${input.title},
+            ${input.poster_url},
+            ${input.video_url},
+            ${input.video_url_2 ?? null},
+            ${input.video_url_3 ?? null},
+            ${input.video_url_4 ?? null},
+            ${input.video_url_5 ?? null},
+            ${input.source_kind ?? null},
+            ${input.source_kind_2 ?? null},
+            ${input.source_kind_3 ?? null},
+            ${input.source_kind_4 ?? null},
+            ${input.source_kind_5 ?? null},
+            ${input.force_proxy ?? true},
+            ${input.force_proxy_2 ?? true},
+            ${input.force_proxy_3 ?? true},
+            ${input.force_proxy_4 ?? true},
+            ${input.force_proxy_5 ?? true},
+            ${input.source_referer ?? null},
+            ${input.source_referer_2 ?? null},
+            ${input.source_referer_3 ?? null},
+            ${input.source_referer_4 ?? null},
+            ${input.source_referer_5 ?? null},
+            ${input.audio_url ?? null},
+            ${input.audio_url_2 ?? null},
+            ${input.audio_url_3 ?? null},
+            ${input.audio_url_4 ?? null},
+            ${input.audio_url_5 ?? null}
+          )
+          RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                    title, poster_url,
+                    video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                    source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                    COALESCE(force_proxy, true) AS force_proxy,
+                    COALESCE(force_proxy_2, true) AS force_proxy_2,
+                    COALESCE(force_proxy_3, true) AS force_proxy_3,
+                    COALESCE(force_proxy_4, true) AS force_proxy_4,
+                    COALESCE(force_proxy_5, true) AS force_proxy_5,
+                    source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                    created_at, updated_at
+        `;
+        return finalizeCreated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (legacyErr: unknown) {
+        if (!isUndefinedColumnError(legacyErr)) {
+          throw legacyErr;
+        }
+      }
     }
 
     const hasAudioUrls = Boolean(
@@ -1200,6 +1364,9 @@ export function matchesReservedCreatePayload(
     (existing.video_url_3 ?? null) === (sanitizedInput.video_url_3 ?? null) &&
     (existing.video_url_4 ?? null) === (sanitizedInput.video_url_4 ?? null) &&
     (existing.video_url_5 ?? null) === (sanitizedInput.video_url_5 ?? null) &&
+    (existing.video_url_480p ?? null) === (sanitizedInput.video_url_480p ?? null) &&
+    (existing.video_url_720p ?? null) === (sanitizedInput.video_url_720p ?? null) &&
+    (existing.video_url_1080p ?? null) === (sanitizedInput.video_url_1080p ?? null) &&
     (existing.audio_url ?? null) === (sanitizedInput.audio_url ?? null) &&
     (existing.audio_url_2 ?? null) === (sanitizedInput.audio_url_2 ?? null) &&
     (existing.audio_url_3 ?? null) === (sanitizedInput.audio_url_3 ?? null) &&
@@ -1282,6 +1449,9 @@ export function buildDubbedEpisodeInput(original: PlayerEpisode): EpisodeWriteIn
     video_url_3: null,
     video_url_4: null,
     video_url_5: null,
+    video_url_480p: null,
+    video_url_720p: null,
+    video_url_1080p: null,
     audio_url: null,
     audio_url_2: null,
     audio_url_3: null,
@@ -1379,6 +1549,15 @@ async function resolveEpisodeInputUrls(rawInput: EpisodeWriteInput): Promise<Epi
   const videoUrl5 = rawInput.video_url_5?.trim()
     ? (await resolveVideoInputUrl(rawInput.video_url_5)).finalUrl
     : rawInput.video_url_5;
+  const videoUrl480p = rawInput.video_url_480p?.trim()
+    ? (await resolveVideoInputUrl(rawInput.video_url_480p)).finalUrl
+    : rawInput.video_url_480p;
+  const videoUrl720p = rawInput.video_url_720p?.trim()
+    ? (await resolveVideoInputUrl(rawInput.video_url_720p)).finalUrl
+    : rawInput.video_url_720p;
+  const videoUrl1080p = rawInput.video_url_1080p?.trim()
+    ? (await resolveVideoInputUrl(rawInput.video_url_1080p)).finalUrl
+    : rawInput.video_url_1080p;
 
   return {
     ...rawInput,
@@ -1387,6 +1566,9 @@ async function resolveEpisodeInputUrls(rawInput: EpisodeWriteInput): Promise<Epi
     video_url_3: videoUrl3,
     video_url_4: videoUrl4,
     video_url_5: videoUrl5,
+    video_url_480p: videoUrl480p,
+    video_url_720p: videoUrl720p,
+    video_url_1080p: videoUrl1080p,
   };
 }
 
@@ -1427,6 +1609,10 @@ export async function updateEpisode(
   let hasPersistedFallbackSources = false;
   let existingEpisode: PlayerEpisode | null = null;
   const primaryTrimmed = typeof resolvedRaw.video_url === 'string' ? resolvedRaw.video_url.trim() : '';
+  const hasOmittedQualityField =
+    resolvedRaw.video_url_480p === undefined ||
+    resolvedRaw.video_url_720p === undefined ||
+    resolvedRaw.video_url_1080p === undefined;
   if (!primaryTrimmed && preserveAdditionalSources) {
     existingEpisode = await getEpisodeById(cleanId, sql);
     if (!existingEpisode) {
@@ -1436,10 +1622,14 @@ export async function updateEpisode(
       existingEpisode.video_url_2?.trim() ||
         existingEpisode.video_url_3?.trim() ||
         existingEpisode.video_url_4?.trim() ||
-        existingEpisode.video_url_5?.trim()
+        existingEpisode.video_url_5?.trim() ||
+        (resolvedRaw.video_url_480p === undefined && existingEpisode.video_url_480p?.trim()) ||
+        (resolvedRaw.video_url_720p === undefined && existingEpisode.video_url_720p?.trim()) ||
+        (resolvedRaw.video_url_1080p === undefined && existingEpisode.video_url_1080p?.trim())
     );
   } else if (
     resolvedRaw.audio_url === undefined ||
+    hasOmittedQualityField ||
     (!preserveAdditionalSources &&
       (resolvedRaw.audio_url_2 === undefined ||
         resolvedRaw.audio_url_3 === undefined ||
@@ -1456,6 +1646,15 @@ export async function updateEpisode(
   if (existingEpisode) {
     if (input.audio_url === undefined) {
       input.audio_url = existingEpisode.audio_url ?? null;
+    }
+    if (input.video_url_480p === undefined) {
+      input.video_url_480p = existingEpisode.video_url_480p ?? null;
+    }
+    if (input.video_url_720p === undefined) {
+      input.video_url_720p = existingEpisode.video_url_720p ?? null;
+    }
+    if (input.video_url_1080p === undefined) {
+      input.video_url_1080p = existingEpisode.video_url_1080p ?? null;
     }
     if (!preserveAdditionalSources) {
       if (input.audio_url_2 === undefined) input.audio_url_2 = existingEpisode.audio_url_2 ?? null;
@@ -1475,6 +1674,7 @@ export async function updateEpisode(
     const mapped = mapEpisodeRow(row);
     assertOpeningFieldsPersisted(input, mapped);
     assertAudioFieldsPersisted(input, mapped);
+    assertQualityFieldsPersisted(input, mapped);
     return mapped;
   };
 
@@ -1494,11 +1694,15 @@ export async function updateEpisode(
             force_proxy = ${input.force_proxy ?? true},
             source_referer = ${input.source_referer ?? null},
             audio_url = ${input.audio_url ?? null},
+            video_url_480p = ${input.video_url_480p ?? null},
+            video_url_720p = ${input.video_url_720p ?? null},
+            video_url_1080p = ${input.video_url_1080p ?? null},
             updated_at = NOW()
           WHERE id = ${cleanId}
           RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                     title, poster_url,
                     video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    video_url_480p, video_url_720p, video_url_1080p,
                     audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                     source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                     COALESCE(force_proxy, true) AS force_proxy,
@@ -1543,11 +1747,15 @@ export async function updateEpisode(
             audio_url_3 = ${input.audio_url_3 ?? null},
             audio_url_4 = ${input.audio_url_4 ?? null},
             audio_url_5 = ${input.audio_url_5 ?? null},
+            video_url_480p = ${input.video_url_480p ?? null},
+            video_url_720p = ${input.video_url_720p ?? null},
+            video_url_1080p = ${input.video_url_1080p ?? null},
             updated_at = NOW()
           WHERE id = ${cleanId}
           RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                     title, poster_url,
                     video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    video_url_480p, video_url_720p, video_url_1080p,
                     audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                     source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                     COALESCE(force_proxy, true) AS force_proxy,
@@ -1564,6 +1772,119 @@ export async function updateEpisode(
       throw err;
     }
 
+    const isExplicitlyCleared = (value: string | null | undefined): boolean =>
+      value === null || (typeof value === 'string' && !value.trim());
+    const hasQualityUrls = Boolean(
+      input.video_url_480p || input.video_url_720p || input.video_url_1080p
+    );
+    const hasExplicitQualityClear =
+      isExplicitlyCleared(rawInput.video_url_480p) ||
+      isExplicitlyCleared(rawInput.video_url_720p) ||
+      isExplicitlyCleared(rawInput.video_url_1080p);
+    const qualityErrMsg = String((err as { message?: unknown } | null)?.message ?? '');
+    if (
+      (hasQualityUrls || hasExplicitQualityClear) &&
+      /video_url_(480|720|1080)p/i.test(qualityErrMsg)
+    ) {
+      throw new Error(
+        'Não foi possível salvar as URLs de qualidade porque as colunas video_url_480p, video_url_720p e video_url_1080p ainda não existem no banco de dados. Execute a migração 0015_add_quality_urls.sql.'
+      );
+    }
+
+    // Legacy compatibility: if no quality URLs are being saved or cleared and only 0015 is pending
+    if (
+      !hasQualityUrls &&
+      !hasExplicitQualityClear &&
+      /video_url_(480|720|1080)p/i.test(qualityErrMsg)
+    ) {
+      try {
+        const rows = preserveAdditionalSources
+          ? await sql`
+              UPDATE public.player_episodes
+              SET
+                anime_name = ${input.anime_name ?? null},
+                episode_number = ${input.episode_number ?? null},
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                source_kind = ${input.source_kind ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                source_referer = ${input.source_referer ?? null},
+                audio_url = ${input.audio_url ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                        created_at, updated_at
+            `
+          : await sql`
+              UPDATE public.player_episodes
+              SET
+                anime_name = ${input.anime_name ?? null},
+                episode_number = ${input.episode_number ?? null},
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                video_url_2 = ${input.video_url_2 ?? null},
+                video_url_3 = ${input.video_url_3 ?? null},
+                video_url_4 = ${input.video_url_4 ?? null},
+                video_url_5 = ${input.video_url_5 ?? null},
+                source_kind = ${input.source_kind ?? null},
+                source_kind_2 = ${input.source_kind_2 ?? null},
+                source_kind_3 = ${input.source_kind_3 ?? null},
+                source_kind_4 = ${input.source_kind_4 ?? null},
+                source_kind_5 = ${input.source_kind_5 ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                force_proxy_2 = ${input.force_proxy_2 ?? true},
+                force_proxy_3 = ${input.force_proxy_3 ?? true},
+                force_proxy_4 = ${input.force_proxy_4 ?? true},
+                force_proxy_5 = ${input.force_proxy_5 ?? true},
+                source_referer = ${input.source_referer ?? null},
+                source_referer_2 = ${input.source_referer_2 ?? null},
+                source_referer_3 = ${input.source_referer_3 ?? null},
+                source_referer_4 = ${input.source_referer_4 ?? null},
+                source_referer_5 = ${input.source_referer_5 ?? null},
+                audio_url = ${input.audio_url ?? null},
+                audio_url_2 = ${input.audio_url_2 ?? null},
+                audio_url_3 = ${input.audio_url_3 ?? null},
+                audio_url_4 = ${input.audio_url_4 ?? null},
+                audio_url_5 = ${input.audio_url_5 ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                        created_at, updated_at
+            `;
+        return finalizeUpdated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (legacyErr: unknown) {
+        if (!isUndefinedColumnError(legacyErr)) {
+          throw legacyErr;
+        }
+      }
+    }
+
     const hasAudioUrls = Boolean(
       input.audio_url ||
         input.audio_url_2 ||
@@ -1571,8 +1892,6 @@ export async function updateEpisode(
         input.audio_url_4 ||
         input.audio_url_5
     );
-    const isExplicitlyCleared = (value: string | null | undefined): boolean =>
-      value === null || (typeof value === 'string' && !value.trim());
     const hasExplicitAudioClear =
       isExplicitlyCleared(rawInput.audio_url) ||
       (!preserveAdditionalSources &&
