@@ -354,8 +354,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       !src.requiresServerResolve &&
       !isMirrorSource &&
       (src.provider === 'latencywriter'
-        ? forceProxyBySlot[src.slot] === true ||
-          (forceProxyBySlot[src.slot] !== false && (src.needsProxy || hasCustomProxyHeaders))
+        ? Boolean(hasCustomProxyHeaders)
         : forceProxyBySlot[src.slot] !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'

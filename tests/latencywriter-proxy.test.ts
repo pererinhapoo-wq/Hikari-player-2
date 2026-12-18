@@ -732,7 +732,7 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
       )
     ).toBe(true);
 
-    // 13b. force_proxy=true força modo proxy e aplica sanitização estrita ALTO-03
+    // 13b. force_proxy=true em Latencywriter sem headers customizados NÃO força proxy: mantém URL direta e fallback assinado
     const forcedProxyRes = buildPublicEpisodeResult({
       ...baseEpisode,
       force_proxy: true,
@@ -740,14 +740,11 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
     expect(forcedProxyRes.status).toBe('ok');
     if (forcedProxyRes.status !== 'ok') return;
     const forcedSrc = forcedProxyRes.episode.sources[0];
-    expect(forcedSrc.needsProxy).toBe(true);
-    expect(forcedSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
-    expect('rawUrl' in forcedSrc).toBe(false);
-    expect('resolvedUrl' in forcedSrc).toBe(false);
-    expect('fallbackIframeUrl' in forcedSrc).toBe(false);
-    expect('proxyPlayUrl' in forcedSrc).toBe(false);
+    expect(forcedSrc.needsProxy).toBe(false);
+    expect(forcedSrc.playUrl).toBe(LW_MASTER_URL);
+    expect(forcedSrc.proxyPlayUrl).toMatch(/^\/api\/proxy\/stream\?/);
 
-    // 13c. source_referer customizado também força modo proxy e mantém ALTO-03
+    // 13c. source_referer customizado (hasCustomProxyHeaders) força modo proxy e mantém sanitização ALTO-03
     const refererProxyRes = buildPublicEpisodeResult({
       ...baseEpisode,
       source_referer: 'https://player-origin.example.com/',
@@ -756,8 +753,23 @@ describe('CDN HLS latencywriter-uplink.com — preservação de assinatura, prox
     if (refererProxyRes.status !== 'ok') return;
     const refSrc = refererProxyRes.episode.sources[0];
     expect(refSrc.needsProxy).toBe(true);
+    expect(refSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
     expect('rawUrl' in refSrc).toBe(false);
     expect('resolvedUrl' in refSrc).toBe(false);
+
+    // 13d. Demais provedores (ex: Maximaimg) continuam respeitando force_proxy=true
+    const maximaDirectEp: PlayerEpisode = {
+      ...baseEpisode,
+      video_url: 'https://maximaimg.online/stream/01/index.m3u8',
+      force_proxy: true,
+    };
+    const maximaRes = buildPublicEpisodeResult(maximaDirectEp);
+    expect(maximaRes.status).toBe('ok');
+    if (maximaRes.status === 'ok') {
+      expect(maximaRes.episode.sources[0].provider).toBe('maximaimg');
+      expect(maximaRes.episode.sources[0].needsProxy).toBe(true);
+      expect(maximaRes.episode.sources[0].playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+    }
   });
 
   it('14. preserva query assinada no modo direto HLS.js (xhrSetup), acompanha redirect entre nós e isola domínios externos', () => {
