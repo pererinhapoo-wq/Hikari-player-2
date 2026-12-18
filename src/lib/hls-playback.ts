@@ -1,6 +1,7 @@
 import type { PlayableSource } from '@/lib/types';
 import {
   isAniStreamHost,
+  isBCdnHost,
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
   isMaximaimgHost,
@@ -58,17 +59,54 @@ export function isDirectAniStreamHlsSource(
   }
 }
 
+export function isBCdnHlsSource(
+  source: AniStreamSourceCandidate | null | undefined
+): boolean {
+  if (!source) return false;
+  return (
+    source.provider === 'bcdn' &&
+    source.kind === 'hls' &&
+    !source.requiresServerResolve &&
+    Boolean(source.playUrl?.trim()) &&
+    !hasDirectMediaCandidate(source)
+  );
+}
+
+export function isDirectBCdnHlsSource(
+  source: AniStreamSourceCandidate | null | undefined
+): boolean {
+  if (!isBCdnHlsSource(source) || !source) return false;
+  if (source.needsProxy) return false;
+  try {
+    const parsed = new URL(source.playUrl);
+    return parsed.protocol === 'https:' && isBCdnHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function getActiveSourcePreconnectLinks(
   sources: readonly AniStreamSourceCandidate[] | null | undefined
 ): ResourceHintLink[] {
   const active = sources?.[0];
-  if (!isDirectAniStreamHlsSource(active)) {
-    return [];
+  if (isDirectAniStreamHlsSource(active)) {
+    return [
+      { rel: 'preconnect', href: ANISTREAM_ORIGIN, crossOrigin: 'anonymous' },
+      { rel: 'dns-prefetch', href: ANISTREAM_ORIGIN },
+    ];
   }
-  return [
-    { rel: 'preconnect', href: ANISTREAM_ORIGIN, crossOrigin: 'anonymous' },
-    { rel: 'dns-prefetch', href: ANISTREAM_ORIGIN },
-  ];
+  if (isDirectBCdnHlsSource(active) && active) {
+    try {
+      const origin = new URL(active.playUrl).origin;
+      return [
+        { rel: 'preconnect', href: origin, crossOrigin: 'anonymous' },
+        { rel: 'dns-prefetch', href: origin },
+      ];
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 export interface HlsModuleLoader<T = typeof import('hls.js')> {
@@ -183,6 +221,133 @@ export const ANISTREAM_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
 };
 
 export const ANISTREAM_MAX_RECOVERY_RETRIES = 1;
+
+// Políticas explícitas do HLS.js v1.7.5 para fontes *.b-cdn.net (substituem opções legadas *LoadingTimeOut ignoradas).
+// Reduzem travamentos de manifesto/playlist/fragmento sem sacrificar estabilidade em segmentos HD.
+export const BCDN_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
+  manifestLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 5000,
+      maxLoadTimeMs: 8000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 600,
+      },
+    },
+  },
+  playlistLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 5000,
+      maxLoadTimeMs: 8000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 600,
+      },
+    },
+  },
+  fragLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 5000,
+      maxLoadTimeMs: 18000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 800,
+      },
+    },
+  },
+};
+
+export const BCDN_HLS_CONFIG = {
+  maxLoadingDelay: 2,
+  maxStarvationDelay: 2,
+  abrEwmaDefaultEstimate: 5e5,
+} as const;
+
+export const BCDN_MAX_RECOVERY_RETRIES = 1;
+
+export interface BCdnStartupMetricsSnapshot {
+  playToFirstRequestMs: number | null;
+  manifestLoadMs: number | null;
+  playToFirstFragMs: number | null;
+  firstFragLoadMs: number | null;
+  firstFragBufferedMs: number | null;
+  firstFrameMs: number | null;
+  playbackStartMs: number | null;
+}
+
+export function createBCdnStartupTracker(playStartedAtMs: number | null) {
+  let firstRequestAtMs: number | null = null;
+  let manifestLoadedAtMs: number | null = null;
+  let firstFragLoadingAtMs: number | null = null;
+  let firstFragLoadedAtMs: number | null = null;
+  let firstFragBufferedAtMs: number | null = null;
+  let firstFrameAtMs: number | null = null;
+  let playbackStartedAtMs: number | null = null;
+
+  const elapsed = (timestampMs: number | null): number | null => {
+    if (playStartedAtMs === null || timestampMs === null) return null;
+    if (!Number.isFinite(playStartedAtMs) || !Number.isFinite(timestampMs)) return null;
+    return Math.max(0, Math.round(timestampMs - playStartedAtMs));
+  };
+
+  return {
+    markFirstRequest(nowMs: number) {
+      if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
+    },
+    markManifestLoaded(nowMs: number) {
+      if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
+      if (manifestLoadedAtMs === null) manifestLoadedAtMs = nowMs;
+    },
+    markFirstFragLoading(nowMs: number) {
+      if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
+      if (firstFragLoadingAtMs === null) firstFragLoadingAtMs = nowMs;
+    },
+    markFirstFragLoaded(nowMs: number) {
+      if (firstFragLoadedAtMs === null) firstFragLoadedAtMs = nowMs;
+    },
+    markFirstFragBuffered(nowMs: number) {
+      if (firstFragBufferedAtMs === null) firstFragBufferedAtMs = nowMs;
+    },
+    markFirstFrame(nowMs: number) {
+      if (firstFrameAtMs === null) firstFrameAtMs = nowMs;
+    },
+    markPlaybackStarted(nowMs: number) {
+      if (playbackStartedAtMs === null) playbackStartedAtMs = nowMs;
+    },
+    getSnapshot(): BCdnStartupMetricsSnapshot {
+      return {
+        playToFirstRequestMs: elapsed(firstRequestAtMs),
+        manifestLoadMs: elapsed(manifestLoadedAtMs),
+        playToFirstFragMs: elapsed(firstFragLoadingAtMs),
+        firstFragLoadMs:
+          firstFragLoadingAtMs !== null && firstFragLoadedAtMs !== null
+            ? Math.max(0, Math.round(firstFragLoadedAtMs - firstFragLoadingAtMs))
+            : null,
+        firstFragBufferedMs: elapsed(firstFragBufferedAtMs),
+        firstFrameMs: elapsed(firstFrameAtMs),
+        playbackStartMs: elapsed(playbackStartedAtMs),
+      };
+    },
+  };
+}
 
 export function getSafeRequestOrigin(rawUrl: string | undefined | null): string {
   if (!rawUrl) return 'unknown';
@@ -625,7 +790,10 @@ export function canUseProxyFallback(
   alreadyAttemptedProxy: boolean
 ): boolean {
   if (!source) return false;
-  if (source.provider !== 'latencywriter' || source.kind !== 'hls') {
+  if (
+    (source.provider !== 'latencywriter' && source.provider !== 'bcdn') ||
+    source.kind !== 'hls'
+  ) {
     return false;
   }
   if (currentStrategy !== 'direct' || alreadyAttemptedProxy) {

@@ -345,6 +345,24 @@ export function isLatencywriterUplinkHost(hostname: string): boolean {
   return lower === 'latencywriter-uplink.com' || lower.endsWith('.latencywriter-uplink.com');
 }
 
+export function isBCdnHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!lower) return false;
+  return lower.endsWith('.b-cdn.net') && lower.length > '.b-cdn.net'.length;
+}
+
+export function isBCdnUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return isBCdnHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function isLatencywriterUplinkUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
   try {
@@ -894,6 +912,14 @@ export function normalizeVideoSource(
         kind = 'mp4';
       }
       needsProxy = kind !== 'iframe';
+    } else if (isBCdnHost(host) && kind === 'hls') {
+      const hasCustomPipeHeaders = Boolean(
+        parsedInput.customReferer || parsedInput.customOrigin || parsedInput.customUserAgent
+      );
+      provider = 'bcdn';
+      formatLabel = 'B-CDN · HLS';
+      needsProxy = hasCustomPipeHeaders;
+      requiresServerResolve = false;
     } else if (kind === 'hls') {
       provider = 'hls';
       formatLabel = 'Stream · HLS';

@@ -367,9 +367,11 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         ? Boolean(hasCustomProxyHeaders)
         : src.provider === 'anistream'
           ? Boolean(hasCustomProxyHeaders)
-          : src.provider === 'remote_control'
+          : src.provider === 'bcdn'
             ? Boolean(hasCustomProxyHeaders)
-            : forceProxyFlag !== false && src.needsProxy);
+            : src.provider === 'remote_control'
+              ? Boolean(hasCustomProxyHeaders)
+              : forceProxyFlag !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'
         ? buildIframePlayUrl(src.resolvedUrl)
@@ -386,7 +388,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
           : src.resolvedUrl;
     const proxyPlayUrl =
       !shouldProxy &&
-      src.provider === 'latencywriter' &&
+      (src.provider === 'latencywriter' || src.provider === 'bcdn') &&
       src.kind === 'hls' &&
       forceProxyFlag !== false
         ? resolveProxyPlayUrl(

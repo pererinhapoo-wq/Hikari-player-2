@@ -21,16 +21,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ANISTREAM_HLS_LOAD_POLICIES,
   ANISTREAM_MAX_RECOVERY_RETRIES,
+  BCDN_HLS_CONFIG,
+  BCDN_HLS_LOAD_POLICIES,
+  BCDN_MAX_RECOVERY_RETRIES,
   MAX_HLS_NETWORK_RETRIES,
   canUseDirectMaximaimgFallback,
   canUseProxyFallback,
   classifyHlsError,
+  createBCdnStartupTracker,
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
   createSegmentTelemetryTracker,
   doesFragmentCoverTime,
   isAniStreamHlsSource,
+  isBCdnHlsSource,
   isDirectAniStreamHlsSource,
+  isDirectBCdnHlsSource,
   isFragmentStaleForSeek,
   loadHlsModule,
   preloadHlsModule,
@@ -115,6 +121,7 @@ export function EpisodePlayer({
   const segmentTelemetryRef = useRef<ReturnType<typeof createSegmentTelemetryTracker> | null>(
     null
   );
+  const bcdnStartupTrackerRef = useRef<ReturnType<typeof createBCdnStartupTracker> | null>(null);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
@@ -282,6 +289,7 @@ export function EpisodePlayer({
     }
     hlsRecoveryControllerRef.current = null;
     segmentTelemetryRef.current = null;
+    bcdnStartupTrackerRef.current = null;
     activeSeekTargetRef.current = null;
     lastIssuedSeekRef.current = null;
     if (hlsInstanceRef.current) {
@@ -767,9 +775,9 @@ export function EpisodePlayer({
   const triggerFailoverRef = useRef(triggerFailover);
   triggerFailoverRef.current = triggerFailover;
 
-  // Preload hls.js chunk in parallel when active source is AniStream HLS (without loading manifests/segments)
+  // Preload hls.js chunk in parallel when active source is AniStream or B-CDN HLS (without loading manifests/segments)
   useEffect(() => {
-    if (!isAniStreamHlsSource(activeSource)) return;
+    if (!isAniStreamHlsSource(activeSource) && !isBCdnHlsSource(activeSource)) return;
     preloadHlsModule();
   }, [activeSource]);
 
@@ -1058,13 +1066,19 @@ export function EpisodePlayer({
               : '';
 
           const isAniStreamSource = activeSourceRef.current?.provider === 'anistream';
-          const segmentTelemetry = isAniStreamSource
+          const isBCdnSource = activeSourceRef.current?.provider === 'bcdn';
+          const isFastStartupSource = isAniStreamSource || isBCdnSource;
+          const segmentTelemetry = isFastStartupSource
             ? createSegmentTelemetryTracker({
                 playStartedAtMs: playStartedPerfMsRef.current,
                 deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
               })
             : null;
           segmentTelemetryRef.current = segmentTelemetry;
+          const bcdnStartupTracker = isBCdnSource
+            ? createBCdnStartupTracker(playStartedPerfMsRef.current)
+            : null;
+          bcdnStartupTrackerRef.current = bcdnStartupTracker;
 
           const pendingStartTime =
             pendingQualityRestoreRef.current && pendingQualityRestoreRef.current.time > 0
@@ -1083,11 +1097,13 @@ export function EpisodePlayer({
             ...(pendingStartTime > 0 ? { startPosition: pendingStartTime } : {}),
             ...(isAniStreamSource
               ? ANISTREAM_HLS_LOAD_POLICIES
-              : {
-                  fragLoadingTimeOut: 10000,
-                  manifestLoadingTimeOut: 8000,
-                  levelLoadingTimeOut: 8000,
-                }),
+              : isBCdnSource
+                ? { ...BCDN_HLS_CONFIG, ...BCDN_HLS_LOAD_POLICIES }
+                : {
+                    fragLoadingTimeOut: 10000,
+                    manifestLoadingTimeOut: 8000,
+                    levelLoadingTimeOut: 8000,
+                  }),
             ...(isLatencywriterDirect
               ? {
                   xhrSetup: (xhr, url, context) => {
@@ -1272,7 +1288,9 @@ export function EpisodePlayer({
             ),
             maxNetworkRetries: isAniStreamSource
               ? ANISTREAM_MAX_RECOVERY_RETRIES
-              : MAX_HLS_NETWORK_RETRIES,
+              : isBCdnSource
+                ? BCDN_MAX_RECOVERY_RETRIES
+                : MAX_HLS_NETWORK_RETRIES,
             getRetryStartPosition: () => {
               const current = videoRef.current?.currentTime;
               return typeof current === 'number' && Number.isFinite(current) && current >= 0
@@ -1406,7 +1424,7 @@ export function EpisodePlayer({
                 errorCode: recoveryMode === 'media' ? 'media_recovery' : 'network_recovery',
               });
             }
-            if (!isAniStreamSource) {
+            if (!isFastStartupSource) {
               setIsLoadingSource(false);
             }
             if (resolvedRuntime.strategy === 'direct') {
@@ -1419,9 +1437,23 @@ export function EpisodePlayer({
             }
           });
 
+          if (bcdnStartupTracker) {
+            hls.on(Hls.Events.MANIFEST_LOADING, () => {
+              if (cancelled) return;
+              bcdnStartupTracker.markFirstRequest(performance.now());
+            });
+            hls.on(Hls.Events.MANIFEST_LOADED, () => {
+              if (cancelled) return;
+              bcdnStartupTracker.markManifestLoaded(performance.now());
+            });
+          }
+
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
             if (cancelled) return;
-            if (isAniStreamSource) {
+            if (bcdnStartupTracker) {
+              bcdnStartupTracker.markFirstFragBuffered(performance.now());
+            }
+            if (isFastStartupSource) {
               setIsLoadingSource(false);
             }
             syncBufferedSegmentsRef.current(el);
@@ -1430,6 +1462,9 @@ export function EpisodePlayer({
           hls.on(Hls.Events.FRAG_LOADING, (_event, data) => {
             if (cancelled) return;
             const nowMs = performance.now();
+            if (bcdnStartupTracker) {
+              bcdnStartupTracker.markFirstFragLoading(nowMs);
+            }
             if (segmentTelemetry) {
               const isFirst = segmentTelemetry.getSnapshot().playToFirstFragMs === null;
               const rec = segmentTelemetry.onFragLoading({
@@ -1438,7 +1473,8 @@ export function EpisodePlayer({
                 url: data.frag?.url,
               });
               if (isFirst || rec.isDuplicate || rec.isRetry) {
-                console.info('[Hikari Player Telemetry][AniStream] Segmento iniciando', {
+                const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
+                console.info(`[Hikari Player Telemetry][${tag}] Segmento iniciando`, {
                   key: rec.key,
                   origin: rec.origin,
                   mode: rec.deliveryMode,
@@ -1468,6 +1504,9 @@ export function EpisodePlayer({
           hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
             if (cancelled) return;
             const nowMs = performance.now();
+            if (bcdnStartupTracker) {
+              bcdnStartupTracker.markFirstFragLoaded(nowMs);
+            }
             if (pendingHlsRecoveryRef.current) {
               const recoveryMode = pendingHlsRecoveryRef.current;
               pendingHlsRecoveryRef.current = null;
@@ -1486,7 +1525,8 @@ export function EpisodePlayer({
                 url: data.frag?.url,
               });
               if (rec.durationMs !== null && (rec.durationMs > 2000 || rec.isRetry)) {
-                console.info('[Hikari Player Telemetry][AniStream] Segmento carregado', {
+                const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
+                console.info(`[Hikari Player Telemetry][${tag}] Segmento carregado`, {
                   key: rec.key,
                   origin: rec.origin,
                   mode: rec.deliveryMode,
@@ -1518,7 +1558,7 @@ export function EpisodePlayer({
             if (cancelled) return;
 
             if (
-              isAniStreamSource &&
+              isFastStartupSource &&
               data.frag &&
               activeSeekTargetRef.current &&
               isFragmentStaleForSeek(data.frag, activeSeekTargetRef.current.targetTime)
@@ -1545,7 +1585,8 @@ export function EpisodePlayer({
                 isTimeout,
                 httpStatus: diagnostic.httpCode,
               });
-              console.warn('[Hikari Player Telemetry][AniStream] Erro de segmento', {
+              const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
+              console.warn(`[Hikari Player Telemetry][${tag}] Erro de segmento`, {
                 key: rec.key,
                 origin: rec.origin,
                 mode: rec.deliveryMode,
@@ -2490,7 +2531,11 @@ export function EpisodePlayer({
                       source: activeSource,
                     });
                   }
-                  if (activeSource && isDirectAniStreamHlsSource(activeSource)) {
+                  if (
+                    activeSource &&
+                    (isDirectAniStreamHlsSource(activeSource) ||
+                      isDirectBCdnHlsSource(activeSource))
+                  ) {
                     setResolvedRuntime({
                       slot: activeSource.slot,
                       mode: 'hls',
@@ -2603,6 +2648,7 @@ export function EpisodePlayer({
                 emitRemoteControlVideoDiagnostic('loadstart', e.currentTarget, true);
               }}
               onLoadedData={(e) => {
+                bcdnStartupTrackerRef.current?.markFirstFrame(performance.now());
                 syncBufferedSegments();
                 emitRemoteControlVideoDiagnostic('loadeddata', e.currentTarget);
               }}
@@ -2650,6 +2696,16 @@ export function EpisodePlayer({
                 }
                 if (!hasPlaybackStartedRef.current) {
                   hasPlaybackStartedRef.current = true;
+                  if (bcdnStartupTrackerRef.current) {
+                    bcdnStartupTrackerRef.current.markPlaybackStarted(performance.now());
+                    const segSnap = segmentTelemetryRef.current?.getSnapshot();
+                    console.info('[Hikari Player Telemetry][B-CDN] Startup', {
+                      ...bcdnStartupTrackerRef.current.getSnapshot(),
+                      retryCount: segSnap?.retryCount ?? 0,
+                      timeoutCount: segSnap?.timeoutCount ?? 0,
+                      errorCount: segSnap?.errorCount ?? 0,
+                    });
+                  }
                   const startAnchor = playClickedAtRef.current ?? sourceLoadStartedAtRef.current;
                   const startupMs =
                     startAnchor !== null ? Math.max(0, Date.now() - startAnchor) : null;
