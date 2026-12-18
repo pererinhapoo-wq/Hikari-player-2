@@ -15,6 +15,8 @@ const TRUSTED_MEDIA_HOSTS = [
   'googlevideo.com',
   'blogspot.com',
   'githubusercontent.com',
+  'anidrive.click',
+  'static.anidrive.click',
 ];
 
 const ALLOWED_MEDIA_EXTENSIONS = new Set([
@@ -160,7 +162,8 @@ export function assertSafeExternalUrl(rawUrl: string): URL {
 
 export async function safeFetchWithRedirects(
   rawUrl: string,
-  init?: RequestInit & { headers?: Record<string, string>; timeoutMs?: number }
+  init?: RequestInit & { headers?: Record<string, string>; timeoutMs?: number },
+  maxRedirects = 5
 ): Promise<{ finalUrl: string; response: Response }> {
   const safeUrl = assertSafeExternalUrl(rawUrl);
   const { timeoutMs, signal: externalSignal, ...restInit } = init ?? {};
@@ -177,15 +180,56 @@ export async function safeFetchWithRedirects(
     }
   }
   try {
-    const response = await fetch(safeUrl.toString(), {
-      ...restInit,
-      signal: controller.signal,
-    });
-    const finalUrl = response.url ? assertSafeExternalUrl(response.url).toString() : safeUrl.toString();
-    return {
-      finalUrl,
-      response,
-    };
+    let currentUrl = safeUrl.toString();
+    let currentMethod = (restInit.method || 'GET').toUpperCase();
+    const visitedUrls = new Set<string>([currentUrl]);
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const validatedHopUrl = assertSafeExternalUrl(currentUrl);
+      const response = await fetch(validatedHopUrl.toString(), {
+        ...restInit,
+        method: currentMethod,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (response.body) {
+          try {
+            await response.body.cancel();
+          } catch {
+            // Ignorar erro ao descartar corpo de redirect
+          }
+        }
+        if (!location) {
+          throw new Error('Redirecionamento sem cabeçalho Location.');
+        }
+        if (hop === maxRedirects) {
+          throw new Error(`Número máximo de redirecionamentos (${maxRedirects}) excedido.`);
+        }
+        const nextUrl = assertSafeExternalUrl(new URL(location, validatedHopUrl).toString()).toString();
+        if (visitedUrls.has(nextUrl)) {
+          throw new Error('Loop de redirecionamento detectado.');
+        }
+        visitedUrls.add(nextUrl);
+        if (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+          currentMethod = 'GET';
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      const finalUrl = response.url
+        ? assertSafeExternalUrl(response.url).toString()
+        : validatedHopUrl.toString();
+      return {
+        finalUrl,
+        response,
+      };
+    }
+
+    throw new Error('Falha ao seguir redirecionamentos.');
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);

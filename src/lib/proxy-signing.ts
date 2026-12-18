@@ -30,7 +30,7 @@ export function createProxySignature(targetUrl: string, expUnixSeconds: number):
 }
 
 export const PROXY_EXP_BUCKET_SECONDS = 60 * 60 * 6; // Janela fixa de 6h
-export const MAX_HLS_REWRITE_DEPTH = 2;
+export const MAX_HLS_REWRITE_DEPTH = 3;
 
 export function getStableProxyExpiry(
   nowSeconds = Math.floor(Date.now() / 1000),
@@ -456,10 +456,25 @@ function resolveAndSignUri(
 export function rewriteM3u8Playlist(
   playlistContent: string,
   baseUrl: string,
-  signFn: (resolvedUrl: string) => string
+  signFn: (resolvedUrl: string) => string,
+  visitedUrls?: ReadonlySet<string>
 ): string {
   const lines = playlistContent.split(/\r?\n/);
   const output: string[] = [];
+  const visitedPlaylistUrls = new Set<string>(visitedUrls);
+  visitedPlaylistUrls.add(baseUrl);
+  let expectVariantLine = false;
+
+  const isLoopVariantUri = (rawUri: string): boolean => {
+    const trimmed = rawUri.trim();
+    if (!trimmed || isPassthroughUriScheme(trimmed)) return false;
+    try {
+      const resolved = resolveHlsResourceUrl(trimmed, baseUrl);
+      return visitedPlaylistUrls.has(resolved);
+    } catch {
+      return false;
+    }
+  };
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -469,6 +484,10 @@ export function rewriteM3u8Playlist(
     }
 
     if (trimmed.startsWith('#')) {
+      if (/^#EXT-X-STREAM-INF\b/i.test(trimmed)) {
+        expectVariantLine = true;
+      }
+
       if (/^#EXT-X-PREFETCH:/i.test(trimmed)) {
         const rawPrefetchUri = trimmed.slice('#EXT-X-PREFETCH:'.length).trim();
         try {
@@ -480,6 +499,8 @@ export function rewriteM3u8Playlist(
         continue;
       }
 
+      const isPlaylistRefTag = /^#(?:EXT-X-MEDIA|EXT-X-I-FRAME-STREAM-INF)\b/i.test(trimmed);
+
       // Rewrite URI="..." / URI='...' / URI=... inside tags such as
       // #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, #EXT-X-I-FRAME-STREAM-INF, #EXT-X-SESSION-KEY, #EXT-X-PART
       const rewrittenTag = line.replace(
@@ -488,6 +509,10 @@ export function rewriteM3u8Playlist(
           const rawValue = quotedUri ?? unquotedUri ?? '';
           const outQuote = quote ?? '"';
           try {
+            if (isPlaylistRefTag && isLoopVariantUri(rawValue)) {
+              const absolute = resolveHlsResourceUrl(rawValue, baseUrl);
+              return `URI=${outQuote}${absolute}${outQuote}`;
+            }
             const proxied = resolveAndSignUri(rawValue, baseUrl, signFn);
             return `URI=${outQuote}${proxied}${outQuote}`;
           } catch {
@@ -500,8 +525,14 @@ export function rewriteM3u8Playlist(
     }
 
     // Media segment or variant playlist URI line
+    const isVariantLine = expectVariantLine;
+    expectVariantLine = false;
     try {
-      output.push(resolveAndSignUri(trimmed, baseUrl, signFn));
+      if (isVariantLine && isLoopVariantUri(trimmed)) {
+        output.push(resolveHlsResourceUrl(trimmed, baseUrl));
+      } else {
+        output.push(resolveAndSignUri(trimmed, baseUrl, signFn));
+      }
     } catch {
       output.push(line);
     }

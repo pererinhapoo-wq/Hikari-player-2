@@ -381,10 +381,11 @@ describe('Cloudflare Worker Edge Proxy', () => {
     expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual(Array.from(tsBytes));
   });
 
-  it('suporta reescrita recursiva até profundidade 2, retry 403 com fallback de Referer e sinaliza M3U8 expirável no Worker', async () => {
+  it('suporta reescrita recursiva até profundidade 3, retry 403 com fallback de Referer e sinaliza M3U8 expirável no Worker', async () => {
     const masterUrl = 'https://host-a.example.com/master.m3u8';
     const variantUrl = 'https://host-b.example.com/var/stream';
     const subVariantUrl = 'https://host-c.example.com/sub/index.m3u8';
+    const leafVariantUrl = 'https://host-c2.example.com/leaf/index.m3u8';
     const segUrl = 'https://host-d.example.com/seg.ts?token=tmp123';
     const tooDeepUrl = 'https://host-e.example.com/deep.m3u8';
 
@@ -413,6 +414,12 @@ describe('Cloudflare Worker Edge Proxy', () => {
         });
       }
       if (input === subVariantUrl) {
+        return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\n${leafVariantUrl}`, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      if (input === leafVariantUrl) {
         return new Response(
           `#EXTM3U\n#EXTINF:5.0,\n${segUrl}\n#EXT-X-STREAM-INF:BANDWIDTH=100\n${tooDeepUrl}`,
           { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
@@ -464,10 +471,20 @@ describe('Cloudflare Worker Edge Proxy', () => {
       { fetcher, edgeCache: null, nowSeconds: () => 1_795_000_000 }
     );
     expect(res2.status).toBe(200);
-    expect(res2.headers.get('x-hikari-source-expirable')).toBe('1');
     const body2 = await res2.text();
+    const path3 = body2.split('\n').find((l) => l.includes(encodeURIComponent(leafVariantUrl)))!.trim();
 
-    const segPath = body2.split('\n').find((l) => l.includes(encodeURIComponent(segUrl)))!.trim();
+    const res3 = await handleWorkerProxyRequest(
+      new Request(`https://hikari-media-proxy.workers.dev${path3}`),
+      env,
+      undefined,
+      { fetcher, edgeCache: null, nowSeconds: () => 1_795_000_000 }
+    );
+    expect(res3.status).toBe(200);
+    expect(res3.headers.get('x-hikari-source-expirable')).toBe('1');
+    const body3 = await res3.text();
+
+    const segPath = body3.split('\n').find((l) => l.includes(encodeURIComponent(segUrl)))!.trim();
     const resSeg = await handleWorkerProxyRequest(
       new Request(`https://hikari-media-proxy.workers.dev${segPath}`),
       env,
@@ -478,7 +495,7 @@ describe('Cloudflare Worker Edge Proxy', () => {
     expect(resSeg.headers.get('cache-control')).not.toContain('immutable');
     expect(seenReferersByUrl.get(segUrl)).toEqual(['https://host-d.example.com/', null]);
 
-    const deepPath = body2.split('\n').find((l) => l.includes(encodeURIComponent(tooDeepUrl)))!.trim();
+    const deepPath = body3.split('\n').find((l) => l.includes(encodeURIComponent(tooDeepUrl)))!.trim();
     const resDeep = await handleWorkerProxyRequest(
       new Request(`https://hikari-media-proxy.workers.dev${deepPath}`),
       env,

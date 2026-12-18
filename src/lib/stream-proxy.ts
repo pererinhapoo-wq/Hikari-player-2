@@ -32,10 +32,22 @@ export const BROWSER_UA =
 export const DEFAULT_ANITUBE_BIZ_REFERER = 'https://www.anitube.biz/';
 export const LEGACY_MAXIMAIMG_REFERER = 'https://api.anivideo.net/';
 export const DEFAULT_COEMPREGOS_REFERER = 'https://www.coempregos.com.br/';
+export const ANIDRIVE_ORIGIN = 'https://anidrive.click';
+export const ANIDRIVE_REFERER = 'https://anidrive.click/';
 export const LEARNED_REFERER_TTL_SECONDS = 15 * 60; // 15 minutos
 const MAX_LEARNED_REFERER_ENTRIES = 256;
 const EXTM3U_BYTES = [0x23, 0x45, 0x58, 0x54, 0x4d, 0x33, 0x55] as const; // "#EXTM3U"
 const MAX_PEEK_BYTES = 512;
+const WAF_BLOCKED_PATTERN = /Attention Required!|you have been blocked/i;
+
+export function isAnidriveHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  return lower === 'anidrive.click' || lower === 'static.anidrive.click';
+}
+
+export function isWafBlockedBody(bodyText: string): boolean {
+  return WAF_BLOCKED_PATTERN.test(bodyText);
+}
 
 export interface LearnedRefererStore {
   get(key: string): Promise<string | null> | string | null;
@@ -164,6 +176,8 @@ function resolveUpstreamRefererMatch(
     ['anitube.zip', DEFAULT_COEMPREGOS_REFERER],
     ['anitube.ninja', DEFAULT_COEMPREGOS_REFERER],
     ['hinatasoul.com', DEFAULT_COEMPREGOS_REFERER],
+    ['anidrive.click', ANIDRIVE_REFERER],
+    ['static.anidrive.click', targetUrl.toString()],
   ]);
 
   const rawMap = refererMapJson?.trim();
@@ -326,6 +340,8 @@ export function getUpstreamHeaders(
         // ignore invalid origin
       }
     }
+  } else if (isAnidriveHost(targetUrl.hostname)) {
+    headers['Origin'] = ANIDRIVE_ORIGIN;
   }
 
   // Encaminhar apenas Range do cliente para seeking; nunca enviar Host/Accept-Encoding manuais nem Referer/Origin do cliente.
@@ -690,9 +706,67 @@ function buildProxyErrorResponse(message: string, status: number): Response {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'no-store',
+      'CDN-Cache-Control': 'no-store',
       'Access-Control-Allow-Origin': '*',
     },
   });
+}
+
+function buildWafBlockedResponse(upstreamStatus = 403): Response {
+  return new Response(
+    JSON.stringify({
+      error: 'waf_blocked',
+      upstreamStatus,
+    }),
+    {
+      status: 403,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'CDN-Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      },
+    }
+  );
+}
+
+async function readResponseTextUpToLimit(
+  response: Response,
+  maxBytes = 65_536
+): Promise<string> {
+  if (!response.body) {
+    try {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      return new TextDecoder('utf-8', { fatal: false }).decode(buf.slice(0, maxBytes));
+    } catch {
+      return '';
+    }
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
+  } catch {
+    // ignore
+  }
+
+  if (total === 0) return '';
+  return new TextDecoder('utf-8', { fatal: false }).decode(concatChunks(chunks).slice(0, maxBytes));
 }
 
 function looksLikeBinaryMediaPrefix(bytes: Uint8Array): boolean {
@@ -704,6 +778,69 @@ function looksLikeBinaryMediaPrefix(bytes: Uint8Array): boolean {
     if (bytes[i] === 0x00) return true;
   }
   return false;
+}
+
+function isManifestResourceTarget(
+  contentType: string,
+  targetUrl: URL,
+  sourceTargetUrl?: string
+): boolean {
+  const lowerCt = contentType.toLowerCase();
+  const lowerPath = targetUrl.pathname.toLowerCase();
+  let sourcePath = '';
+  if (sourceTargetUrl) {
+    try {
+      sourcePath = new URL(sourceTargetUrl).pathname.toLowerCase();
+    } catch {
+      sourcePath = '';
+    }
+  }
+  return (
+    lowerPath.endsWith('.m3u8') ||
+    lowerPath.endsWith('.m3u') ||
+    sourcePath.endsWith('.m3u8') ||
+    sourcePath.endsWith('.m3u') ||
+    lowerCt.includes('mpegurl') ||
+    lowerCt.includes('m3u8')
+  );
+}
+
+function isSegmentMediaPayload(
+  bytes: Uint8Array,
+  contentType: string,
+  targetUrl: URL,
+  sourceTargetUrl?: string
+): boolean {
+  if (isManifestResourceTarget(contentType, targetUrl, sourceTargetUrl)) {
+    return false;
+  }
+  if (looksLikeBinaryMediaPrefix(bytes)) {
+    return true;
+  }
+  const lowerCt = contentType.toLowerCase();
+  if (
+    lowerCt.startsWith('video/') ||
+    lowerCt.startsWith('audio/') ||
+    lowerCt.startsWith('image/') ||
+    lowerCt === 'application/octet-stream' ||
+    lowerCt === 'binary/octet-stream'
+  ) {
+    return true;
+  }
+  const lowerPath = targetUrl.pathname.toLowerCase();
+  return (
+    lowerPath.endsWith('.ts') ||
+    lowerPath.endsWith('.m4s') ||
+    lowerPath.endsWith('.mp4') ||
+    lowerPath.endsWith('.m4v') ||
+    lowerPath.endsWith('.webm') ||
+    lowerPath.endsWith('.webp') ||
+    lowerPath.endsWith('.aac') ||
+    lowerPath.endsWith('.mp3') ||
+    lowerPath.endsWith('.vtt') ||
+    lowerPath.endsWith('.srt') ||
+    lowerPath.endsWith('.key')
+  );
 }
 
 function isInvalidHtmlManifestResponse(
@@ -759,6 +896,7 @@ async function handleInspectedUpstreamResponse(
   propagatedUserAgent?: string | null
 ): Promise<Response> {
   const finalParsed = new URL(finalUrl);
+  const visitedPlaylistUrls = new Set<string>([sourceTargetUrl, finalUrl]);
   const rewriteManifestResponse = (text: string): Response => {
     const baseExpirable =
       inheritedExpirable ||
@@ -770,22 +908,27 @@ async function handleInspectedUpstreamResponse(
     let childTokenDetected = false;
     const signNowSeconds = Math.floor(Date.now() / 1000);
     const nextDepth = depth + 1;
-    const rewritten = rewriteM3u8Playlist(text, finalUrl, (resolved) => {
-      const childExpirable = baseExpirable || safeDetectExpirable(resolved, detectExpirable);
-      if (childExpirable) {
-        childTokenDetected = true;
-      }
-      return buildSignedProxyPath(
-        resolved,
-        undefined,
-        signNowSeconds,
-        nextDepth,
-        propagatedReferer,
-        childExpirable,
-        propagatedOrigin,
-        propagatedUserAgent
-      );
-    });
+    const rewritten = rewriteM3u8Playlist(
+      text,
+      finalUrl,
+      (resolved) => {
+        const childExpirable = baseExpirable || safeDetectExpirable(resolved, detectExpirable);
+        if (childExpirable) {
+          childTokenDetected = true;
+        }
+        return buildSignedProxyPath(
+          resolved,
+          undefined,
+          signNowSeconds,
+          nextDepth,
+          propagatedReferer,
+          childExpirable,
+          propagatedOrigin,
+          propagatedUserAgent
+        );
+      },
+      visitedPlaylistUrls
+    );
     const isExpirable = baseExpirable || childTokenDetected;
     const isAniStreamTarget =
       isAniStreamProxyUrl(sourceTargetUrl) || isAniStreamProxyHost(finalParsed.hostname);
@@ -808,9 +951,25 @@ async function handleInspectedUpstreamResponse(
       return rewriteManifestResponse(text);
     }
 
+    if (!looksLikeBinaryMediaPrefix(rawBytes)) {
+      const decodedHead = new TextDecoder('utf-8', { fatal: false }).decode(
+        rawBytes.slice(0, 65_536)
+      );
+      if (isWafBlockedBody(decodedHead)) {
+        return buildWafBlockedResponse(403);
+      }
+    }
+
     if (isInvalidHtmlManifestResponse(rawBytes, contentType, finalParsed)) {
       return buildProxyErrorResponse(
         'Origem retornou página HTML em vez de manifesto HLS válido.',
+        502
+      );
+    }
+
+    if (!isSegmentMediaPayload(rawBytes, contentType, finalParsed, sourceTargetUrl)) {
+      return buildProxyErrorResponse(
+        'Origem não retornou um manifesto HLS (#EXTM3U) ou segmento válido.',
         502
       );
     }
@@ -877,14 +1036,47 @@ async function handleInspectedUpstreamResponse(
     return rewriteManifestResponse(text);
   }
 
-  if (isInvalidHtmlManifestResponse(initialBytes, contentType, finalParsed)) {
+  const readUpTo64kFromReader = async (): Promise<Uint8Array> => {
+    let total = initialBytes.byteLength;
+    while (!streamEnded && total < 65_536) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamEnded = true;
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        bufferedChunks.push(value);
+        total += value.byteLength;
+      }
+    }
     try {
       await reader.cancel();
     } catch {
-      // Ignorar erro ao cancelar leitura HTML inválida
+      // Ignorar erro ao cancelar leitura inválida
+    }
+    return concatChunks(bufferedChunks);
+  };
+
+  if (isInvalidHtmlManifestResponse(initialBytes, contentType, finalParsed)) {
+    const sampleBytes = await readUpTo64kFromReader();
+    const sampleText = new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes);
+    if (isWafBlockedBody(sampleText)) {
+      return buildWafBlockedResponse(403);
     }
     return buildProxyErrorResponse(
       'Origem retornou página HTML em vez de manifesto HLS válido.',
+      502
+    );
+  }
+
+  if (!isSegmentMediaPayload(initialBytes, contentType, finalParsed, sourceTargetUrl)) {
+    const sampleBytes = await readUpTo64kFromReader();
+    const sampleText = new TextDecoder('utf-8', { fatal: false }).decode(sampleBytes);
+    if (isWafBlockedBody(sampleText)) {
+      return buildWafBlockedResponse(403);
+    }
+    return buildProxyErrorResponse(
+      'Origem não retornou um manifesto HLS (#EXTM3U) ou segmento válido.',
       502
     );
   }
@@ -955,6 +1147,98 @@ async function cancelResponseBodySafely(res: Response): Promise<void> {
   }
 }
 
+interface AnidriveFetchAttempt {
+  referer: string | null;
+  origin: string | null;
+  userAgent: string;
+}
+
+async function fetchAnidriveWith403Fallback(
+  targetUrl: URL,
+  incomingRequest: Request,
+  fetchWithRedirects: typeof safeFetchWithRedirects,
+  customReferer?: string | null,
+  customOrigin?: string | null,
+  customUserAgent?: string | null
+): Promise<{
+  response: Response;
+  finalUrl: string;
+  winningReferer: string;
+  winningOrigin: string | null;
+  winningUserAgent: string;
+  usedFallback: boolean;
+}> {
+  const baseHeaders = getUpstreamHeaders(
+    targetUrl,
+    incomingRequest,
+    customReferer,
+    customOrigin,
+    customUserAgent
+  );
+  const initialUa = baseHeaders['User-Agent'] || BROWSER_UA;
+  const manifestReferer = baseHeaders['Referer'] || targetUrl.toString();
+  const initialOrigin = baseHeaders['Origin'] || ANIDRIVE_ORIGIN;
+
+  const attempts: AnidriveFetchAttempt[] = [
+    { referer: manifestReferer, origin: initialOrigin, userAgent: initialUa },
+    { referer: ANIDRIVE_REFERER, origin: ANIDRIVE_ORIGIN, userAgent: initialUa },
+    { referer: ANIDRIVE_REFERER, origin: null, userAgent: initialUa },
+    { referer: null, origin: null, userAgent: initialUa },
+  ];
+
+  if (initialUa !== BROWSER_UA) {
+    attempts.push({ referer: null, origin: null, userAgent: BROWSER_UA });
+  }
+
+  let lastResult: { response: Response; finalUrl: string } | null = null;
+  const maxAttempts = Math.min(attempts.length, 5);
+
+  for (let i = 0; i < maxAttempts; i++) {
+    const attempt = attempts[i];
+    const headers: Record<string, string> = { ...baseHeaders };
+    headers['User-Agent'] = attempt.userAgent;
+    if (attempt.referer) {
+      headers['Referer'] = attempt.referer;
+    } else {
+      delete headers['Referer'];
+    }
+    if (attempt.origin) {
+      headers['Origin'] = attempt.origin;
+    } else {
+      delete headers['Origin'];
+    }
+
+    if (lastResult) {
+      await cancelResponseBodySafely(lastResult.response);
+    }
+
+    lastResult = await fetchWithRedirects(targetUrl.toString(), {
+      method: incomingRequest.method,
+      headers,
+      timeoutMs: 30000,
+    });
+
+    if (lastResult.response.status !== 403) {
+      return {
+        ...lastResult,
+        winningReferer: attempt.referer ?? '',
+        winningOrigin: attempt.origin,
+        winningUserAgent: attempt.userAgent,
+        usedFallback: i > 0,
+      };
+    }
+  }
+
+  const lastAttempt = attempts[maxAttempts - 1];
+  return {
+    ...lastResult!,
+    winningReferer: lastAttempt?.referer ?? '',
+    winningOrigin: lastAttempt?.origin ?? null,
+    winningUserAgent: lastAttempt?.userAgent ?? BROWSER_UA,
+    usedFallback: maxAttempts > 1,
+  };
+}
+
 async function fetchWith403RefererFallback(
   targetUrl: URL,
   incomingRequest: Request,
@@ -967,8 +1251,22 @@ async function fetchWith403RefererFallback(
   response: Response;
   finalUrl: string;
   winningReferer: string;
+  winningOrigin: string | null;
+  winningUserAgent: string | null;
   usedFallback: boolean;
 }> {
+  const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
+  if (isAnidriveHost(hostname)) {
+    return await fetchAnidriveWith403Fallback(
+      targetUrl,
+      incomingRequest,
+      fetchWithRedirects,
+      customReferer,
+      customOrigin,
+      customUserAgent
+    );
+  }
+
   const baseHeaders = getUpstreamHeaders(
     targetUrl,
     incomingRequest,
@@ -976,7 +1274,6 @@ async function fetchWith403RefererFallback(
     customOrigin,
     customUserAgent
   );
-  const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
   const hasExplicitSourceHeaders = Boolean(
     customReferer?.trim() || customOrigin?.trim() || customUserAgent?.trim()
   );
@@ -1063,6 +1360,8 @@ async function fetchWith403RefererFallback(
       return {
         ...lastResult,
         winningReferer: candidateRef,
+        winningOrigin: customOrigin ?? null,
+        winningUserAgent: customUserAgent ?? null,
         usedFallback,
       };
     }
@@ -1079,6 +1378,8 @@ async function fetchWith403RefererFallback(
   return {
     ...lastResult!,
     winningReferer: refererCandidates[refererCandidates.length - 1] ?? '',
+    winningOrigin: customOrigin ?? null,
+    winningUserAgent: customUserAgent ?? null,
     usedFallback: refererCandidates.length > 1,
   };
 }
@@ -1186,6 +1487,8 @@ export async function handleProxyStreamRequest(
       response: upstream,
       finalUrl,
       winningReferer,
+      winningOrigin,
+      winningUserAgent,
       usedFallback,
     } = await fetchWith403RefererFallback(
       targetUrl,
@@ -1198,6 +1501,14 @@ export async function handleProxyStreamRequest(
     );
 
     if (!upstream.ok && upstream.status !== 206) {
+      if (upstream.status === 403) {
+        const bodyText = await readResponseTextUpToLimit(upstream, 65_536);
+        if (isWafBlockedBody(bodyText)) {
+          return buildWafBlockedResponse(403);
+        }
+        return buildProxyErrorResponse('Origem retornou erro HTTP 403.', 403);
+      }
+      await cancelResponseBodySafely(upstream);
       return buildProxyErrorResponse(
         `Origem retornou erro HTTP ${upstream.status}.`,
         upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502
@@ -1211,13 +1522,22 @@ export async function handleProxyStreamRequest(
       !isDirectMediaHost(finalParsed.hostname) &&
       !isAllowedProxyMediaUrl(finalParsed)
     ) {
+      await cancelResponseBodySafely(upstream);
       return buildProxyErrorResponse('Extensão de destino não permitida no proxy.', 403);
     }
 
-    const propagatedReferer =
-      winningReferer && (usedFallback || Boolean(refCheck.referer))
+    const isAnidriveFinal = isAnidriveHost(finalParsed.hostname);
+    const propagatedReferer = isAnidriveFinal
+      ? winningReferer || null
+      : winningReferer && (usedFallback || Boolean(refCheck.referer))
         ? winningReferer
         : null;
+    const propagatedOrigin = isAnidriveFinal ? winningOrigin : origCheck.origin;
+    const propagatedUserAgent = isAnidriveFinal
+      ? winningUserAgent && winningUserAgent !== BROWSER_UA
+        ? winningUserAgent
+        : uaCheck.userAgent
+      : uaCheck.userAgent;
 
     if (
       upstream.status !== 206 &&
@@ -1233,8 +1553,8 @@ export async function handleProxyStreamRequest(
         expirableCheck.expirable,
         nowSeconds,
         detectExpirable,
-        origCheck.origin,
-        uaCheck.userAgent
+        propagatedOrigin,
+        propagatedUserAgent
       );
     }
 

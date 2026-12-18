@@ -773,13 +773,14 @@ describe('Reprodução HLS Maximaimg, Fallback Direto, Proxy e Segurança', () =
     expect(capturedVariantReferer).toBe('https://variant-b.cdn.example.net/');
   });
 
-  it('17. aplica reescrita recursiva de playlists de variante com profundidade máxima de 2 e bloqueia nível > 2', async () => {
-    expect(MAX_HLS_REWRITE_DEPTH).toBe(2);
+  it('17. aplica reescrita recursiva de playlists de variante com profundidade máxima de 3 e bloqueia nível > 3', async () => {
+    expect(MAX_HLS_REWRITE_DEPTH).toBe(3);
     const masterUrl = 'https://host0.example.com/master.m3u8';
     const level1Url = 'https://host1.example.com/variant1.m3u8';
     const level2Url = 'https://host2.example.com/variant2.m3u8';
-    const segUrl = 'https://host3.example.com/chunk.ts';
-    const level3PlaylistUrl = 'https://host3.example.com/too-deep.m3u8';
+    const level3Url = 'https://host3.example.com/variant3.m3u8';
+    const segUrl = 'https://host4.example.com/chunk.ts';
+    const level4PlaylistUrl = 'https://host4.example.com/too-deep.m3u8';
 
     const mockOrigin = async (url: string) => {
       if (url === masterUrl) {
@@ -803,8 +804,17 @@ describe('Reprodução HLS Maximaimg, Fallback Direto, Proxy e Segurança', () =
       if (url === level2Url) {
         return {
           finalUrl: url,
+          response: new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300\n${level3Url}`, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      if (url === level3Url) {
+        return {
+          finalUrl: url,
           response: new Response(
-            `#EXTM3U\n#EXTINF:4.0,\n${segUrl}\n#EXT-X-STREAM-INF:BANDWIDTH=200\n${level3PlaylistUrl}`,
+            `#EXTM3U\n#EXTINF:4.0,\n${segUrl}\n#EXT-X-STREAM-INF:BANDWIDTH=200\n${level4PlaylistUrl}`,
             {
               status: 200,
               headers: { 'content-type': 'application/vnd.apple.mpegurl' },
@@ -854,7 +864,7 @@ describe('Reprodução HLS Maximaimg, Fallback Direto, Proxy e Segurança', () =
     expect(r1.status).toBe(200);
     const body1 = await r1.text();
 
-    // Profundidade 2: variant2.m3u8 (limite máximo = 2, ainda reescrito!)
+    // Profundidade 2: variant2.m3u8
     const r2Url = getChildProxyUrl(body1, level2Url);
     expect(new URL(r2Url).searchParams.get('d')).toBe('2');
     const r2 = await handleProxyStreamRequest(new Request(r2Url), {
@@ -863,21 +873,30 @@ describe('Reprodução HLS Maximaimg, Fallback Direto, Proxy e Segurança', () =
     expect(r2.status).toBe(200);
     const body2 = await r2.text();
 
-    // Segmento binário referenciado pela variante de profundidade 2 (d=3) passa normalmente!
-    const segProxyUrl = getChildProxyUrl(body2, segUrl);
-    expect(new URL(segProxyUrl).searchParams.get('d')).toBe('3');
+    // Profundidade 3: variant3.m3u8 (limite máximo = 3, ainda reescrito!)
+    const r3Url = getChildProxyUrl(body2, level3Url);
+    expect(new URL(r3Url).searchParams.get('d')).toBe('3');
+    const r3 = await handleProxyStreamRequest(new Request(r3Url), {
+      fetchWithRedirects: mockOrigin,
+    });
+    expect(r3.status).toBe(200);
+    const body3 = await r3.text();
+
+    // Segmento binário referenciado pela variante de profundidade 3 (d=4) passa normalmente!
+    const segProxyUrl = getChildProxyUrl(body3, segUrl);
+    expect(new URL(segProxyUrl).searchParams.get('d')).toBe('4');
     const rSeg = await handleProxyStreamRequest(new Request(segProxyUrl), {
       fetchWithRedirects: mockOrigin,
     });
     expect(rSeg.status).toBe(200);
     expect(Array.from(new Uint8Array(await rSeg.arrayBuffer()))).toEqual([0x47, 0x40, 0x00, 0x10]);
 
-    // Playlist #EXTM3U em profundidade 3 (> max 2) é barrada
-    const tooDeepProxyUrl = getChildProxyUrl(body2, level3PlaylistUrl);
-    const r3 = await handleProxyStreamRequest(new Request(tooDeepProxyUrl), {
+    // Playlist #EXTM3U em profundidade 4 (> max 3) é barrada
+    const tooDeepProxyUrl = getChildProxyUrl(body3, level4PlaylistUrl);
+    const r4 = await handleProxyStreamRequest(new Request(tooDeepProxyUrl), {
       fetchWithRedirects: mockOrigin,
     });
-    expect(r3.status).toBe(502);
+    expect(r4.status).toBe(502);
   });
 
   it('18. aceita qualquer host e extensão dentro de playlist liberada (sem allowlist prévia), mas bloqueia dsig adulterado e SSRF privado', async () => {
