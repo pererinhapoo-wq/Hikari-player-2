@@ -21,6 +21,10 @@ import {
   classifyHlsError,
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
+  isAniStreamHlsSource,
+  isDirectAniStreamHlsSource,
+  loadHlsModule,
+  preloadHlsModule,
   resolveLatencywriterDirectRequestUrl,
   buildHlsMasterPlaylistContent,
   type PlaybackStrategy,
@@ -637,6 +641,12 @@ export function EpisodePlayer({
   const triggerFailoverRef = useRef(triggerFailover);
   triggerFailoverRef.current = triggerFailover;
 
+  // Preload hls.js chunk in parallel when active source is AniStream HLS (without loading manifests/segments)
+  useEffect(() => {
+    if (!isAniStreamHlsSource(activeSource)) return;
+    preloadHlsModule();
+  }, [activeSource]);
+
   // Resolve source ONLY after user clicks Play
   useEffect(() => {
     if (!hasStarted || !activeSource) return;
@@ -741,13 +751,23 @@ export function EpisodePlayer({
 
       if (source.kind === 'hls') {
         if (!cancelled) {
-          setResolvedRuntime({
+          const nextRuntime = {
             slot: source.slot,
-            mode: 'hls',
+            mode: 'hls' as const,
             url: source.playUrl,
             audioUrl: source.audioUrl ?? null,
-            strategy: source.needsProxy ? 'proxy' : 'direct',
-          });
+            strategy: (source.needsProxy ? 'proxy' : 'direct') as PlaybackStrategy,
+          };
+          setResolvedRuntime((prev) =>
+            prev &&
+            prev.slot === nextRuntime.slot &&
+            prev.mode === nextRuntime.mode &&
+            prev.url === nextRuntime.url &&
+            (prev.audioUrl ?? null) === nextRuntime.audioUrl &&
+            prev.strategy === nextRuntime.strategy
+              ? prev
+              : nextRuntime
+          );
         }
         return;
       }
@@ -853,7 +873,7 @@ export function EpisodePlayer({
       );
 
       try {
-        const HlsModule = await import('hls.js');
+        const HlsModule = await loadHlsModule();
         const Hls = HlsModule.default;
 
         if (cancelled) return;
@@ -2150,6 +2170,16 @@ export function EpisodePlayer({
                       slot: activeSource.slot,
                       source: activeSource,
                     });
+                  }
+                  if (activeSource && isDirectAniStreamHlsSource(activeSource)) {
+                    setResolvedRuntime({
+                      slot: activeSource.slot,
+                      mode: 'hls',
+                      url: activeSource.playUrl,
+                      audioUrl: activeSource.audioUrl ?? null,
+                      strategy: 'direct',
+                    });
+                    setIsLoadingSource(true);
                   }
                   setHasStarted(true);
                   reportActivity();

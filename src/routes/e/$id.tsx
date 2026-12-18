@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { AlertTriangle, Film } from 'lucide-react';
 import { EpisodePlayer } from '@/components/EpisodePlayer';
+import { getActiveSourcePreconnectLinks } from '@/lib/hls-playback';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { getPublicEpisodeFn } from '@/lib/server-fns';
 
@@ -22,13 +23,17 @@ export const Route = createFileRoute('/e/$id')({
         ? resolvePlayerPosterUrl(loaderData.episode.poster_url)
         : null;
     const ogImage = posterUrl && !posterUrl.endsWith('placeholder.svg') ? posterUrl : null;
+    const preconnectLinks =
+      loaderData?.status === 'ok'
+        ? getActiveSourcePreconnectLinks(loaderData.episode.sources)
+        : [];
     return {
       meta: [
         { title },
         { property: 'og:title', content: title },
         ...(ogImage ? [{ property: 'og:image', content: ogImage }] : []),
       ],
-      links: [],
+      links: preconnectLinks,
     };
   },
   component: PublicEpisodePage,

@@ -1,10 +1,112 @@
 import type { PlayableSource } from '@/lib/types';
 import {
+  isAniStreamHost,
+  isDirectMediaUrl,
   isLatencywriterUplinkUrl,
   isMaximaimgHost,
   resolveLatencywriterAuthorizedUrl,
   validateHttpUrl,
 } from '@/lib/video-sources';
+
+export const ANISTREAM_ORIGIN = 'https://app.anistream.biz';
+
+export interface ResourceHintLink {
+  rel: 'preconnect' | 'dns-prefetch';
+  href: string;
+  crossOrigin?: 'anonymous';
+}
+
+export type AniStreamSourceCandidate = Pick<
+  PlayableSource,
+  'provider' | 'kind' | 'needsProxy' | 'requiresServerResolve' | 'playUrl'
+> & {
+  rawUrl?: string;
+  resolvedUrl?: string;
+};
+
+function hasDirectMediaCandidate(source: AniStreamSourceCandidate): boolean {
+  return (
+    Boolean(source.resolvedUrl && isDirectMediaUrl(source.resolvedUrl)) ||
+    Boolean(source.rawUrl && isDirectMediaUrl(source.rawUrl)) ||
+    isDirectMediaUrl(source.playUrl)
+  );
+}
+
+export function isAniStreamHlsSource(
+  source: AniStreamSourceCandidate | null | undefined
+): boolean {
+  if (!source) return false;
+  return (
+    source.provider === 'anistream' &&
+    source.kind === 'hls' &&
+    !source.requiresServerResolve &&
+    Boolean(source.playUrl?.trim()) &&
+    !hasDirectMediaCandidate(source)
+  );
+}
+
+export function isDirectAniStreamHlsSource(
+  source: AniStreamSourceCandidate | null | undefined
+): boolean {
+  if (!isAniStreamHlsSource(source) || !source) return false;
+  if (source.needsProxy) return false;
+  try {
+    const parsed = new URL(source.playUrl);
+    return parsed.protocol === 'https:' && isAniStreamHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function getActiveSourcePreconnectLinks(
+  sources: readonly AniStreamSourceCandidate[] | null | undefined
+): ResourceHintLink[] {
+  const active = sources?.[0];
+  if (!isDirectAniStreamHlsSource(active)) {
+    return [];
+  }
+  return [
+    { rel: 'preconnect', href: ANISTREAM_ORIGIN, crossOrigin: 'anonymous' },
+    { rel: 'dns-prefetch', href: ANISTREAM_ORIGIN },
+  ];
+}
+
+export interface HlsModuleLoader<T = typeof import('hls.js')> {
+  load: () => Promise<T>;
+  preload: () => void;
+}
+
+export function createHlsModuleLoader<T = typeof import('hls.js')>(
+  importer: () => Promise<T>
+): HlsModuleLoader<T> {
+  let cachedPromise: Promise<T> | null = null;
+
+  const load = (): Promise<T> => {
+    if (!cachedPromise) {
+      const pending = importer().catch((err) => {
+        if (cachedPromise === pending) {
+          cachedPromise = null;
+        }
+        throw err;
+      });
+      cachedPromise = pending;
+    }
+    return cachedPromise;
+  };
+
+  const preload = (): void => {
+    if (cachedPromise) return;
+    void load().catch(() => {
+      // Falha no pré-carregamento não pode quebrar o player; attachHls() tentará novamente.
+    });
+  };
+
+  return { load, preload };
+}
+
+const defaultHlsModuleLoader = createHlsModuleLoader(() => import('hls.js'));
+export const loadHlsModule = defaultHlsModuleLoader.load;
+export const preloadHlsModule = defaultHlsModuleLoader.preload;
 
 export type PlaybackStrategy = 'proxy' | 'direct' | 'iframe';
 
