@@ -332,6 +332,11 @@ export function isMaximaimgHost(hostname: string): boolean {
   return lower === 'maximaimg.online' || lower.endsWith('.maximaimg.online');
 }
 
+export function isAniStreamHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  return lower === 'app.anistream.biz';
+}
+
 export function isLatencywriterUplinkHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
   if (!lower) return false;
@@ -814,6 +819,12 @@ export function normalizeVideoSource(
     } else if (host.includes('gumlet.io') || host.includes('gumlet.com')) {
       provider = 'gumlet';
       formatLabel = 'Gumlet · HLS';
+      kind = normalizedExplicit ?? 'hls';
+      needsProxy = false;
+      requiresServerResolve = false;
+    } else if (isAniStreamHost(host)) {
+      provider = 'anistream';
+      formatLabel = 'AniStream · HLS';
       kind = normalizedExplicit ?? 'hls';
       needsProxy = false;
       requiresServerResolve = false;

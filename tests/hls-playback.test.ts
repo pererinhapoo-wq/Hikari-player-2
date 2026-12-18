@@ -31,6 +31,8 @@ import {
   resolveUpstreamReferer,
   resolveUpstreamRefererCandidates,
 } from '@/lib/stream-proxy';
+import type { PlayerEpisode } from '@/lib/db';
+import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import type { PlayableSource } from '@/lib/types';
 import {
   collectEpisodeSources,
@@ -38,6 +40,7 @@ import {
   extractExpirableTokenRemainingSeconds,
   getNextFallbackSourceIndex,
   hasExpirableHlsTokens,
+  isAniStreamHost,
   isExpirableHlsSourceUrl,
   normalizeVideoSource,
 } from '@/lib/video-sources';
@@ -2855,7 +2858,8 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
   it('A5. mantém inalterada a classificação de Maximaimg, Bunny, Mux e a propagação X-Amz-* de R2', () => {
     const anistream = normalizeVideoSource(ANISTREAM_BASE_URL, 1);
     expect(anistream?.kind).toBe('hls');
-    expect(anistream?.needsProxy).toBe(true);
+    expect(anistream?.provider).toBe('anistream');
+    expect(anistream?.needsProxy).toBe(false);
 
     const maximaimg = normalizeVideoSource(MAXIMAIMG_TEST_URL, 1);
     expect(maximaimg?.kind).toBe('hls');
@@ -2897,6 +2901,108 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     expect(r2Target.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
     expect(r2Target.searchParams.get('X-Amz-Expires')).toBe('3600');
     expect(r2Target.searchParams.get('X-Amz-Signature')).toBe('sig123');
+  });
+
+  it('A6. entrega URL direta do AniStream mesmo com force_proxy=true, preserva parâmetros e mantém proxy com headers customizados', () => {
+    expect(isAniStreamHost('app.anistream.biz')).toBe(true);
+    expect(isAniStreamHost('APP.ANISTREAM.BIZ.')).toBe(true);
+    expect(isAniStreamHost('app.anistream.biz.evil.com')).toBe(false);
+    expect(isAniStreamHost('sub.app.anistream.biz')).toBe(false);
+
+    const normalized = normalizeVideoSource(ANISTREAM_BASE_URL, 1);
+    expect(normalized?.provider).toBe('anistream');
+    expect(normalized?.kind).toBe('hls');
+    expect(normalized?.formatLabel).toBe('AniStream · HLS');
+    expect(normalized?.needsProxy).toBe(false);
+    expect(normalized?.requiresServerResolve).toBe(false);
+
+    const baseEpisode: PlayerEpisode = {
+      id: 'ep_anistream_01',
+      anime_name: 'Anime AniStream',
+      episode_number: '01',
+      opening_start_seconds: null,
+      opening_end_seconds: null,
+      title: 'Episódio 01',
+      poster_url: 'https://images.example.test/poster.jpg',
+      video_url: ANISTREAM_BASE_URL,
+      video_url_2: 'https://maximaimg.online/stream/01/index.m3u8',
+      video_url_3: 'https://cdn.example.com/generic/master.m3u8',
+      video_url_4: null,
+      video_url_5: null,
+      source_kind: null,
+      source_kind_2: null,
+      source_kind_3: null,
+      source_kind_4: null,
+      source_kind_5: null,
+      force_proxy: true,
+      force_proxy_2: true,
+      force_proxy_3: true,
+      force_proxy_4: null,
+      force_proxy_5: null,
+      is_mirror: false,
+      is_mirror_2: false,
+      is_mirror_3: false,
+      is_mirror_4: false,
+      is_mirror_5: false,
+      source_referer: null,
+      source_referer_2: null,
+      source_referer_3: null,
+      source_referer_4: null,
+      source_referer_5: null,
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+    };
+
+    // Sem headers customizados: force_proxy=true NÃO força proxy no AniStream, mas preserva nos demais provedores
+    const directRes = buildPublicEpisodeResult(baseEpisode);
+    expect(directRes.status).toBe('ok');
+    if (directRes.status !== 'ok') return;
+
+    const aniSrc = directRes.episode.sources[0];
+    expect(aniSrc.provider).toBe('anistream');
+    expect(aniSrc.needsProxy).toBe(false);
+    expect(aniSrc.playUrl).toBe(ANISTREAM_BASE_URL);
+    const parsedDirect = new URL(aniSrc.playUrl);
+    for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+      expect(parsedDirect.searchParams.get(paramName)).toBe(paramValue);
+    }
+
+    // Outros provedores mantêm proxy obrigatório quando force_proxy=true
+    const maximaSrc = directRes.episode.sources[1];
+    expect(maximaSrc.provider).toBe('maximaimg');
+    expect(maximaSrc.needsProxy).toBe(true);
+    expect(maximaSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+
+    const genericHlsSrc = directRes.episode.sources[2];
+    expect(genericHlsSrc.provider).toBe('hls');
+    expect(genericHlsSrc.needsProxy).toBe(true);
+    expect(genericHlsSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+
+    // Com source_referer customizado: AniStream utiliza proxy assinado e sanitização ALTO-03
+    const refererRes = buildPublicEpisodeResult({
+      ...baseEpisode,
+      source_referer: 'https://player-origin.example.com/',
+    });
+    expect(refererRes.status).toBe('ok');
+    if (refererRes.status !== 'ok') return;
+    const aniRefSrc = refererRes.episode.sources[0];
+    expect(aniRefSrc.provider).toBe('anistream');
+    expect(aniRefSrc.needsProxy).toBe(true);
+    expect(aniRefSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+    expect('rawUrl' in aniRefSrc).toBe(false);
+    expect('resolvedUrl' in aniRefSrc).toBe(false);
+
+    // Com pipe headers explícitos: AniStream utiliza proxy assinado
+    const pipeRes = buildPublicEpisodeResult({
+      ...baseEpisode,
+      video_url: `${ANISTREAM_BASE_URL}|Referer=https://player-origin.example.com/`,
+    });
+    expect(pipeRes.status).toBe('ok');
+    if (pipeRes.status !== 'ok') return;
+    const aniPipeSrc = pipeRes.episode.sources[0];
+    expect(aniPipeSrc.provider).toBe('anistream');
+    expect(aniPipeSrc.needsProxy).toBe(true);
+    expect(aniPipeSrc.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
   });
 });
 
