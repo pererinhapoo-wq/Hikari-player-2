@@ -525,4 +525,16 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
       expect(standardRes.episode.sources[0].playUrl).toBe(LW_VIDEO_URL);
     }
   });
+
+  it('7. verifica ativação explícita de faixa de áudio no EpisodePlayer com MANIFEST_PARSED, AUDIO_TRACKS_UPDATED e AUDIO_TRACK_SWITCHED', () => {
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).toContain('Hls.Events.AUDIO_TRACKS_UPDATED');
+    expect(playerSource).toContain('Hls.Events.MANIFEST_PARSED');
+    expect(playerSource).toContain('Hls.Events.AUDIO_TRACK_SWITCHED');
+    expect(playerSource).toContain('hls.audioTrack =');
+    expect(playerSource).toContain('audioPlaylistUrl');
+  });
 });

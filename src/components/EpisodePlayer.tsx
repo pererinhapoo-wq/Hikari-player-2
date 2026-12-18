@@ -972,6 +972,56 @@ export function EpisodePlayer({
           });
           hlsInstanceRef.current = hls;
 
+          let audioTrackSelectedRef = false;
+          const selectAudioTrackIfNeeded = () => {
+            if (audioTrackSelectedRef || !audioPlaylistUrl) return;
+            const tracks = hls.audioTracks;
+            if (!tracks || !Array.isArray(tracks) || tracks.length === 0) return;
+
+            let targetIdx = -1;
+            for (let i = 0; i < tracks.length; i++) {
+              const track = tracks[i];
+              const trackUrl = track?.url || '';
+              if (
+                audioPlaylistUrl &&
+                (trackUrl === audioPlaylistUrl ||
+                  trackUrl.includes('index-a1.m3u8') ||
+                  audioPlaylistUrl.includes(trackUrl) ||
+                  (track?.name && track.name.toLowerCase().includes('audio')))
+              ) {
+                targetIdx = i;
+                break;
+              }
+            }
+
+            if (targetIdx === -1 && tracks.length > 0) {
+              targetIdx = tracks.length > 1 ? 1 : 0;
+            }
+
+            if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
+              console.info(
+                `[Hikari Player] Ativando faixa de áudio HLS explícita (index=${targetIdx}, total=${tracks.length}).`
+              );
+              hls.audioTrack = targetIdx;
+              audioTrackSelectedRef = true;
+            }
+          };
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (cancelled) return;
+            selectAudioTrackIfNeeded();
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+            if (cancelled) return;
+            selectAudioTrackIfNeeded();
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_event, data) => {
+            if (cancelled) return;
+            console.info(`[Hikari Player] Faixa de áudio HLS alternada com sucesso (id=${(data as any)?.id ?? (data as any)?.index}).`);
+          });
+
           if (isLatencywriterDirect) {
             hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
               if (cancelled) return;
