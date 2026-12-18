@@ -14,6 +14,7 @@ import {
   DIRECT_MEDIA_HOSTS,
   extractExpirableTokenRemainingSeconds,
   hasExpirableHlsTokens,
+  isBCdnHost,
   isDirectMediaHost,
   isGoogleVideoPlaybackUrl,
   isGoogleVideoUrl,
@@ -28,6 +29,7 @@ import {
 
 export { DIRECT_MEDIA_HOSTS, isDirectMediaHost };
 const MAX_PROXY_URL_LENGTH = 8192;
+const BCDN_PROXY_UPSTREAM_TIMEOUT_MS = 12000;
 
 export const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1338,9 +1340,14 @@ async function fetchWith403RefererFallback(
     allowLearnedCache ? learnedReferer : null
   );
 
+  const isBCdnTarget = isBCdnHost(hostname);
+  const upstreamTimeoutMs = isBCdnTarget ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS : 30000;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
+    if (isBCdnTarget && incomingRequest.signal?.aborted) {
+      break;
+    }
     const candidateRef = refererCandidates[i];
     const headers: Record<string, string> = { ...baseHeaders };
     if (candidateRef) {
@@ -1356,7 +1363,8 @@ async function fetchWith403RefererFallback(
     lastResult = await fetchWithRedirects(targetUrl.toString(), {
       method: incomingRequest.method,
       headers,
-      timeoutMs: 30000,
+      timeoutMs: upstreamTimeoutMs,
+      ...(isBCdnTarget && incomingRequest.signal ? { signal: incomingRequest.signal } : {}),
     });
 
     if (lastResult.response.status !== 403) {
@@ -1395,6 +1403,10 @@ async function fetchWith403RefererFallback(
         usedFallback,
       };
     }
+  }
+
+  if (!lastResult) {
+    throw new Error('Requisição BunnyCDN cancelada pelo cliente.');
   }
 
   if (allowLearnedCache && learnedStore && learnedReferer !== null) {

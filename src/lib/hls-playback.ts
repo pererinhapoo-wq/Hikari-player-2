@@ -276,6 +276,16 @@ export const BCDN_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
 };
 
 export const BCDN_HLS_CONFIG = {
+  // Evita download extra de fragmento de teste de banda no nível 0 antes do primeiro fragmento real (default true no HLS.js v1.7.5).
+  testBandwidth: false,
+  // Evita selecionar resolução acima do tamanho real do player em telas menores durante o ABR automático (não afeta seleção manual).
+  capLevelToPlayerSize: true,
+  startFragPrefetch: true,
+  backBufferLength: 20,
+  maxBufferLength: 12,
+  maxMaxBufferLength: 30,
+  maxBufferSize: 18 * 1000 * 1000,
+  maxFragLookUpTolerance: 0.25,
   maxLoadingDelay: 2,
   maxStarvationDelay: 2,
   abrEwmaDefaultEstimate: 5e5,
@@ -286,6 +296,7 @@ export const BCDN_MAX_RECOVERY_RETRIES = 1;
 export interface BCdnStartupMetricsSnapshot {
   playToFirstRequestMs: number | null;
   manifestLoadMs: number | null;
+  playlistLoadMs: number | null;
   playToFirstFragMs: number | null;
   firstFragLoadMs: number | null;
   firstFragBufferedMs: number | null;
@@ -296,6 +307,7 @@ export interface BCdnStartupMetricsSnapshot {
 export function createBCdnStartupTracker(playStartedAtMs: number | null) {
   let firstRequestAtMs: number | null = null;
   let manifestLoadedAtMs: number | null = null;
+  let playlistLoadedAtMs: number | null = null;
   let firstFragLoadingAtMs: number | null = null;
   let firstFragLoadedAtMs: number | null = null;
   let firstFragBufferedAtMs: number | null = null;
@@ -315,6 +327,10 @@ export function createBCdnStartupTracker(playStartedAtMs: number | null) {
     markManifestLoaded(nowMs: number) {
       if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
       if (manifestLoadedAtMs === null) manifestLoadedAtMs = nowMs;
+    },
+    markPlaylistLoaded(nowMs: number) {
+      if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
+      if (playlistLoadedAtMs === null) playlistLoadedAtMs = nowMs;
     },
     markFirstFragLoading(nowMs: number) {
       if (firstRequestAtMs === null) firstRequestAtMs = nowMs;
@@ -336,6 +352,7 @@ export function createBCdnStartupTracker(playStartedAtMs: number | null) {
       return {
         playToFirstRequestMs: elapsed(firstRequestAtMs),
         manifestLoadMs: elapsed(manifestLoadedAtMs),
+        playlistLoadMs: elapsed(playlistLoadedAtMs),
         playToFirstFragMs: elapsed(firstFragLoadingAtMs),
         firstFragLoadMs:
           firstFragLoadingAtMs !== null && firstFragLoadedAtMs !== null
@@ -431,6 +448,7 @@ export interface SegmentTelemetrySnapshot {
   retryCount: number;
   timeoutCount: number;
   errorCount: number;
+  canceledCount: number;
 }
 
 const MAX_TELEMETRY_KEYS = 32;
@@ -445,6 +463,7 @@ export function createSegmentTelemetryTracker(options: {
   let retryCount = 0;
   let timeoutCount = 0;
   let errorCount = 0;
+  let canceledCount = 0;
   const inFlight = new Map<string, { startedAtMs: number; origin: string; isRetry: boolean }>();
   const recentCompleted = new Set<string>();
   const failedKeys = new Set<string>();
@@ -473,6 +492,7 @@ export function createSegmentTelemetryTracker(options: {
   };
 
   const onSeek = () => {
+    canceledCount += inFlight.size;
     inFlight.clear();
     failedKeys.clear();
   };
@@ -574,6 +594,7 @@ export function createSegmentTelemetryTracker(options: {
     retryCount,
     timeoutCount,
     errorCount,
+    canceledCount,
   });
 
   return {

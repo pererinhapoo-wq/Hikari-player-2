@@ -1446,6 +1446,10 @@ export function EpisodePlayer({
               if (cancelled) return;
               bcdnStartupTracker.markManifestLoaded(performance.now());
             });
+            hls.on(Hls.Events.LEVEL_LOADED, () => {
+              if (cancelled) return;
+              bcdnStartupTracker.markPlaylistLoaded(performance.now());
+            });
           }
 
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -2534,14 +2538,14 @@ export function EpisodePlayer({
                   if (
                     activeSource &&
                     (isDirectAniStreamHlsSource(activeSource) ||
-                      isDirectBCdnHlsSource(activeSource))
+                      isBCdnHlsSource(activeSource))
                   ) {
                     setResolvedRuntime({
                       slot: activeSource.slot,
                       mode: 'hls',
                       url: activeSource.playUrl,
                       audioUrl: activeSource.audioUrl ?? null,
-                      strategy: 'direct',
+                      strategy: activeSource.needsProxy ? 'proxy' : 'direct',
                     });
                     setIsLoadingSource(true);
                   }
@@ -2691,7 +2695,17 @@ export function EpisodePlayer({
                 emitRemoteControlVideoDiagnostic('playing', e.currentTarget, false);
                 if (seekStartTimeRef.current !== null) {
                   const seekToPlayingMs = performance.now() - seekStartTimeRef.current;
-                  console.info(`[Hikari Player Telemetry] Tempo entre seek e playing: ${seekToPlayingMs.toFixed(1)}ms`);
+                  if (activeSourceRef.current?.provider === 'bcdn') {
+                    const segSnap = segmentTelemetryRef.current?.getSnapshot();
+                    console.info('[Hikari Player Telemetry][B-CDN] Seek', {
+                      seekToPlayingMs: Math.round(seekToPlayingMs),
+                      canceledCount: segSnap?.canceledCount ?? 0,
+                      retryCount: segSnap?.retryCount ?? 0,
+                      timeoutCount: segSnap?.timeoutCount ?? 0,
+                    });
+                  } else {
+                    console.info(`[Hikari Player Telemetry] Tempo entre seek e playing: ${seekToPlayingMs.toFixed(1)}ms`);
+                  }
                   seekStartTimeRef.current = null;
                 }
                 if (!hasPlaybackStartedRef.current) {
@@ -2704,6 +2718,7 @@ export function EpisodePlayer({
                       retryCount: segSnap?.retryCount ?? 0,
                       timeoutCount: segSnap?.timeoutCount ?? 0,
                       errorCount: segSnap?.errorCount ?? 0,
+                      canceledCount: segSnap?.canceledCount ?? 0,
                     });
                   }
                   const startAnchor = playClickedAtRef.current ?? sourceLoadStartedAtRef.current;

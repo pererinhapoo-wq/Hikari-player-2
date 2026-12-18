@@ -409,17 +409,27 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxTimeToFirstByteMs).toBe(5000);
     expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxLoadTimeMs).toBe(8000);
     expect(BCDN_HLS_LOAD_POLICIES.fragLoadPolicy.default.maxLoadTimeMs).toBe(18000);
+    expect(BCDN_HLS_CONFIG.testBandwidth).toBe(false);
+    expect(BCDN_HLS_CONFIG.capLevelToPlayerSize).toBe(true);
+    expect(BCDN_HLS_CONFIG.startFragPrefetch).toBe(true);
+    expect(BCDN_HLS_CONFIG.maxBufferLength).toBe(12);
+    expect(BCDN_HLS_CONFIG.maxMaxBufferLength).toBe(30);
+    expect(BCDN_HLS_CONFIG.backBufferLength).toBe(20);
+    expect(BCDN_HLS_CONFIG.maxFragLookUpTolerance).toBe(0.25);
     expect(BCDN_HLS_CONFIG.maxLoadingDelay).toBe(2);
     expect(BCDN_HLS_CONFIG.maxStarvationDelay).toBe(2);
 
     const tracker = createBCdnStartupTracker(1000);
     tracker.markFirstRequest(1020);
     tracker.markManifestLoaded(1140);
-    tracker.markFirstFragLoading(1160);
+    tracker.markPlaylistLoaded(1210);
+    tracker.markFirstFragLoading(1220);
     tracker.markFirstFragLoaded(1380);
     tracker.markFirstFragBuffered(1400);
     tracker.markFirstFrame(1430);
     tracker.markPlaybackStarted(1450);
+    expect(tracker.getSnapshot().manifestLoadMs).toBe(140);
+    expect(tracker.getSnapshot().playlistLoadMs).toBe(210);
     expect(tracker.getSnapshot().playbackStartMs).toBe(450);
 
     const segTracker = createSegmentTelemetryTracker({ playStartedAtMs: 1000, deliveryMode: 'direct' });
@@ -430,6 +440,8 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     });
     expect(loading.origin).toBe('https://vz-123.b-cdn.net');
     expect(loading.origin).not.toContain('SECRET');
+    segTracker.onSeek();
+    expect(segTracker.getSnapshot().canceledCount).toBe(1);
     expect(getSafeRequestOrigin('/api/proxy/stream?url=https%3A%2F%2Fvz-123.b-cdn.net%2Fseg0.ts%3Ftoken%3DSECRET')).toBe('proxy:https://vz-123.b-cdn.net');
 
     expect(isFragmentStaleForSeek({ start: 56, end: 62 }, 300)).toBe(true);
@@ -471,6 +483,8 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(playerSource).not.toContain('Tentando reprodução via proxy do servidor...');
     expect(playerSource).toContain("switchReason: 'proxy_fallback'");
     expect(playerSource).toContain('url: source.proxyPlayUrl');
+    expect(playerSource).toContain('isBCdnHlsSource(activeSource)');
+    expect(playerSource).toContain("strategy: activeSource.needsProxy ? 'proxy' : 'direct'");
   });
 
   it('7. preserva integralmente AniStream, Latencywriter e remote_control.php', () => {
@@ -492,5 +506,72 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     if (lwEp.status !== 'ok') return;
     expect(lwEp.episode.sources[0].proxyPlayUrl).toMatch(/^\/api\/proxy\/stream\?/);
     expect(canUseProxyFallback(lwEp.episode.sources[0], 'direct', false)).toBe(true);
+  });
+
+  it('8. proxy encaminha AbortSignal e usa timeout de 12s exclusivamente para *.b-cdn.net sem afetar outras fontes', async () => {
+    const bcdnEp = buildPublicEpisodeResult(
+      makeEpisodeRow({
+        video_url: `${BCDN_SIGNED_URL}|Referer=https://player.example/`,
+      }) as any
+    );
+    expect(bcdnEp.status).toBe('ok');
+    if (bcdnEp.status !== 'ok') return;
+    const bcdnProxyPath = bcdnEp.episode.sources[0].playUrl;
+
+    const controller = new AbortController();
+    let seenBcdnInit: (RequestInit & { timeoutMs?: number }) | undefined;
+    const bcdnRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${bcdnProxyPath}`, { signal: controller.signal }),
+      {
+        fetchWithRedirects: async (url, init) => {
+          seenBcdnInit = init;
+          return {
+            finalUrl: url,
+            response: new Response('#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST', {
+              status: 200,
+              headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+            }),
+          };
+        },
+      }
+    );
+    expect(bcdnRes.status).toBe(200);
+    expect(seenBcdnInit?.timeoutMs).toBe(12000);
+    expect(seenBcdnInit?.signal).toBeDefined();
+
+    // Se o cliente já abortou (ex.: seek 1m -> 4m), não dispara fetch upstream nem loop de Referer
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const fetchOnAborted = vi.fn();
+    const abortedRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${bcdnProxyPath}`, { signal: abortedController.signal }),
+      { fetchWithRedirects: fetchOnAborted }
+    );
+    expect(fetchOnAborted).not.toHaveBeenCalled();
+    expect(abortedRes.status).toBe(502);
+
+    // Outras fontes (ex.: Latencywriter) mantêm timeout padrão de 30s intacto
+    const lwEp = buildPublicEpisodeResult(
+      makeEpisodeRow({
+        video_url: LW_URL,
+        source_referer: 'https://player.example/',
+      }) as any
+    );
+    expect(lwEp.status).toBe('ok');
+    if (lwEp.status !== 'ok') return;
+    let seenLwInit: (RequestInit & { timeoutMs?: number }) | undefined;
+    await handleProxyStreamRequest(new Request(`http://localhost${lwEp.episode.sources[0].playUrl}`), {
+      fetchWithRedirects: async (url, init) => {
+        seenLwInit = init;
+        return {
+          finalUrl: url,
+          response: new Response('#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST', {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      },
+    });
+    expect(seenLwInit?.timeoutMs).toBe(30000);
   });
 });
