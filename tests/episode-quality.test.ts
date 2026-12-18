@@ -623,7 +623,7 @@ describe('Seleção de qualidade por episódio', () => {
       path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
       'utf8'
     );
-    expect(playerSource).toContain('data-quality-control');
+    expect(playerSource).toContain('data-settings-control');
     expect(playerSource).toContain('showQualitySelector');
     expect(playerSource).toContain('pendingQualityRestoreRef');
     expect(playerSource).toContain('startPosition: pendingStartTime');

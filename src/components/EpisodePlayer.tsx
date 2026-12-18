@@ -9,6 +9,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Settings,
   SkipForward,
   Volume2,
   VolumeX,
@@ -78,7 +79,7 @@ interface EpisodePlayerProps {
   openingEndSeconds?: number | null;
 }
 
-const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -183,8 +184,7 @@ export function EpisodePlayer({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
-  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
-  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
 
   const selectableQualities = useMemo(
     () => getSelectableQualities(qualities),
@@ -235,11 +235,8 @@ export function EpisodePlayer({
   const playbackRateRef = useRef(playbackRate);
   playbackRateRef.current = playbackRate;
 
-  const speedMenuOpenRef = useRef(speedMenuOpen);
-  speedMenuOpenRef.current = speedMenuOpen;
-
-  const qualityMenuOpenRef = useRef(qualityMenuOpen);
-  qualityMenuOpenRef.current = qualityMenuOpen;
+  const settingsMenuOpenRef = useRef(settingsMenuOpen);
+  settingsMenuOpenRef.current = settingsMenuOpen;
 
   const isSeekingRef = useRef(isSeeking);
   isSeekingRef.current = isSeeking;
@@ -305,7 +302,7 @@ export function EpisodePlayer({
     clearHideControlsTimer();
     if (
       !isPlaying ||
-      speedMenuOpenRef.current ||
+      settingsMenuOpenRef.current ||
       isSeekingRef.current ||
       isAdjustingVolumeRef.current ||
       isHoveringControlsRef.current
@@ -317,7 +314,7 @@ export function EpisodePlayer({
         isMountedRef.current &&
         videoRef.current &&
         !videoRef.current.paused &&
-        !speedMenuOpenRef.current &&
+        !settingsMenuOpenRef.current &&
         !isSeekingRef.current &&
         !isAdjustingVolumeRef.current &&
         !isHoveringControlsRef.current
@@ -619,8 +616,7 @@ export function EpisodePlayer({
             isMountedRef.current &&
             videoRef.current &&
             !videoRef.current.paused &&
-            !speedMenuOpenRef.current &&
-            !qualityMenuOpenRef.current &&
+            !settingsMenuOpenRef.current &&
             !isSeekingRef.current &&
             !isAdjustingVolumeRef.current &&
             !isHoveringControlsRef.current
@@ -647,8 +643,7 @@ export function EpisodePlayer({
 
     if (
       !isPlaying ||
-      speedMenuOpen ||
-      qualityMenuOpen ||
+      settingsMenuOpen ||
       isSeeking ||
       isAdjustingVolume ||
       isHoveringControls
@@ -663,8 +658,7 @@ export function EpisodePlayer({
     hasStarted,
     resolvedRuntime?.mode,
     isPlaying,
-    speedMenuOpen,
-    qualityMenuOpen,
+    settingsMenuOpen,
     isSeeking,
     isAdjustingVolume,
     isHoveringControls,
@@ -686,23 +680,20 @@ export function EpisodePlayer({
     };
   }, [isAdjustingVolume]);
 
-  // Close speed and quality menus when clicking outside
+  // Close settings menu when clicking outside
   useEffect(() => {
-    if (!speedMenuOpen && !qualityMenuOpen) return;
+    if (!settingsMenuOpen) return;
     const handleClickOutside = (e: MouseEvent | TouchEvent) => {
       const target = e.target as HTMLElement | null;
-      if (!target?.closest('[data-speed-control]')) {
-        setSpeedMenuOpen(false);
-      }
-      if (!target?.closest('[data-quality-control]')) {
-        setQualityMenuOpen(false);
+      if (!target?.closest('[data-settings-control]')) {
+        setSettingsMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', handleClickOutside);
     return () => {
       document.removeEventListener('pointerdown', handleClickOutside);
     };
-  }, [speedMenuOpen, qualityMenuOpen]);
+  }, [settingsMenuOpen]);
 
   const triggerFailover = useCallback(
     (failedSlot: number, reason: string, errorKind: 'iframe' | 'media' = 'media') => {
@@ -1840,7 +1831,7 @@ export function EpisodePlayer({
       if (videoRef.current) {
         videoRef.current.playbackRate = rate;
       }
-      setSpeedMenuOpen(false);
+      setSettingsMenuOpen(false);
       reportActivity();
     },
     [reportActivity]
@@ -1850,7 +1841,7 @@ export function EpisodePlayer({
     (quality: VideoQualityKey) => {
       const targetEntry = selectableQualities.find((entry) => entry.quality === quality);
       if (!targetEntry) return;
-      setQualityMenuOpen(false);
+      setSettingsMenuOpen(false);
       if (selectedQuality === quality) {
         reportActivity();
         return;
@@ -2066,11 +2057,8 @@ export function EpisodePlayer({
         return;
       }
 
-      if (speedMenuOpenRef.current) {
-        setSpeedMenuOpen(false);
-      }
-      if (qualityMenuOpenRef.current) {
-        setQualityMenuOpen(false);
+      if (settingsMenuOpenRef.current) {
+        setSettingsMenuOpen(false);
       }
 
       const container = containerRef.current;
@@ -2215,10 +2203,9 @@ export function EpisodePlayer({
         return;
       }
 
-      if (e.key === 'Escape' && (speedMenuOpenRef.current || qualityMenuOpenRef.current)) {
+      if (e.key === 'Escape' && settingsMenuOpenRef.current) {
         e.preventDefault();
-        setSpeedMenuOpen(false);
-        setQualityMenuOpen(false);
+        setSettingsMenuOpen(false);
         reportActivity();
         return;
       }
@@ -2302,7 +2289,7 @@ export function EpisodePlayer({
     setFatalErrorKind(null);
     pendingQualityRestoreRef.current = null;
     setSelectedQuality(null);
-    setQualityMenuOpen(false);
+    setSettingsMenuOpen(false);
     setIframeLoaded(false);
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(index);
@@ -2358,7 +2345,7 @@ export function EpisodePlayer({
   const displayedTime = scrubTime ?? currentTime;
 
   const isControlsOverlayVisible =
-    controlsVisible || speedMenuOpen || qualityMenuOpen || isSeeking || isAdjustingVolume;
+    controlsVisible || settingsMenuOpen || isSeeking || isAdjustingVolume;
 
   const showSkipOpening = isOpeningSkipVisible({
     currentTime,
@@ -3124,98 +3111,86 @@ export function EpisodePlayer({
                   </div>
                 </div>
 
-                {/* Right controls: Quality (when >= 2) + Speed + Fullscreen */}
+                {/* Right controls: Settings (Quality + Speed) + Fullscreen */}
                 <div className="flex items-center gap-1 relative shrink-0">
-                  {showQualitySelector && (
-                    <div className="relative" data-quality-control>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSpeedMenuOpen(false);
-                          setQualityMenuOpen((prev) => !prev);
-                        }}
-                        aria-label="Qualidade de vídeo"
-                        aria-expanded={qualityMenuOpen}
-                        className={`px-1.5 sm:px-2 h-7 sm:h-8 rounded-lg text-[11px] sm:text-xs font-mono tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center ${
-                          qualityMenuOpen
-                            ? 'bg-[#a855f7]/30 text-white border border-[#a855f7]/60'
-                            : 'text-slate-200 hover:text-white hover:bg-white/10 border border-transparent'
-                        }`}
-                      >
-                        {selectedQualityEntry?.label ?? 'Qualidade'}
-                      </button>
-
-                      {qualityMenuOpen && (
-                        <div
-                          role="menu"
-                          aria-label="Opções de qualidade"
-                          className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-lg p-1 shadow-2xl min-w-[68px] sm:min-w-[76px] max-h-[140px] sm:max-h-[160px] overflow-y-auto z-40 space-y-0.5"
-                        >
-                          {selectableQualities.map((entry) => {
-                            const isSelected = selectedQuality === entry.quality;
-                            return (
-                              <button
-                                key={entry.quality}
-                                type="button"
-                                role="menuitem"
-                                onClick={() => selectQuality(entry.quality)}
-                                className={`w-full text-center px-1.5 py-1 rounded-md text-[11px] sm:text-xs font-mono tabular-nums transition-colors cursor-pointer ${
-                                  isSelected
-                                    ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
-                                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                                }`}
-                              >
-                                {entry.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="relative" data-speed-control>
+                  <div className="relative" data-settings-control>
                     <button
                       type="button"
-                      onClick={() => {
-                        setQualityMenuOpen(false);
-                        setSpeedMenuOpen((prev) => !prev);
-                      }}
-                      aria-label="Velocidade de reprodução"
-                      aria-expanded={speedMenuOpen}
-                      className={`px-1.5 sm:px-2 h-7 sm:h-8 rounded-lg text-[11px] sm:text-xs font-mono tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center ${
-                        speedMenuOpen
+                      onClick={() => setSettingsMenuOpen((prev) => !prev)}
+                      aria-label="Configurações de reprodução"
+                      aria-expanded={settingsMenuOpen}
+                      className={`w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg sm:rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer shrink-0 ${
+                        settingsMenuOpen
                           ? 'bg-[#a855f7]/30 text-white border border-[#a855f7]/60'
                           : 'text-slate-200 hover:text-white hover:bg-white/10 border border-transparent'
                       }`}
                     >
-                      {playbackRate}x
+                      <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                     </button>
 
-                    {speedMenuOpen && (
+                    {settingsMenuOpen && (
                       <div
                         role="menu"
-                        aria-label="Opções de velocidade"
-                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-lg p-1 shadow-2xl min-w-[62px] sm:min-w-[68px] max-h-[140px] sm:max-h-[160px] overflow-y-auto z-40 space-y-0.5"
+                        aria-label="Configurações"
+                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-2.5 shadow-2xl min-w-[140px] sm:min-w-[160px] max-h-[240px] overflow-y-auto z-40 space-y-3 text-xs"
                       >
-                        {SPEED_OPTIONS.map((rate) => {
-                          const isSelected = playbackRate === rate;
-                          return (
-                            <button
-                              key={rate}
-                              type="button"
-                              role="menuitem"
-                              onClick={() => changePlaybackRate(rate)}
-                              className={`w-full text-center px-1.5 py-1 rounded-md text-[11px] sm:text-xs font-mono tabular-nums transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
-                                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                              }`}
-                            >
-                              {rate}x
-                            </button>
-                          );
-                        })}
+                        {showQualitySelector && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider px-1">
+                              Qualidade
+                            </div>
+                            <div className="space-y-0.5">
+                              {selectableQualities.map((entry) => {
+                                const isSelected = selectedQuality === entry.quality;
+                                return (
+                                  <button
+                                    key={entry.quality}
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => selectQuality(entry.quality)}
+                                    className={`w-full text-left px-2 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                      isSelected
+                                        ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                    }`}
+                                  >
+                                    <span>{entry.label}</span>
+                                    {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {showQualitySelector && <div className="border-t border-white/10 my-1" />}
+
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider px-1">
+                            Velocidade
+                          </div>
+                          <div className="space-y-0.5">
+                            {SPEED_OPTIONS.map((rate) => {
+                              const isSelected = playbackRate === rate;
+                              return (
+                                <button
+                                  key={rate}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => changePlaybackRate(rate)}
+                                  className={`w-full text-left px-2 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                    isSelected
+                                      ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{rate}x</span>
+                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
