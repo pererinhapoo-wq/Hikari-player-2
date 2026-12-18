@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -18,7 +19,7 @@ import {
 import { buildSignedProxyPath } from '@/lib/proxy-signing';
 import { applySecurityHeaders } from '@/lib/security-headers';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
-import { isAllowedProxyMediaUrl } from '@/lib/ssrf';
+import { isAllowedProxyMediaUrl, safeFetchWithRedirects } from '@/lib/ssrf';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import type { PlayerEpisode } from '@/lib/types';
 import {
@@ -498,12 +499,13 @@ describe('Compatibilidade MP4 remote_control.php', () => {
         timeoutMs?: number;
         headers?: Record<string, string>;
       };
-      expect(activeInit.signal).toBe(activeReq.signal);
+      expect(activeInit.signal).toBeDefined();
       expect(activeInit.signal?.aborted).toBe(false);
       activeController.abort();
       expect(activeInit.signal?.aborted).toBe(true);
       expect(activeInit.timeoutMs).toBe(30000);
       expect(activeInit.headers?.['Range']).toBe('bytes=1000-1003');
+      await activeRes.body?.cancel();
 
       // 12b. Abort antes da tentativa não dispara fetch upstream
       const abortedController = new AbortController();
@@ -552,6 +554,54 @@ describe('Compatibilidade MP4 remote_control.php', () => {
       };
       expect(regularInit.signal).toBeUndefined();
       expect(regularInit.timeoutMs).toBe(30000);
+
+      // 12d. Cancelar res.body.cancel() (mesmo SEM abortar request.signal) cancela o stream upstream e aborta init.signal
+      let upstreamCanceled = false;
+      let chunksPulled = 0;
+      const progressiveUpstream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          controller.enqueue(new Uint8Array([chunksPulled, 0x02, 0x03, 0x04]));
+        },
+        cancel() {
+          upstreamCanceled = true;
+        },
+      });
+      let capturedStreamInit: { signal?: AbortSignal } | undefined;
+      const streamRes = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedRemotePath}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=4096-' },
+        }),
+        {
+          fetchWithRedirects: async (_url, init) => {
+            capturedStreamInit = init;
+            return {
+              finalUrl: REMOTE_CONTROL_URL,
+              response: new Response(progressiveUpstream, {
+                status: 206,
+                headers: {
+                  'Content-Type': 'video/mp4',
+                  'Content-Range': 'bytes 4096-1048575/1048576',
+                  'Content-Length': '1044480',
+                  'Accept-Ranges': 'bytes',
+                },
+              }),
+            };
+          },
+        }
+      );
+      expect(streamRes.status).toBe(206);
+      expect(capturedStreamInit?.signal?.aborted).toBe(false);
+      const reader = streamRes.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(firstChunk.done).toBe(false);
+      expect(firstChunk.value).toEqual(new Uint8Array([1, 0x02, 0x03, 0x04]));
+      // Não deve ter acumulado o restante do arquivo em memória
+      expect(chunksPulled).toBeLessThanOrEqual(2);
+      await reader.cancel('seek');
+      expect(capturedStreamInit?.signal?.aborted).toBe(true);
+      expect(upstreamCanceled).toBe(true);
     } finally {
       if (prevSecret === undefined) {
         delete process.env.SESSION_SECRET;
@@ -560,4 +610,225 @@ describe('Compatibilidade MP4 remote_control.php', () => {
       }
     }
   });
+
+  it('13. Worker Cloudflare trata remote_control.php com no-store, sem cache de edge, video/mp4 e cancelamento upstream', async () => {
+    const workerModule = await import('../worker/src/index');
+    const secret = 'test-worker-remote-control-secret-1234567890';
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const sig = await workerModule.createWorkerProxySignature(REMOTE_CONTROL_URL, exp, secret);
+    const workerUrl = `https://worker.example/api/proxy/stream?url=${encodeURIComponent(REMOTE_CONTROL_URL)}&exp=${exp}&sig=${sig}`;
+
+    expect(workerModule.isWorkerRemoteControlMp4Url(REMOTE_CONTROL_URL)).toBe(true);
+
+    let workerUpstreamCanceled = false;
+    let capturedWorkerInit: { signal?: AbortSignal; cf?: { cacheEverything?: boolean; cacheTtl?: number }; headers?: HeadersInit } | undefined;
+    const workerUpstreamBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array([0x00, 0x00, 0x00, 0x18]));
+      },
+      cancel() {
+        workerUpstreamCanceled = true;
+      },
+    });
+    const edgeCache = {
+      match: vi.fn(async () => undefined),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const workerRes = await workerModule.handleWorkerProxyRequest(
+      new Request(workerUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=500000-' },
+      }),
+      { PLAYER_SESSION_SECRET: secret },
+      undefined,
+      {
+        edgeCache,
+        fetcher: async (_input, init) => {
+          capturedWorkerInit = init;
+          return new Response(workerUpstreamBody, {
+            status: 206,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Range': 'bytes 500000-999999/1000000',
+              'Content-Length': '500000',
+              'Accept-Ranges': 'bytes',
+            },
+          });
+        },
+      }
+    );
+
+    expect(workerRes.status).toBe(206);
+    expect(workerRes.headers.get('content-type')).toBe('video/mp4');
+    expect(workerRes.headers.get('cache-control')).toBe('no-store');
+    expect(workerRes.headers.get('cdn-cache-control')).toBe('no-store');
+    expect(capturedWorkerInit?.cf).toEqual({ cacheEverything: false, cacheTtl: 0 });
+    expect(edgeCache.put).not.toHaveBeenCalled();
+    expect(new Headers(capturedWorkerInit?.headers).get('range')).toBe('bytes=500000-');
+
+    const workerReader = workerRes.body!.getReader();
+    const first = await workerReader.read();
+    expect(first.done).toBe(false);
+    expect(capturedWorkerInit?.signal?.aborted).toBe(false);
+    await workerReader.cancel('seek');
+    expect(capturedWorkerInit?.signal?.aborted).toBe(true);
+    expect(workerUpstreamCanceled).toBe(true);
+  });
+
+  it('14. preserva Range e AbortSignal através de redirect 302 e encerra socket HTTP upstream real ao cancelar stream', async () => {
+    // 14a. Verifica safeFetchWithRedirects através de um redirect 302 real (com fetch simulado para hosts externos públicos)
+    const redirectUrl =
+      'https://edge-b.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2Fanime%2Fep01.mp4&cv3=ghi789&cv4=jkl012';
+    const hopCalls: Array<{ url: string; range: string | null; signal?: AbortSignal | null }> = [];
+    let redirectBodyCanceled = false;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      hopCalls.push({
+        url,
+        range: new Headers(init?.headers).get('range'),
+        signal: init?.signal,
+      });
+      if (hopCalls.length === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              redirectBodyCanceled = true;
+            },
+          }),
+          {
+            status: 302,
+            headers: { Location: redirectUrl },
+          }
+        );
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new Uint8Array([0x00, 0x00, 0x00, 0x18]));
+          },
+        }),
+        {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Range': 'bytes 1000000-1999999/2000000',
+            'Content-Length': '1000000',
+            'Accept-Ranges': 'bytes',
+          },
+        }
+      );
+    }) as typeof fetch;
+
+    const prevSecret = process.env.SESSION_SECRET;
+    process.env.SESSION_SECRET = 'test-remote-control-redirect-secret-1234567890';
+    try {
+      const signedRemotePath = buildSignedProxyPath(REMOTE_CONTROL_URL);
+      const res302 = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedRemotePath}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=1000000-' },
+        }),
+        { fetchWithRedirects: safeFetchWithRedirects }
+      );
+      expect(res302.status).toBe(206);
+      expect(res302.headers.get('content-range')).toBe('bytes 1000000-1999999/2000000');
+      expect(hopCalls).toHaveLength(2);
+      expect(hopCalls[0].url).toBe(REMOTE_CONTROL_URL);
+      expect(hopCalls[1].url).toBe(redirectUrl);
+      expect(hopCalls[0].range).toBe('bytes=1000000-');
+      expect(hopCalls[1].range).toBe('bytes=1000000-');
+      expect(redirectBodyCanceled).toBe(true);
+      expect(hopCalls[1].signal?.aborted).toBe(false);
+
+      const r302 = res302.body!.getReader();
+      await r302.read();
+      await r302.cancel('seek');
+      expect(hopCalls[1].signal?.aborted).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevSecret === undefined) {
+        delete process.env.SESSION_SECRET;
+      } else {
+        process.env.SESSION_SECRET = prevSecret;
+      }
+    }
+
+    // 14b. Verifica encerramento real de socket HTTP (node:http) ao chamar reader.cancel() no stream retornado pelo proxy
+    let serverCloseResolve!: () => void;
+    const serverClosed = new Promise<void>((resolve) => {
+      serverCloseResolve = resolve;
+    });
+    let serverInterval: ReturnType<typeof setInterval> | undefined;
+    const server = http.createServer((req, res) => {
+      const rangeHeader = req.headers.range ?? 'none';
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 4096-1048575/1048576',
+        'Content-Length': '1044480',
+        'Accept-Ranges': 'bytes',
+        'X-Echo-Range': String(rangeHeader),
+      });
+      res.write(Buffer.alloc(16, 0xaa));
+      serverInterval = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write(Buffer.alloc(16, 0xbb));
+        }
+      }, 20);
+      res.on('close', () => {
+        if (serverInterval) clearInterval(serverInterval);
+        serverCloseResolve();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Falha ao obter porta local do servidor HTTP de teste.');
+    }
+    const localUpstreamUrl = `http://127.0.0.1:${addr.port}/remote_control.php`;
+
+    const prevSecret2 = process.env.SESSION_SECRET;
+    process.env.SESSION_SECRET = 'test-remote-control-http-close-secret-1234567890';
+    try {
+      const signedRemotePath = buildSignedProxyPath(REMOTE_CONTROL_URL);
+      const resHttp = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedRemotePath}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=4096-' },
+        }),
+        {
+          fetchWithRedirects: async (_url, init) => {
+            const response = await origFetch(localUpstreamUrl, {
+              headers: init?.headers,
+              signal: init?.signal,
+            });
+            return { finalUrl: REMOTE_CONTROL_URL, response };
+          },
+        }
+      );
+      expect(resHttp.status).toBe(206);
+      const reader = resHttp.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      await reader.cancel('seek');
+
+      const closedInTime = await Promise.race([
+        serverClosed.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
+      ]);
+      expect(closedInTime).toBe(true);
+    } finally {
+      if (serverInterval) clearInterval(serverInterval);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevSecret2 === undefined) {
+        delete process.env.SESSION_SECRET;
+      } else {
+        process.env.SESSION_SECRET = prevSecret2;
+      }
+    }
+  });
 });
+

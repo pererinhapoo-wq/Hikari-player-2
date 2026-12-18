@@ -918,7 +918,8 @@ async function handleInspectedUpstreamResponse(
   nowSeconds = Math.floor(Date.now() / 1000),
   detectExpirable: (input: string) => boolean = hasExpirableHlsTokens,
   propagatedOrigin?: string | null,
-  propagatedUserAgent?: string | null
+  propagatedUserAgent?: string | null,
+  onCancel?: () => void
 ): Promise<Response> {
   const finalParsed = new URL(finalUrl);
   const visitedPlaylistUrls = new Set<string>([sourceTargetUrl, finalUrl]);
@@ -1152,6 +1153,13 @@ async function handleInspectedUpstreamResponse(
         await reader.cancel();
       } catch {
         // Ignorar erro de cancelamento do stream
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignorar erro ao liberar reader
+        }
+        onCancel?.();
       }
     },
   });
@@ -1159,6 +1167,199 @@ async function handleInspectedUpstreamResponse(
   return new Response(passthroughStream, {
     status: upstream.status,
     headers: outHeaders,
+  });
+}
+
+let nextRemoteControlProxyStreamId = 0;
+const activeRemoteControlProxyStreams = new Set<number>();
+
+function sanitizeRangeHeaderForLog(rawRange: string | null): string {
+  if (!rawRange) return 'none';
+  const trimmed = rawRange.trim();
+  const match = /^bytes=\d*-\d*$/i.exec(trimmed);
+  return match ? trimmed.toLowerCase() : 'invalid';
+}
+
+function sanitizeContentRangeHeaderForLog(rawContentRange: string | null): string {
+  if (!rawContentRange) return 'none';
+  const trimmed = rawContentRange.trim();
+  const match = /^bytes\s+(?:\d+-\d+|\*)\/(?:\d+|\*)$/i.exec(trimmed);
+  return match ? trimmed.toLowerCase() : 'present';
+}
+
+function createRemoteControlAbortBridge(incomingSignal?: AbortSignal | null) {
+  const controller = new AbortController();
+  const onIncomingAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (incomingSignal) {
+    if (incomingSignal.aborted) {
+      controller.abort();
+    } else {
+      incomingSignal.addEventListener('abort', onIncomingAbort, { once: true });
+    }
+  }
+  const cleanup = () => {
+    if (incomingSignal) {
+      incomingSignal.removeEventListener('abort', onIncomingAbort);
+    }
+  };
+  return { controller, cleanup };
+}
+
+function createAbortableRemoteControlStream(params: {
+  upstreamBody: ReadableStream<Uint8Array>;
+  upstreamController: AbortController;
+  cleanupAbortListener: () => void;
+  incomingSignal?: AbortSignal | null;
+  streamId: number;
+  startedAtMs: number;
+  headersTtfbMs: number;
+  requestedRange: string;
+  httpStatus: number;
+  contentRange: string;
+  contentLength: number | null;
+}): ReadableStream<Uint8Array> {
+  const {
+    upstreamBody,
+    upstreamController,
+    cleanupAbortListener,
+    incomingSignal,
+    streamId,
+    startedAtMs,
+    headersTtfbMs,
+    requestedRange,
+    httpStatus,
+    contentRange,
+    contentLength,
+  } = params;
+
+  const reader = upstreamBody.getReader();
+  let closed = false;
+  let bytesSent = 0;
+  let firstByteMs: number | null = null;
+
+  const releaseReader = () => {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignorar erro se lock já foi liberado
+    }
+  };
+
+  const finalize = async (
+    outcome: 'upstream_end' | 'client_abort' | 'stream_cancel' | 'stream_error',
+    reason?: unknown
+  ) => {
+    if (closed) return;
+    closed = true;
+    cleanupAbortListener();
+    if (incomingSignal) {
+      incomingSignal.removeEventListener('abort', onClientAbort);
+    }
+    activeRemoteControlProxyStreams.delete(streamId);
+
+    if (outcome !== 'upstream_end') {
+      if (!upstreamController.signal.aborted) {
+        upstreamController.abort();
+      }
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Ignorar erro ao cancelar reader upstream
+      }
+    }
+    releaseReader();
+
+    console.info('[Hikari Player Proxy MP4][remote_control]', {
+      phase: 'stream_end',
+      streamId,
+      outcome,
+      range: requestedRange,
+      status: httpStatus,
+      contentRange,
+      contentLength,
+      headersTtfbMs,
+      firstByteMs,
+      bytesSent,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAtMs)),
+      activeAfter: activeRemoteControlProxyStreams.size,
+    });
+  };
+
+  const onClientAbort = () => {
+    void finalize('client_abort', 'client_abort');
+  };
+
+  if (incomingSignal) {
+    if (incomingSignal.aborted) {
+      void finalize('client_abort', 'client_abort');
+    } else {
+      incomingSignal.addEventListener('abort', onClientAbort, { once: true });
+    }
+  }
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (closed) {
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (incomingSignal?.aborted || upstreamController.signal.aborted) {
+        await finalize('client_abort', 'client_abort');
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (closed) {
+          return;
+        }
+        if (done) {
+          await finalize('upstream_end');
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          if (firstByteMs === null) {
+            firstByteMs = Math.max(0, Math.round(performance.now() - startedAtMs));
+          }
+          bytesSent += value.byteLength;
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        if (!closed) {
+          await finalize(
+            incomingSignal?.aborted || upstreamController.signal.aborted
+              ? 'client_abort'
+              : 'stream_error',
+            err
+          );
+          try {
+            controller.error(err);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+    async cancel(reason) {
+      await finalize('stream_cancel', reason);
+    },
   });
 }
 
@@ -1278,7 +1479,8 @@ async function fetchWith403RefererFallback(
   customReferer?: string | null,
   learnedStore?: LearnedRefererStore | null,
   customOrigin?: string | null,
-  customUserAgent?: string | null
+  customUserAgent?: string | null,
+  externalAbortSignal?: AbortSignal | null
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -1342,12 +1544,17 @@ async function fetchWith403RefererFallback(
 
   const isBCdnTarget = isBCdnHost(hostname);
   const isRemoteControlTarget = isRemoteControlMp4Url(targetUrl);
+  const effectiveAbortSignal = isRemoteControlTarget
+    ? (externalAbortSignal ?? incomingRequest.signal ?? null)
+    : isBCdnTarget
+      ? (incomingRequest.signal ?? null)
+      : null;
   const shouldForwardClientAbort = isBCdnTarget || isRemoteControlTarget;
   const upstreamTimeoutMs = isBCdnTarget ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS : 30000;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
-    if (shouldForwardClientAbort && incomingRequest.signal?.aborted) {
+    if (shouldForwardClientAbort && (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted)) {
       break;
     }
     const candidateRef = refererCandidates[i];
@@ -1366,8 +1573,8 @@ async function fetchWith403RefererFallback(
       method: incomingRequest.method,
       headers,
       timeoutMs: upstreamTimeoutMs,
-      ...(shouldForwardClientAbort && incomingRequest.signal
-        ? { signal: incomingRequest.signal }
+      ...(shouldForwardClientAbort && effectiveAbortSignal
+        ? { signal: effectiveAbortSignal }
         : {}),
     });
 
@@ -1523,6 +1730,16 @@ export async function handleProxyStreamRequest(
     return buildProxyErrorResponse('Assinatura de expiração do proxy inválida.', 403);
   }
 
+  const remoteControlAbortBridgeRef: {
+    current: ReturnType<typeof createRemoteControlAbortBridge> | null;
+    streamId: number | null;
+    handedOffToStream: boolean;
+  } = {
+    current: null,
+    streamId: null,
+    handedOffToStream: false,
+  };
+
   try {
     const targetUrl = new URL(urlCheck.normalizedUrl);
     if (
@@ -1531,6 +1748,26 @@ export async function handleProxyStreamRequest(
       !isAllowedProxyMediaUrl(targetUrl)
     ) {
       return buildProxyErrorResponse('Extensão de destino não permitida no proxy.', 403);
+    }
+
+    const isRemoteControlTarget = isRemoteControlMp4Url(targetUrl);
+    const rcStartedAtMs = isRemoteControlTarget ? performance.now() : 0;
+    const rcRequestedRange = isRemoteControlTarget
+      ? sanitizeRangeHeaderForLog(request.headers.get('range'))
+      : 'none';
+    if (isRemoteControlTarget) {
+      const bridge = createRemoteControlAbortBridge(request.signal);
+      const streamId = ++nextRemoteControlProxyStreamId;
+      remoteControlAbortBridgeRef.current = bridge;
+      remoteControlAbortBridgeRef.streamId = streamId;
+      activeRemoteControlProxyStreams.add(streamId);
+      console.info('[Hikari Player Proxy MP4][remote_control]', {
+        phase: 'request_start',
+        streamId,
+        method: request.method,
+        range: rcRequestedRange,
+        activeCount: activeRemoteControlProxyStreams.size,
+      });
     }
 
     const {
@@ -1547,8 +1784,35 @@ export async function handleProxyStreamRequest(
       refCheck.referer,
       learnedStore,
       origCheck.origin,
-      uaCheck.userAgent
+      uaCheck.userAgent,
+      remoteControlAbortBridgeRef.current?.controller.signal ?? null
     );
+
+    const rcHeadersTtfbMs = isRemoteControlTarget
+      ? Math.max(0, Math.round(performance.now() - rcStartedAtMs))
+      : 0;
+
+    if (
+      isRemoteControlTarget &&
+      remoteControlAbortBridgeRef.current &&
+      (request.signal?.aborted || remoteControlAbortBridgeRef.current.controller.signal.aborted)
+    ) {
+      await cancelResponseBodySafely(upstream);
+      remoteControlAbortBridgeRef.current.controller.abort();
+      remoteControlAbortBridgeRef.current.cleanup();
+      if (remoteControlAbortBridgeRef.streamId !== null) {
+        activeRemoteControlProxyStreams.delete(remoteControlAbortBridgeRef.streamId);
+      }
+      console.info('[Hikari Player Proxy MP4][remote_control]', {
+        phase: 'canceled_before_stream',
+        streamId: remoteControlAbortBridgeRef.streamId,
+        range: rcRequestedRange,
+        status: upstream.status,
+        headersTtfbMs: rcHeadersTtfbMs,
+        activeAfter: activeRemoteControlProxyStreams.size,
+      });
+      return buildProxyErrorResponse('Requisição MP4 remote_control cancelada pelo cliente.', 499);
+    }
 
     if (!upstream.ok && upstream.status !== 206) {
       if (upstream.status === 403) {
@@ -1593,7 +1857,12 @@ export async function handleProxyStreamRequest(
       upstream.status !== 206 &&
       shouldInspectForHlsManifest(contentType, finalParsed, depthCheck.fromPlaylist)
     ) {
-      return await handleInspectedUpstreamResponse(
+      const inspectedBridge = remoteControlAbortBridgeRef.current;
+      const inspectedStreamId = remoteControlAbortBridgeRef.streamId;
+      if (isRemoteControlTarget && inspectedBridge) {
+        remoteControlAbortBridgeRef.handedOffToStream = true;
+      }
+      const inspectedResponse = await handleInspectedUpstreamResponse(
         upstream,
         finalUrl,
         contentType,
@@ -1604,8 +1873,26 @@ export async function handleProxyStreamRequest(
         nowSeconds,
         detectExpirable,
         propagatedOrigin,
-        propagatedUserAgent
+        propagatedUserAgent,
+        isRemoteControlTarget && inspectedBridge
+          ? () => {
+              if (!inspectedBridge.controller.signal.aborted) {
+                inspectedBridge.controller.abort();
+              }
+              inspectedBridge.cleanup();
+              if (inspectedStreamId !== null) {
+                activeRemoteControlProxyStreams.delete(inspectedStreamId);
+              }
+            }
+          : undefined
       );
+      if (isRemoteControlTarget && inspectedBridge && !inspectedResponse.body) {
+        inspectedBridge.cleanup();
+        if (inspectedStreamId !== null) {
+          activeRemoteControlProxyStreams.delete(inspectedStreamId);
+        }
+      }
+      return inspectedResponse;
     }
 
     const outHeaders = buildBinaryResponseHeaders(
@@ -1617,6 +1904,40 @@ export async function handleProxyStreamRequest(
       targetUrl.toString(),
       detectExpirable
     );
+
+    if (
+      isRemoteControlTarget &&
+      upstream.body &&
+      remoteControlAbortBridgeRef.current &&
+      remoteControlAbortBridgeRef.streamId !== null
+    ) {
+      const bridge = remoteControlAbortBridgeRef.current;
+      const streamId = remoteControlAbortBridgeRef.streamId;
+      const contentRangeLog = sanitizeContentRangeHeaderForLog(
+        upstream.headers.get('content-range')
+      );
+      const rawCl = upstream.headers.get('content-length');
+      const parsedCl = rawCl && /^\d+$/.test(rawCl.trim()) ? Number(rawCl.trim()) : null;
+      remoteControlAbortBridgeRef.handedOffToStream = true;
+      const abortableBody = createAbortableRemoteControlStream({
+        upstreamBody: upstream.body,
+        upstreamController: bridge.controller,
+        cleanupAbortListener: bridge.cleanup,
+        incomingSignal: request.signal,
+        streamId,
+        startedAtMs: rcStartedAtMs,
+        headersTtfbMs: rcHeadersTtfbMs,
+        requestedRange: rcRequestedRange,
+        httpStatus: upstream.status,
+        contentRange: contentRangeLog,
+        contentLength: parsedCl,
+      });
+      return new Response(abortableBody, {
+        status: upstream.status,
+        headers: outHeaders,
+      });
+    }
+
     return new Response(upstream.body, {
       status: upstream.status,
       headers: outHeaders,
@@ -1625,5 +1946,15 @@ export async function handleProxyStreamRequest(
     const message =
       err instanceof Error ? err.message : 'Falha ao processar stream via proxy.';
     return buildProxyErrorResponse(message, 502);
+  } finally {
+    if (
+      remoteControlAbortBridgeRef.current &&
+      !remoteControlAbortBridgeRef.handedOffToStream
+    ) {
+      remoteControlAbortBridgeRef.current.cleanup();
+      if (remoteControlAbortBridgeRef.streamId !== null) {
+        activeRemoteControlProxyStreams.delete(remoteControlAbortBridgeRef.streamId);
+      }
+    }
   }
 }

@@ -265,6 +265,212 @@ function isWorkerLatencywriterUrl(rawUrl: string | undefined): boolean {
   }
 }
 
+export function isWorkerRemoteControlMp4Url(rawUrl: string | URL | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = typeof rawUrl === 'string' ? new URL(rawUrl.trim()) : rawUrl;
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'http:' && protocol !== 'https:') return false;
+    if (!parsed.pathname.toLowerCase().endsWith('/remote_control.php')) {
+      return false;
+    }
+    const fileParam = parsed.searchParams.get('file')?.trim().toLowerCase() ?? '';
+    if (!fileParam) return false;
+    return fileParam.includes('.mp4') || fileParam.includes('.m4v');
+  } catch {
+    return false;
+  }
+}
+
+let nextWorkerRemoteControlStreamId = 0;
+const activeWorkerRemoteControlStreams = new Set<number>();
+
+function sanitizeWorkerRangeForLog(rawRange: string | null): string {
+  if (!rawRange) return 'none';
+  const trimmed = rawRange.trim();
+  return /^bytes=\d*-\d*$/i.test(trimmed) ? trimmed.toLowerCase() : 'invalid';
+}
+
+function sanitizeWorkerContentRangeForLog(rawContentRange: string | null): string {
+  if (!rawContentRange) return 'none';
+  const trimmed = rawContentRange.trim();
+  return /^bytes\s+(?:\d+-\d+|\*)\/(?:\d+|\*)$/i.test(trimmed)
+    ? trimmed.toLowerCase()
+    : 'present';
+}
+
+function createWorkerRemoteControlAbortBridge(incomingSignal?: AbortSignal | null) {
+  const controller = new AbortController();
+  const onIncomingAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (incomingSignal) {
+    if (incomingSignal.aborted) {
+      controller.abort();
+    } else {
+      incomingSignal.addEventListener('abort', onIncomingAbort, { once: true });
+    }
+  }
+  const cleanup = () => {
+    if (incomingSignal) {
+      incomingSignal.removeEventListener('abort', onIncomingAbort);
+    }
+  };
+  return { controller, cleanup };
+}
+
+function createWorkerAbortableRemoteControlStream(params: {
+  upstreamBody: ReadableStream<Uint8Array>;
+  upstreamController: AbortController;
+  cleanupAbortListener: () => void;
+  incomingSignal?: AbortSignal | null;
+  streamId: number;
+  startedAtMs: number;
+  headersTtfbMs: number;
+  requestedRange: string;
+  httpStatus: number;
+  contentRange: string;
+  contentLength: number | null;
+}): ReadableStream<Uint8Array> {
+  const {
+    upstreamBody,
+    upstreamController,
+    cleanupAbortListener,
+    incomingSignal,
+    streamId,
+    startedAtMs,
+    headersTtfbMs,
+    requestedRange,
+    httpStatus,
+    contentRange,
+    contentLength,
+  } = params;
+
+  const reader = upstreamBody.getReader();
+  let closed = false;
+  let bytesSent = 0;
+  let firstByteMs: number | null = null;
+
+  const releaseReader = () => {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  };
+
+  const finalize = async (
+    outcome: 'upstream_end' | 'client_abort' | 'stream_cancel' | 'stream_error',
+    reason?: unknown
+  ) => {
+    if (closed) return;
+    closed = true;
+    cleanupAbortListener();
+    if (incomingSignal) {
+      incomingSignal.removeEventListener('abort', onClientAbort);
+    }
+    activeWorkerRemoteControlStreams.delete(streamId);
+    if (outcome !== 'upstream_end') {
+      if (!upstreamController.signal.aborted) {
+        upstreamController.abort();
+      }
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // ignore
+      }
+    }
+    releaseReader();
+    console.info('[Hikari Worker Proxy MP4][remote_control]', {
+      phase: 'stream_end',
+      streamId,
+      outcome,
+      range: requestedRange,
+      status: httpStatus,
+      contentRange,
+      contentLength,
+      headersTtfbMs,
+      firstByteMs,
+      bytesSent,
+      durationMs: Math.max(0, Math.round(Date.now() - startedAtMs)),
+      activeAfter: activeWorkerRemoteControlStreams.size,
+    });
+  };
+
+  const onClientAbort = () => {
+    void finalize('client_abort', 'client_abort');
+  };
+
+  if (incomingSignal) {
+    if (incomingSignal.aborted) {
+      void finalize('client_abort', 'client_abort');
+    } else {
+      incomingSignal.addEventListener('abort', onClientAbort, { once: true });
+    }
+  }
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (closed) {
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (incomingSignal?.aborted || upstreamController.signal.aborted) {
+        await finalize('client_abort', 'client_abort');
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (closed) return;
+        if (done) {
+          await finalize('upstream_end');
+          try {
+            controller.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          if (firstByteMs === null) {
+            firstByteMs = Math.max(0, Math.round(Date.now() - startedAtMs));
+          }
+          bytesSent += value.byteLength;
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        if (!closed) {
+          await finalize(
+            incomingSignal?.aborted || upstreamController.signal.aborted
+              ? 'client_abort'
+              : 'stream_error',
+            err
+          );
+          try {
+            controller.error(err);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+    async cancel(reason) {
+      await finalize('stream_cancel', reason);
+    },
+  });
+}
+
 function isWafBlockedBody(bodyText: string): boolean {
   return WAF_BLOCKED_PATTERN.test(bodyText);
 }
@@ -1434,6 +1640,13 @@ function resolveBinaryContentType(contentType: string, targetUrl?: URL): string 
       return 'video/mp2t';
     }
   }
+  if (
+    targetUrl &&
+    isWorkerRemoteControlMp4Url(targetUrl) &&
+    (!lowerCt || lowerCt === 'application/octet-stream' || lowerCt === 'binary/octet-stream')
+  ) {
+    return 'video/mp4';
+  }
   return contentType || 'application/octet-stream';
 }
 
@@ -1496,6 +1709,9 @@ function buildBinaryResponseHeaders(
   const isLatencywriterTarget =
     isWorkerLatencywriterUrl(sourceTargetUrl) ||
     Boolean(targetUrl && isWorkerLatencywriterHost(targetUrl.hostname));
+  const isRemoteControlMp4Target =
+    isWorkerRemoteControlMp4Url(sourceTargetUrl) ||
+    Boolean(targetUrl && isWorkerRemoteControlMp4Url(targetUrl));
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
@@ -1516,7 +1732,7 @@ function buildBinaryResponseHeaders(
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
     outHeaders.set('X-Hikari-Source-Expirable', '1');
-  } else if (isAniStreamTarget) {
+  } else if (isAniStreamTarget || isRemoteControlMp4Target) {
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
   } else if (isExpirable) {
@@ -1793,7 +2009,8 @@ async function fetchWith403RefererFallbackWorker(
   customReferer?: string | null,
   learnedStore?: WorkerLearnedRefererStore | null,
   customOrigin?: string | null,
-  customUserAgent?: string | null
+  customUserAgent?: string | null,
+  externalAbortSignal?: AbortSignal | null
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -1860,9 +2077,16 @@ async function fetchWith403RefererFallbackWorker(
     allowLearnedCache ? learnedReferer : null
   );
 
+  const isRemoteControlTarget = isWorkerRemoteControlMp4Url(targetUrl);
+  const effectiveAbortSignal = isRemoteControlTarget
+    ? (externalAbortSignal ?? incomingRequest.signal ?? null)
+    : null;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
+    if (isRemoteControlTarget && (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted)) {
+      break;
+    }
     const candidateRef = refererCandidates[i];
     const headers = new Headers(baseHeaders);
     if (candidateRef) {
@@ -1881,6 +2105,7 @@ async function fetchWith403RefererFallbackWorker(
         method: incomingRequest.method,
         headers,
         cf,
+        ...(isRemoteControlTarget && effectiveAbortSignal ? { signal: effectiveAbortSignal } : {}),
       },
       fetcher
     );
@@ -1931,8 +2156,12 @@ async function fetchWith403RefererFallbackWorker(
     }
   }
 
+  if (!lastResult) {
+    throw new Error('Requisição MP4 remote_control cancelada pelo cliente.');
+  }
+
   return {
-    ...lastResult!,
+    ...lastResult,
     winningReferer: refererCandidates[refererCandidates.length - 1] ?? '',
     winningOrigin: customOrigin ?? null,
     winningUserAgent: customUserAgent ?? null,
@@ -2286,6 +2515,7 @@ export async function handleWorkerProxyRequest(
   const normalizedTargetUrl = urlCheck.normalizedUrl;
   const targetIsAniStream = isWorkerAniStreamUrl(normalizedTargetUrl);
   const targetIsLatencywriter = isWorkerLatencywriterUrl(normalizedTargetUrl);
+  const targetIsRemoteControl = isWorkerRemoteControlMp4Url(normalizedTargetUrl);
   const targetIsExpirable =
     expirableCheck.expirable ||
     isR2StorageUrl(normalizedTargetUrl) ||
@@ -2306,6 +2536,7 @@ export async function handleWorkerProxyRequest(
     !targetIsExpirable &&
     !targetIsAniStream &&
     !targetIsLatencywriter &&
+    !targetIsRemoteControl &&
     !refCheck.referer &&
     !origCheck.origin &&
     !uaCheck.userAgent
@@ -2334,16 +2565,38 @@ export async function handleWorkerProxyRequest(
   const fetcher =
     deps.fetcher ?? ((input: string, init?: CfRequestInit) => fetch(input, init));
 
+  const remoteControlAbortBridgeRef: {
+    current: ReturnType<typeof createWorkerRemoteControlAbortBridge> | null;
+    streamId: number | null;
+    handedOffToStream: boolean;
+  } = {
+    current: null,
+    streamId: null,
+    handedOffToStream: false,
+  };
+
   try {
     const targetUrl = new URL(normalizedTargetUrl);
     const isLikelyManifest = shouldInspectForHlsManifest('', targetUrl);
     const cfProps: CloudflareCfProperties =
-      targetIsExpirable || targetIsAniStream || targetIsLatencywriter
+      targetIsExpirable || targetIsAniStream || targetIsLatencywriter || targetIsRemoteControl
         ? { cacheEverything: false, cacheTtl: 0 }
         : {
             cacheEverything: true,
             cacheTtl: isLikelyManifest ? MANIFEST_CACHE_TTL_SECONDS : SEGMENT_CACHE_TTL_SECONDS,
           };
+
+    const rcStartedAtMs = targetIsRemoteControl ? Date.now() : 0;
+    const rcRequestedRange = targetIsRemoteControl
+      ? sanitizeWorkerRangeForLog(rangeHeader)
+      : 'none';
+    if (targetIsRemoteControl) {
+      const bridge = createWorkerRemoteControlAbortBridge(request.signal);
+      const streamId = ++nextWorkerRemoteControlStreamId;
+      remoteControlAbortBridgeRef.current = bridge;
+      remoteControlAbortBridgeRef.streamId = streamId;
+      activeWorkerRemoteControlStreams.add(streamId);
+    }
 
     const {
       response: upstream,
@@ -2361,8 +2614,34 @@ export async function handleWorkerProxyRequest(
       refCheck.referer,
       learnedStore,
       origCheck.origin,
-      uaCheck.userAgent
+      uaCheck.userAgent,
+      remoteControlAbortBridgeRef.current?.controller.signal ?? null
     );
+
+    const rcHeadersTtfbMs = targetIsRemoteControl
+      ? Math.max(0, Math.round(Date.now() - rcStartedAtMs))
+      : 0;
+
+    if (
+      targetIsRemoteControl &&
+      remoteControlAbortBridgeRef.current &&
+      (request.signal?.aborted || remoteControlAbortBridgeRef.current.controller.signal.aborted)
+    ) {
+      await cancelResponseBodySafely(upstream);
+      remoteControlAbortBridgeRef.current.controller.abort();
+      remoteControlAbortBridgeRef.current.cleanup();
+      if (remoteControlAbortBridgeRef.streamId !== null) {
+        activeWorkerRemoteControlStreams.delete(remoteControlAbortBridgeRef.streamId);
+      }
+      return new Response('Requisição MP4 remote_control cancelada pelo cliente.', {
+        status: 499,
+        headers: {
+          ...getCorsHeaders(),
+          'Cache-Control': 'no-store',
+          'CDN-Cache-Control': 'no-store',
+        },
+      });
+    }
 
     if (!upstream.ok && upstream.status !== 206) {
       if (upstream.status === 403) {
@@ -2720,12 +2999,42 @@ export async function handleWorkerProxyRequest(
       normalizedTargetUrl,
       detectExpirable
     );
+    if (
+      targetIsRemoteControl &&
+      upstream.body &&
+      remoteControlAbortBridgeRef.current &&
+      remoteControlAbortBridgeRef.streamId !== null
+    ) {
+      const bridge = remoteControlAbortBridgeRef.current;
+      const streamId = remoteControlAbortBridgeRef.streamId;
+      const rawCl = upstream.headers.get('content-length');
+      const parsedCl = rawCl && /^\d+$/.test(rawCl.trim()) ? Number(rawCl.trim()) : null;
+      remoteControlAbortBridgeRef.handedOffToStream = true;
+      const abortableBody = createWorkerAbortableRemoteControlStream({
+        upstreamBody: upstream.body,
+        upstreamController: bridge.controller,
+        cleanupAbortListener: bridge.cleanup,
+        incomingSignal: request.signal,
+        streamId,
+        startedAtMs: rcStartedAtMs,
+        headersTtfbMs: rcHeadersTtfbMs,
+        requestedRange: rcRequestedRange,
+        httpStatus: upstream.status,
+        contentRange: sanitizeWorkerContentRangeForLog(upstream.headers.get('content-range')),
+        contentLength: parsedCl,
+      });
+      return new Response(abortableBody, {
+        status: upstream.status,
+        headers: outHeaders,
+      });
+    }
+
     return cacheIfEligible(
       new Response(upstream.body, {
         status: upstream.status,
         headers: outHeaders,
       }),
-      binaryExpirable
+      binaryExpirable || targetIsRemoteControl
     );
   } catch (err) {
     const message =
@@ -2734,6 +3043,16 @@ export async function handleWorkerProxyRequest(
       status: 502,
       headers: getCorsHeaders(),
     });
+  } finally {
+    if (
+      remoteControlAbortBridgeRef.current &&
+      !remoteControlAbortBridgeRef.handedOffToStream
+    ) {
+      remoteControlAbortBridgeRef.current.cleanup();
+      if (remoteControlAbortBridgeRef.streamId !== null) {
+        activeWorkerRemoteControlStreams.delete(remoteControlAbortBridgeRef.streamId);
+      }
+    }
   }
 }
 

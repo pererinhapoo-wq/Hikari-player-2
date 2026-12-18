@@ -129,6 +129,17 @@ export function EpisodePlayer({
     stalled: boolean;
     logged15s: boolean;
   } | null>(null);
+  const remoteControlSeekTrackerRef = useRef<{
+    seekId: number;
+    startedAtMs: number;
+    fromTimeSec: number | null;
+    targetTimeSec: number | null;
+    seekedAtMs: number | null;
+    firstProgressAtMs: number | null;
+    resumedAtMs: number | null;
+    stallCountAfterSeek: number;
+  } | null>(null);
+  const remoteControlSeekSeqRef = useRef(0);
   const bcdnFragLoadedCountRef = useRef(0);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
@@ -466,6 +477,30 @@ export function EpisodePlayer({
         v && currentTimeSec !== null
           ? Number(getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2))
           : null;
+      const bufferedRanges: Array<[number, number]> = [];
+      if (v?.buffered) {
+        const limit = Math.min(v.buffered.length, 6);
+        for (let i = 0; i < limit; i++) {
+          try {
+            bufferedRanges.push([
+              Number(v.buffered.start(i).toFixed(2)),
+              Number(v.buffered.end(i).toFixed(2)),
+            ]);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const rcSeek = remoteControlSeekTrackerRef.current;
+      const nowPerf = performance.now();
+      if (rcSeek && (mediaEvent === 'waiting' || mediaEvent === 'stalled')) {
+        rcSeek.stallCountAfterSeek += 1;
+      }
+      let seekToPlayingMs: number | null = null;
+      if (rcSeek && mediaEvent === 'playing' && rcSeek.resumedAtMs === null) {
+        rcSeek.resumedAtMs = nowPerf;
+        seekToPlayingMs = Math.max(0, Math.round(nowPerf - rcSeek.startedAtMs));
+      }
 
       console.info('[Hikari Player MP4 Diagnostic]', {
         provider: 'remote_control',
@@ -477,6 +512,15 @@ export function EpisodePlayer({
         isLoading,
         currentTimeSec,
         forwardBufferSec,
+        bufferedRanges,
+        ...(rcSeek
+          ? {
+              seekId: rcSeek.seekId,
+              seekElapsedMs: Math.max(0, Math.round(nowPerf - rcSeek.startedAtMs)),
+              stallCountAfterSeek: rcSeek.stallCountAfterSeek,
+              ...(seekToPlayingMs !== null ? { seekToPlayingMs } : {}),
+            }
+          : {}),
       });
 
       emitDiagnostic({
@@ -1864,6 +1908,34 @@ export function EpisodePlayer({
           targetTime: Number(clamped.toFixed(2)),
           forwardBufferBeforeSec: Number(bufferBeforeSeek.toFixed(2)),
         });
+      } else if (activeSourceRef.current?.provider === 'remote_control') {
+        const seekId = ++remoteControlSeekSeqRef.current;
+        const fromTimeSec = Number.isFinite(video.currentTime)
+          ? Number(video.currentTime.toFixed(2))
+          : null;
+        remoteControlSeekTrackerRef.current = {
+          seekId,
+          startedAtMs: nowPerf,
+          fromTimeSec,
+          targetTimeSec: Number(clamped.toFixed(2)),
+          seekedAtMs: null,
+          firstProgressAtMs: null,
+          resumedAtMs: null,
+          stallCountAfterSeek: 0,
+        };
+        console.info('[Hikari Player MP4 Diagnostic]', {
+          provider: 'remote_control',
+          deliveryMode: activeSourceRef.current.needsProxy ? 'proxy' : 'direct',
+          event: 'seek_start',
+          seekId,
+          fromTimeSec,
+          targetTimeSec: Number(clamped.toFixed(2)),
+          readyState: video.readyState,
+          networkState: video.networkState,
+          forwardBufferBeforeSec: Number(
+            getForwardBufferSeconds(video.buffered, video.currentTime).toFixed(2)
+          ),
+        });
       }
       segmentTelemetryRef.current?.onSeek();
 
@@ -2768,7 +2840,37 @@ export function EpisodePlayer({
                 syncBufferedSegments();
                 emitRemoteControlVideoDiagnostic('loadeddata', e.currentTarget);
               }}
-              onProgress={() => syncBufferedSegments()}
+              onProgress={(e) => {
+                syncBufferedSegments(e.currentTarget);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control' &&
+                  remoteControlSeekTrackerRef.current
+                ) {
+                  const v = e.currentTarget;
+                  const tracker = remoteControlSeekTrackerRef.current;
+                  const nowPerf = performance.now();
+                  const isFirstProgress = tracker.firstProgressAtMs === null;
+                  if (isFirstProgress) {
+                    tracker.firstProgressAtMs = nowPerf;
+                  }
+                  if (isFirstProgress || nowPerf - tracker.startedAtMs <= 30_000) {
+                    console.info('[Hikari Player MP4 Diagnostic]', {
+                      provider: 'remote_control',
+                      deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+                      event: 'progress',
+                      seekId: tracker.seekId,
+                      seekElapsedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
+                      readyState: v.readyState,
+                      networkState: v.networkState,
+                      currentTimeSec: Number(v.currentTime.toFixed(2)),
+                      forwardBufferSec: Number(
+                        getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                      ),
+                    });
+                  }
+                }
+              }}
               onCanPlay={(e) => {
                 setIsLoadingSource(false);
                 syncBufferedSegments();
@@ -2958,14 +3060,66 @@ export function EpisodePlayer({
                 }
                 syncBufferedSegments(v);
               }}
-              onSeeking={() => {
-                syncBufferedSegments();
+              onSeeking={(e) => {
+                syncBufferedSegments(e.currentTarget);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control'
+                ) {
+                  const v = e.currentTarget;
+                  const nowPerf = performance.now();
+                  if (
+                    !remoteControlSeekTrackerRef.current ||
+                    remoteControlSeekTrackerRef.current.seekedAtMs !== null
+                  ) {
+                    remoteControlSeekTrackerRef.current = {
+                      seekId: ++remoteControlSeekSeqRef.current,
+                      startedAtMs: nowPerf,
+                      fromTimeSec: null,
+                      targetTimeSec: Number(v.currentTime.toFixed(2)),
+                      seekedAtMs: null,
+                      firstProgressAtMs: null,
+                      resumedAtMs: null,
+                      stallCountAfterSeek: 0,
+                    };
+                  }
+                  console.info('[Hikari Player MP4 Diagnostic]', {
+                    provider: 'remote_control',
+                    deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+                    event: 'seeking',
+                    seekId: remoteControlSeekTrackerRef.current.seekId,
+                    currentTimeSec: Number(v.currentTime.toFixed(2)),
+                    readyState: v.readyState,
+                    networkState: v.networkState,
+                  });
+                }
               }}
-              onSeeked={() => {
-                const v = videoRef.current;
-                if (!v) return;
+              onSeeked={(e) => {
+                const v = e.currentTarget;
                 setCurrentTime(v.currentTime);
                 syncBufferedSegments(v);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control' &&
+                  remoteControlSeekTrackerRef.current
+                ) {
+                  const tracker = remoteControlSeekTrackerRef.current;
+                  const nowPerf = performance.now();
+                  tracker.seekedAtMs = nowPerf;
+                  console.info('[Hikari Player MP4 Diagnostic]', {
+                    provider: 'remote_control',
+                    deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+                    event: 'seeked',
+                    seekId: tracker.seekId,
+                    seekToSeekedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
+                    currentTimeSec: Number(v.currentTime.toFixed(2)),
+                    readyState: v.readyState,
+                    networkState: v.networkState,
+                    forwardBufferSec: Number(
+                      getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                    ),
+                  });
+                }
               }}
               onStalled={(e) => {
                 emitRemoteControlVideoDiagnostic('stalled', e.currentTarget);
