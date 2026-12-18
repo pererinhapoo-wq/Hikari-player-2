@@ -18,6 +18,8 @@ export interface NormalizedVideoSource {
   customReferer?: string | null;
   customOrigin?: string | null;
   customUserAgent?: string | null;
+  audioUrl?: string | null;
+  resolvedAudioUrl?: string | null;
 }
 
 export interface ParsedSourceInput {
@@ -759,7 +761,8 @@ export function getNextFallbackSourceIndex(
 export function normalizeVideoSource(
   rawUrl: string,
   slot: 1 | 2 | 3 | 4 | 5 = 1,
-  explicitKind?: ExplicitSourceKind | string | null
+  explicitKind?: ExplicitSourceKind | string | null,
+  rawAudioUrl?: string | null
 ): NormalizedVideoSource | null {
   const parsedInput = parseSourceUrlWithPipes(rawUrl);
   const trimmed = parsedInput.cleanUrl;
@@ -770,6 +773,17 @@ export function normalizeVideoSource(
 
   const resolvedUrl = urlCheck.normalizedUrl;
   const normalizedExplicit = normalizeExplicitSourceKind(explicitKind);
+
+  let audioUrl: string | null = null;
+  let resolvedAudioUrl: string | null = null;
+  const trimmedAudio = rawAudioUrl?.trim() || '';
+  if (trimmedAudio) {
+    const audioCheck = validateVideoSourceUrl(trimmedAudio, MAX_VIDEO_SOURCE_URL_LENGTH);
+    if (audioCheck.valid && audioCheck.normalizedUrl) {
+      audioUrl = audioCheck.normalizedUrl;
+      resolvedAudioUrl = audioCheck.normalizedUrl;
+    }
+  }
 
   let kind = detectSourceKind(resolvedUrl, normalizedExplicit);
   let provider = 'direct';
@@ -813,6 +827,8 @@ export function normalizeVideoSource(
             customReferer: parsedInput.customReferer,
             customOrigin: parsedInput.customOrigin,
             customUserAgent: parsedInput.customUserAgent,
+            audioUrl,
+            resolvedAudioUrl,
           };
         }
       }
@@ -889,6 +905,8 @@ export function normalizeVideoSource(
     customReferer: parsedInput.customReferer,
     customOrigin: parsedInput.customOrigin,
     customUserAgent: parsedInput.customUserAgent,
+    audioUrl,
+    resolvedAudioUrl,
   };
 }
 
@@ -912,6 +930,11 @@ export interface EpisodeUrlsInput {
   video_url_3?: string | null;
   video_url_4?: string | null;
   video_url_5?: string | null;
+  audio_url?: string | null;
+  audio_url_2?: string | null;
+  audio_url_3?: string | null;
+  audio_url_4?: string | null;
+  audio_url_5?: string | null;
   source_kind?: ExplicitSourceKind | string | null;
   source_kind_2?: ExplicitSourceKind | string | null;
   source_kind_3?: ExplicitSourceKind | string | null;
@@ -931,18 +954,18 @@ function getSourcePriorityRank(src: NormalizedVideoSource): number {
 
 export function collectEpisodeSources(episode: EpisodeUrlsInput): NormalizedVideoSource[] {
   const candidates = [
-    { slot: 1 as const, url: episode.video_url, kind: episode.source_kind },
-    { slot: 2 as const, url: episode.video_url_2, kind: episode.source_kind_2 },
-    { slot: 3 as const, url: episode.video_url_3, kind: episode.source_kind_3 },
-    { slot: 4 as const, url: episode.video_url_4, kind: episode.source_kind_4 },
-    { slot: 5 as const, url: episode.video_url_5, kind: episode.source_kind_5 },
+    { slot: 1 as const, url: episode.video_url, kind: episode.source_kind, audio: episode.audio_url },
+    { slot: 2 as const, url: episode.video_url_2, kind: episode.source_kind_2, audio: episode.audio_url_2 },
+    { slot: 3 as const, url: episode.video_url_3, kind: episode.source_kind_3, audio: episode.audio_url_3 },
+    { slot: 4 as const, url: episode.video_url_4, kind: episode.source_kind_4, audio: episode.audio_url_4 },
+    { slot: 5 as const, url: episode.video_url_5, kind: episode.source_kind_5, audio: episode.audio_url_5 },
   ];
 
   const sources: NormalizedVideoSource[] = [];
   for (const item of candidates) {
     if (!item.url || !item.url.trim()) continue;
     if (isBlockedBlobUrl(item.url)) continue;
-    const normalized = normalizeVideoSource(item.url, item.slot, item.kind);
+    const normalized = normalizeVideoSource(item.url, item.slot, item.kind, item.audio);
     if (normalized) sources.push(normalized);
   }
   return sources.sort((a, b) => getSourcePriorityRank(a) - getSourcePriorityRank(b));
@@ -988,7 +1011,13 @@ export function getEpisodeMirrorInfo(episode: EpisodeUrlsInput): EpisodeMirrorIn
 
 export type PublicSafeSourceFields = Omit<
   NormalizedVideoSource,
-  'rawUrl' | 'resolvedUrl' | 'fallbackIframeUrl' | 'customReferer' | 'customOrigin' | 'customUserAgent'
+  | 'rawUrl'
+  | 'resolvedUrl'
+  | 'fallbackIframeUrl'
+  | 'customReferer'
+  | 'customOrigin'
+  | 'customUserAgent'
+  | 'resolvedAudioUrl'
 >;
 
 export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
@@ -998,15 +1027,17 @@ export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
   resolvedUrl?: never;
   fallbackIframeUrl?: never;
   proxyPlayUrl?: never;
+  audioProxyPlayUrl?: never;
 }
 
 export interface DirectPublicPlayableSource extends Omit<
   NormalizedVideoSource,
-  'customReferer' | 'customOrigin' | 'customUserAgent'
+  'customReferer' | 'customOrigin' | 'customUserAgent' | 'resolvedAudioUrl'
 > {
   needsProxy: false;
   playUrl: string;
   proxyPlayUrl?: string;
+  audioProxyPlayUrl?: string;
 }
 
 export type PublicPlayableSource =
@@ -1016,6 +1047,7 @@ export type PublicPlayableSource =
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
   proxyPlayUrl?: string;
+  audioProxyPlayUrl?: string;
 }
 
 export function sanitizePlayableSourceForPublic(
@@ -1032,6 +1064,7 @@ export function sanitizePlayableSourceForPublic(
     isExpirable: source.isExpirable,
     expirableReason: source.expirableReason,
     isMirror: source.isMirror,
+    ...(source.audioUrl ? { audioUrl: source.audioUrl } : {}),
   };
 
   if (source.needsProxy) {
@@ -1050,5 +1083,6 @@ export function sanitizePlayableSourceForPublic(
     fallbackIframeUrl: source.fallbackIframeUrl ?? '',
     playUrl: source.playUrl,
     ...(source.proxyPlayUrl ? { proxyPlayUrl: source.proxyPlayUrl } : {}),
+    ...(source.audioProxyPlayUrl ? { audioProxyPlayUrl: source.audioProxyPlayUrl } : {}),
   };
 }

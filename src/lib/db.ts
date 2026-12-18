@@ -41,6 +41,11 @@ export interface PlayerEpisode {
   video_url_3: string | null;
   video_url_4: string | null;
   video_url_5: string | null;
+  audio_url: string | null;
+  audio_url_2: string | null;
+  audio_url_3: string | null;
+  audio_url_4: string | null;
+  audio_url_5: string | null;
   source_kind: ExplicitSourceKind | null;
   source_kind_2: ExplicitSourceKind | null;
   source_kind_3: ExplicitSourceKind | null;
@@ -77,6 +82,11 @@ export interface EpisodeWriteInput {
   video_url_3?: string | null;
   video_url_4?: string | null;
   video_url_5?: string | null;
+  audio_url?: string | null;
+  audio_url_2?: string | null;
+  audio_url_3?: string | null;
+  audio_url_4?: string | null;
+  audio_url_5?: string | null;
   source_kind?: ExplicitSourceKind | '' | null;
   source_kind_2?: ExplicitSourceKind | '' | null;
   source_kind_3?: ExplicitSourceKind | '' | null;
@@ -258,6 +268,17 @@ export function sanitizeEpisodeInput(
     return check.normalizedUrl;
   };
 
+  const sanitizeAudioUrl = (raw: unknown, label: string): string | null | undefined => {
+    if (raw === undefined) return undefined;
+    if (raw === null) return null;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const check = validateVideoSourceUrl(raw, MAX_VIDEO_SOURCE_URL_LENGTH);
+    if (!check.valid || !check.normalizedUrl) {
+      throw new Error(`${label} inválido: ${check.error}`);
+    }
+    return check.normalizedUrl;
+  };
+
   return {
     anime_name: animeName,
     episode_number: episodeNumber,
@@ -270,6 +291,11 @@ export function sanitizeEpisodeInput(
     video_url_3: sanitizedOptional.video_url_3,
     video_url_4: sanitizedOptional.video_url_4,
     video_url_5: sanitizedOptional.video_url_5,
+    audio_url: primaryCleared ? null : sanitizeAudioUrl(input.audio_url, 'URL do áudio'),
+    audio_url_2: sanitizeAudioUrl(input.audio_url_2, 'URL do áudio 2'),
+    audio_url_3: sanitizeAudioUrl(input.audio_url_3, 'URL do áudio 3'),
+    audio_url_4: sanitizeAudioUrl(input.audio_url_4, 'URL do áudio 4'),
+    audio_url_5: sanitizeAudioUrl(input.audio_url_5, 'URL do áudio 5'),
     source_kind: primaryCleared
       ? null
       : (resolveSlotKind(normalizedPrimaryUrl, input.source_kind) ?? null),
@@ -323,6 +349,11 @@ function mapEpisodeRow(row: Record<string, unknown>): PlayerEpisode {
     video_url_3: row.video_url_3 ? String(row.video_url_3) : null,
     video_url_4: row.video_url_4 ? String(row.video_url_4) : null,
     video_url_5: row.video_url_5 ? String(row.video_url_5) : null,
+    audio_url: row.audio_url ? String(row.audio_url) : null,
+    audio_url_2: row.audio_url_2 ? String(row.audio_url_2) : null,
+    audio_url_3: row.audio_url_3 ? String(row.audio_url_3) : null,
+    audio_url_4: row.audio_url_4 ? String(row.audio_url_4) : null,
+    audio_url_5: row.audio_url_5 ? String(row.audio_url_5) : null,
     source_kind: normalizeExplicitSourceKind(row.source_kind),
     source_kind_2: normalizeExplicitSourceKind(row.source_kind_2),
     source_kind_3: normalizeExplicitSourceKind(row.source_kind_3),
@@ -355,6 +386,7 @@ export async function listEpisodes(): Promise<PlayerEpisode[]> {
       SELECT id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
              title, poster_url,
              video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+             audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
              source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
              COALESCE(force_proxy, true) AS force_proxy,
              COALESCE(force_proxy_2, true) AS force_proxy_2,
@@ -395,6 +427,11 @@ export async function listEpisodes(): Promise<PlayerEpisode[]> {
           episode_number: data.episode_number ?? null,
           opening_start_seconds: data.opening_start_seconds ?? null,
           opening_end_seconds: data.opening_end_seconds ?? null,
+          audio_url: data.audio_url ?? null,
+          audio_url_2: data.audio_url_2 ?? null,
+          audio_url_3: data.audio_url_3 ?? null,
+          audio_url_4: data.audio_url_4 ?? null,
+          audio_url_5: data.audio_url_5 ?? null,
           source_kind: data.source_kind ?? null,
           source_kind_2: data.source_kind_2 ?? null,
           source_kind_3: data.source_kind_3 ?? null,
@@ -437,6 +474,7 @@ export async function getEpisodeById(
       SELECT id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
              title, poster_url,
              video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+             audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
              source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
              COALESCE(force_proxy, true) AS force_proxy,
              COALESCE(force_proxy_2, true) AS force_proxy_2,
@@ -475,6 +513,11 @@ export async function getEpisodeById(
         episode_number: data.episode_number ?? null,
         opening_start_seconds: data.opening_start_seconds ?? null,
         opening_end_seconds: data.opening_end_seconds ?? null,
+        audio_url: data.audio_url ?? null,
+        audio_url_2: data.audio_url_2 ?? null,
+        audio_url_3: data.audio_url_3 ?? null,
+        audio_url_4: data.audio_url_4 ?? null,
+        audio_url_5: data.audio_url_5 ?? null,
         source_kind: data.source_kind ?? null,
         source_kind_2: data.source_kind_2 ?? null,
         source_kind_3: data.source_kind_3 ?? null,
@@ -570,7 +613,8 @@ async function insertEpisodeRecord(
         video_url, video_url_2, video_url_3, video_url_4, video_url_5,
         source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
         force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
-        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5
+        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
       ) VALUES (
         ${id},
         ${input.anime_name ?? null},
@@ -598,11 +642,17 @@ async function insertEpisodeRecord(
         ${input.source_referer_2 ?? null},
         ${input.source_referer_3 ?? null},
         ${input.source_referer_4 ?? null},
-        ${input.source_referer_5 ?? null}
+        ${input.source_referer_5 ?? null},
+        ${input.audio_url ?? null},
+        ${input.audio_url_2 ?? null},
+        ${input.audio_url_3 ?? null},
+        ${input.audio_url_4 ?? null},
+        ${input.audio_url_5 ?? null}
       )
       RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                 title, poster_url,
                 video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                 source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                 COALESCE(force_proxy, true) AS force_proxy,
                 COALESCE(force_proxy_2, true) AS force_proxy_2,
@@ -616,6 +666,77 @@ async function insertEpisodeRecord(
   } catch (err: unknown) {
     if (!isUndefinedColumnError(err)) {
       throw err;
+    }
+
+    const hasAudioUrls = Boolean(
+      input.audio_url ||
+        input.audio_url_2 ||
+        input.audio_url_3 ||
+        input.audio_url_4 ||
+        input.audio_url_5
+    );
+    if (hasAudioUrls && String((err as { message?: unknown } | null)?.message ?? '').includes('audio_url')) {
+      throw new Error(
+        'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+      );
+    }
+
+    // Fallback 0a: migration 0014 (audio_url) pendente, mas 0008 (source_referer) presente
+    try {
+      const rows = await sql`
+        INSERT INTO public.player_episodes (
+          id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+          title, poster_url,
+          video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+          source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+          force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
+          source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5
+        ) VALUES (
+          ${id},
+          ${input.anime_name ?? null},
+          ${input.episode_number ?? null},
+          ${input.opening_start_seconds ?? null},
+          ${input.opening_end_seconds ?? null},
+          ${input.title},
+          ${input.poster_url},
+          ${input.video_url},
+          ${input.video_url_2 ?? null},
+          ${input.video_url_3 ?? null},
+          ${input.video_url_4 ?? null},
+          ${input.video_url_5 ?? null},
+          ${input.source_kind ?? null},
+          ${input.source_kind_2 ?? null},
+          ${input.source_kind_3 ?? null},
+          ${input.source_kind_4 ?? null},
+          ${input.source_kind_5 ?? null},
+          ${input.force_proxy ?? true},
+          ${input.force_proxy_2 ?? true},
+          ${input.force_proxy_3 ?? true},
+          ${input.force_proxy_4 ?? true},
+          ${input.force_proxy_5 ?? true},
+          ${input.source_referer ?? null},
+          ${input.source_referer_2 ?? null},
+          ${input.source_referer_3 ?? null},
+          ${input.source_referer_4 ?? null},
+          ${input.source_referer_5 ?? null}
+        )
+        RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                  title, poster_url,
+                  video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                  source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                  COALESCE(force_proxy, true) AS force_proxy,
+                  COALESCE(force_proxy_2, true) AS force_proxy_2,
+                  COALESCE(force_proxy_3, true) AS force_proxy_3,
+                  COALESCE(force_proxy_4, true) AS force_proxy_4,
+                  COALESCE(force_proxy_5, true) AS force_proxy_5,
+                  source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                  created_at, updated_at
+      `;
+      return finalizeCreated((rows as Array<Record<string, unknown>>)[0]);
+    } catch (err0a: unknown) {
+      if (!isUndefinedColumnError(err0a)) {
+        throw err0a;
+      }
     }
 
     // Fallback 0: migration 0008 (source_referer) pendente, mas 0004/0005 presentes
@@ -853,6 +974,11 @@ export function matchesReservedCreatePayload(
     (existing.video_url_3 ?? null) === (sanitizedInput.video_url_3 ?? null) &&
     (existing.video_url_4 ?? null) === (sanitizedInput.video_url_4 ?? null) &&
     (existing.video_url_5 ?? null) === (sanitizedInput.video_url_5 ?? null) &&
+    (existing.audio_url ?? null) === (sanitizedInput.audio_url ?? null) &&
+    (existing.audio_url_2 ?? null) === (sanitizedInput.audio_url_2 ?? null) &&
+    (existing.audio_url_3 ?? null) === (sanitizedInput.audio_url_3 ?? null) &&
+    (existing.audio_url_4 ?? null) === (sanitizedInput.audio_url_4 ?? null) &&
+    (existing.audio_url_5 ?? null) === (sanitizedInput.audio_url_5 ?? null) &&
     (existing.source_kind ?? null) === (sanitizedInput.source_kind ?? null) &&
     (existing.force_proxy !== false) === (sanitizedInput.force_proxy !== false) &&
     (existing.source_referer ?? null) === (sanitizedInput.source_referer ?? null)
@@ -930,6 +1056,11 @@ export function buildDubbedEpisodeInput(original: PlayerEpisode): EpisodeWriteIn
     video_url_3: null,
     video_url_4: null,
     video_url_5: null,
+    audio_url: null,
+    audio_url_2: null,
+    audio_url_3: null,
+    audio_url_4: null,
+    audio_url_5: null,
     source_kind: null,
     source_kind_2: null,
     source_kind_3: null,
@@ -1050,6 +1181,10 @@ export async function updateEpisode(
     rawInput.video_url_3 === undefined &&
     rawInput.video_url_4 === undefined &&
     rawInput.video_url_5 === undefined &&
+    rawInput.audio_url_2 === undefined &&
+    rawInput.audio_url_3 === undefined &&
+    rawInput.audio_url_4 === undefined &&
+    rawInput.audio_url_5 === undefined &&
     rawInput.source_kind_2 === undefined &&
     rawInput.source_kind_3 === undefined &&
     rawInput.source_kind_4 === undefined &&
@@ -1107,11 +1242,13 @@ export async function updateEpisode(
             source_kind = ${input.source_kind ?? null},
             force_proxy = ${input.force_proxy ?? true},
             source_referer = ${input.source_referer ?? null},
+            audio_url = ${input.audio_url ?? null},
             updated_at = NOW()
           WHERE id = ${cleanId}
           RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                     title, poster_url,
                     video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                     source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                     COALESCE(force_proxy, true) AS force_proxy,
                     COALESCE(force_proxy_2, true) AS force_proxy_2,
@@ -1150,11 +1287,17 @@ export async function updateEpisode(
             source_referer_3 = ${input.source_referer_3 ?? null},
             source_referer_4 = ${input.source_referer_4 ?? null},
             source_referer_5 = ${input.source_referer_5 ?? null},
+            audio_url = ${input.audio_url ?? null},
+            audio_url_2 = ${input.audio_url_2 ?? null},
+            audio_url_3 = ${input.audio_url_3 ?? null},
+            audio_url_4 = ${input.audio_url_4 ?? null},
+            audio_url_5 = ${input.audio_url_5 ?? null},
             updated_at = NOW()
           WHERE id = ${cleanId}
           RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
                     title, poster_url,
                     video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
                     source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
                     COALESCE(force_proxy, true) AS force_proxy,
                     COALESCE(force_proxy_2, true) AS force_proxy_2,
@@ -1168,6 +1311,99 @@ export async function updateEpisode(
   } catch (err: unknown) {
     if (!isUndefinedColumnError(err)) {
       throw err;
+    }
+
+    const hasAudioUrls = Boolean(
+      input.audio_url ||
+        input.audio_url_2 ||
+        input.audio_url_3 ||
+        input.audio_url_4 ||
+        input.audio_url_5
+    );
+    if (hasAudioUrls && String((err as { message?: unknown } | null)?.message ?? '').includes('audio_url')) {
+      throw new Error(
+        'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+      );
+    }
+
+    // Fallback 0a: migration 0014 (audio_url) pendente, mas 0008 (source_referer) presente
+    try {
+      const rows = preserveAdditionalSources
+        ? await sql`
+            UPDATE public.player_episodes
+            SET
+              anime_name = ${input.anime_name ?? null},
+              episode_number = ${input.episode_number ?? null},
+              opening_start_seconds = ${input.opening_start_seconds ?? null},
+              opening_end_seconds = ${input.opening_end_seconds ?? null},
+              title = ${input.title},
+              poster_url = ${input.poster_url},
+              video_url = ${input.video_url},
+              source_kind = ${input.source_kind ?? null},
+              force_proxy = ${input.force_proxy ?? true},
+              source_referer = ${input.source_referer ?? null},
+              updated_at = NOW()
+            WHERE id = ${cleanId}
+            RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                      title, poster_url,
+                      video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                      source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                      COALESCE(force_proxy, true) AS force_proxy,
+                      COALESCE(force_proxy_2, true) AS force_proxy_2,
+                      COALESCE(force_proxy_3, true) AS force_proxy_3,
+                      COALESCE(force_proxy_4, true) AS force_proxy_4,
+                      COALESCE(force_proxy_5, true) AS force_proxy_5,
+                      source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                      created_at, updated_at
+          `
+        : await sql`
+            UPDATE public.player_episodes
+            SET
+              anime_name = ${input.anime_name ?? null},
+              episode_number = ${input.episode_number ?? null},
+              opening_start_seconds = ${input.opening_start_seconds ?? null},
+              opening_end_seconds = ${input.opening_end_seconds ?? null},
+              title = ${input.title},
+              poster_url = ${input.poster_url},
+              video_url = ${input.video_url},
+              video_url_2 = ${input.video_url_2 ?? null},
+              video_url_3 = ${input.video_url_3 ?? null},
+              video_url_4 = ${input.video_url_4 ?? null},
+              video_url_5 = ${input.video_url_5 ?? null},
+              source_kind = ${input.source_kind ?? null},
+              source_kind_2 = ${input.source_kind_2 ?? null},
+              source_kind_3 = ${input.source_kind_3 ?? null},
+              source_kind_4 = ${input.source_kind_4 ?? null},
+              source_kind_5 = ${input.source_kind_5 ?? null},
+              force_proxy = ${input.force_proxy ?? true},
+              force_proxy_2 = ${input.force_proxy_2 ?? true},
+              force_proxy_3 = ${input.force_proxy_3 ?? true},
+              force_proxy_4 = ${input.force_proxy_4 ?? true},
+              force_proxy_5 = ${input.force_proxy_5 ?? true},
+              source_referer = ${input.source_referer ?? null},
+              source_referer_2 = ${input.source_referer_2 ?? null},
+              source_referer_3 = ${input.source_referer_3 ?? null},
+              source_referer_4 = ${input.source_referer_4 ?? null},
+              source_referer_5 = ${input.source_referer_5 ?? null},
+              updated_at = NOW()
+            WHERE id = ${cleanId}
+            RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                      title, poster_url,
+                      video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                      source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                      COALESCE(force_proxy, true) AS force_proxy,
+                      COALESCE(force_proxy_2, true) AS force_proxy_2,
+                      COALESCE(force_proxy_3, true) AS force_proxy_3,
+                      COALESCE(force_proxy_4, true) AS force_proxy_4,
+                      COALESCE(force_proxy_5, true) AS force_proxy_5,
+                      source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                      created_at, updated_at
+          `;
+      return finalizeUpdated((rows as Array<Record<string, unknown>>)[0]);
+    } catch (err0a: unknown) {
+      if (!isUndefinedColumnError(err0a)) {
+        throw err0a;
+      }
     }
 
     // Fallback 0: migration 0008 (source_referer) pendente
@@ -1518,6 +1754,11 @@ export async function appendEpisodeIframeSource(
       video_url_3: plan.patch.video_url_3 !== undefined ? plan.patch.video_url_3 : episode.video_url_3,
       video_url_4: plan.patch.video_url_4 !== undefined ? plan.patch.video_url_4 : episode.video_url_4,
       video_url_5: plan.patch.video_url_5 !== undefined ? plan.patch.video_url_5 : episode.video_url_5,
+      audio_url: episode.audio_url,
+      audio_url_2: episode.audio_url_2,
+      audio_url_3: episode.audio_url_3,
+      audio_url_4: episode.audio_url_4,
+      audio_url_5: episode.audio_url_5,
       source_kind: plan.patch.source_kind !== undefined ? plan.patch.source_kind : episode.source_kind,
       source_kind_2: plan.patch.source_kind_2 !== undefined ? plan.patch.source_kind_2 : episode.source_kind_2,
       source_kind_3: plan.patch.source_kind_3 !== undefined ? plan.patch.source_kind_3 : episode.source_kind_3,

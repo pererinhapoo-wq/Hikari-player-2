@@ -19,6 +19,7 @@ import {
   canUseDirectMaximaimgFallback,
   canUseProxyFallback,
   classifyHlsError,
+  createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
   resolveLatencywriterDirectRequestUrl,
   type PlaybackStrategy,
@@ -82,6 +83,7 @@ export function EpisodePlayer({
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<any>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
+  const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
   );
@@ -121,6 +123,7 @@ export function EpisodePlayer({
     slot: number;
     mode: 'video' | 'hls' | 'iframe';
     url: string;
+    audioUrl?: string | null;
     strategy: PlaybackStrategy;
   } | null>(null);
 
@@ -196,6 +199,12 @@ export function EpisodePlayer({
   const activeScrubPointerIdRef = useRef<number | null>(null);
 
   const cleanupHls = useCallback(() => {
+    if (activeMasterBlobUrlRef.current) {
+      try {
+        URL.revokeObjectURL(activeMasterBlobUrlRef.current);
+      } catch {}
+      activeMasterBlobUrlRef.current = null;
+    }
     if (hlsRecoveryCleanupRef.current) {
       try {
         hlsRecoveryCleanupRef.current();
@@ -735,6 +744,7 @@ export function EpisodePlayer({
             slot: source.slot,
             mode: 'hls',
             url: source.playUrl,
+            audioUrl: source.audioUrl ?? null,
             strategy: source.needsProxy ? 'proxy' : 'direct',
           });
         }
@@ -847,12 +857,25 @@ export function EpisodePlayer({
 
         if (cancelled) return;
 
+        const videoPlaylistUrl = resolvedRuntime.url;
+        const audioPlaylistUrl = resolvedRuntime.audioUrl?.trim() || null;
+        const masterPlaylistUrl = audioPlaylistUrl
+          ? createHlsMasterPlaylistBlobUrl(videoPlaylistUrl, audioPlaylistUrl)
+          : videoPlaylistUrl;
+        if (audioPlaylistUrl && masterPlaylistUrl.startsWith('blob:')) {
+          activeMasterBlobUrlRef.current = masterPlaylistUrl;
+        }
+
         if (Hls.isSupported()) {
           const isLatencywriterDirect =
             resolvedRuntime.strategy === 'direct' &&
             (activeSourceRef.current?.provider === 'latencywriter' ||
-              isLatencywriterUplinkUrl(resolvedRuntime.url));
-          let latencywriterMasterBaseUrl = resolvedRuntime.url;
+              isLatencywriterUplinkUrl(videoPlaylistUrl));
+          let latencywriterMasterBaseUrl = videoPlaylistUrl;
+          let latencywriterAudioBaseUrl =
+            audioPlaylistUrl && isLatencywriterUplinkUrl(audioPlaylistUrl)
+              ? audioPlaylistUrl
+              : '';
 
           const hls = new Hls({
             enableWorker: true,
@@ -870,13 +893,23 @@ export function EpisodePlayer({
             ...(isLatencywriterDirect
               ? {
                   xhrSetup: (xhr, url, context) => {
-                    const fragBaseUrl =
+                    if (url.startsWith('blob:') || url.startsWith('data:')) {
+                      return;
+                    }
+                    const frag =
                       context && typeof context === 'object' && 'frag' in context
-                        ? (context as { frag?: { baseurl?: string } }).frag?.baseurl
+                        ? (context as { frag?: { baseurl?: string; type?: string } }).frag
                         : undefined;
+                    const fragBaseUrl = frag?.baseurl;
+                    const isAudioRequest =
+                      context?.type === 'audioTrack' || frag?.type === 'audio';
+                    const fallbackBaseUrl =
+                      isAudioRequest && latencywriterAudioBaseUrl
+                        ? latencywriterAudioBaseUrl
+                        : latencywriterMasterBaseUrl;
                     const rewrittenUrl = resolveLatencywriterDirectRequestUrl(
                       url,
-                      latencywriterMasterBaseUrl,
+                      fallbackBaseUrl,
                       fragBaseUrl
                     );
                     if (rewrittenUrl !== url) {
@@ -898,7 +931,31 @@ export function EpisodePlayer({
               if (responseUrl && isLatencywriterUplinkUrl(responseUrl)) {
                 latencywriterMasterBaseUrl = resolveLatencywriterDirectRequestUrl(
                   responseUrl,
-                  resolvedRuntime.url
+                  videoPlaylistUrl
+                );
+              }
+            });
+            hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+              if (cancelled) return;
+              const responseUrl =
+                (data?.networkDetails as { responseURL?: string } | null)?.responseURL ||
+                data?.details?.url;
+              if (responseUrl && isLatencywriterUplinkUrl(responseUrl)) {
+                latencywriterMasterBaseUrl = resolveLatencywriterDirectRequestUrl(
+                  responseUrl,
+                  videoPlaylistUrl
+                );
+              }
+            });
+            hls.on(Hls.Events.AUDIO_TRACK_LOADED, (_event, data) => {
+              if (cancelled) return;
+              const responseUrl =
+                (data?.networkDetails as { responseURL?: string } | null)?.responseURL ||
+                data?.details?.url;
+              if (responseUrl && isLatencywriterUplinkUrl(responseUrl)) {
+                latencywriterAudioBaseUrl = resolveLatencywriterDirectRequestUrl(
+                  responseUrl,
+                  audioPlaylistUrl || videoPlaylistUrl
                 );
               }
             });
@@ -996,6 +1053,9 @@ export function EpisodePlayer({
                 slot: resolvedRuntime.slot,
                 mode: 'hls',
                 url: source.proxyPlayUrl,
+                audioUrl:
+                  source.audioProxyPlayUrl ??
+                  (source.audioUrl?.startsWith('/api/proxy/stream?') ? source.audioUrl : null),
                 strategy: 'proxy',
               });
             },
@@ -1162,7 +1222,7 @@ export function EpisodePlayer({
             recoveryController.handleFatalError(errorInput);
           });
 
-          hls.loadSource(resolvedRuntime.url);
+          hls.loadSource(masterPlaylistUrl);
           hls.attachMedia(el);
           return;
         }
@@ -1172,7 +1232,7 @@ export function EpisodePlayer({
           console.info(
             `[Hikari Player] Usando HLS nativo do navegador (slot=${resolvedRuntime.slot}, estratégia=${resolvedRuntime.strategy}).`
           );
-          el.src = resolvedRuntime.url;
+          el.src = masterPlaylistUrl;
           el.load();
           setIsLoadingSource(false);
           void startPlayback();

@@ -234,6 +234,29 @@ export function resolveLatencywriterDirectRequestUrl(
   return nextUrl;
 }
 
+export function buildHlsMasterPlaylistContent(
+  videoPlaylistUrl: string,
+  audioPlaylistUrl: string
+): string {
+  const safeAudioUri = audioPlaylistUrl.replace(/"/g, '%22');
+  return [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="${safeAudioUri}"`,
+    '#EXT-X-STREAM-INF:BANDWIDTH=1400000,AUDIO="audio"',
+    videoPlaylistUrl,
+  ].join('\n');
+}
+
+export function createHlsMasterPlaylistBlobUrl(
+  videoPlaylistUrl: string,
+  audioPlaylistUrl: string
+): string {
+  const masterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
+  const blob = new Blob([masterContent], { type: 'application/vnd.apple.mpegurl' });
+  return URL.createObjectURL(blob);
+}
+
 function shouldFallbackToDirectOnCategory(category: HlsErrorCategory): boolean {
   return (
     category === 'auth_forbidden' ||

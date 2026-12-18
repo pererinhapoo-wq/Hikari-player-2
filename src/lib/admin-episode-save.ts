@@ -21,6 +21,7 @@ export interface AdminEpisodeFormValues {
   opening_end: string;
   poster_url: string;
   video_url: string;
+  audio_url?: string;
   source_kind: ExplicitSourceKind | '';
   source_referer: string;
   force_proxy: boolean;
@@ -143,6 +144,7 @@ export async function executeAdminEpisodeSave(
     title: form.title.trim(),
     poster_url: resolvedPosterUrl,
     video_url: form.video_url.trim(),
+    audio_url: (form.audio_url ?? '').trim() || null,
     source_kind: form.source_kind,
     source_referer: form.source_referer.trim() || null,
     force_proxy: form.force_proxy,

@@ -387,12 +387,40 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
             customUserAgentForProxy
           )
         : undefined;
+    const audioTarget = src.resolvedAudioUrl ?? src.audioUrl ?? null;
+    const audioPlayUrl = audioTarget
+      ? (shouldProxy
+          ? resolveProxyPlayUrl(
+              audioTarget,
+              undefined,
+              undefined,
+              customRefererForProxy,
+              Boolean(src.isExpirable),
+              customOriginForProxy,
+              customUserAgentForProxy
+            )
+          : audioTarget)
+      : null;
+    const audioProxyPlayUrl =
+      proxyPlayUrl && audioTarget
+        ? resolveProxyPlayUrl(
+            audioTarget,
+            undefined,
+            undefined,
+            customRefererForProxy,
+            Boolean(src.isExpirable),
+            customOriginForProxy,
+            customUserAgentForProxy
+          )
+        : undefined;
     const internalSource: InternalPlayableSource = {
       ...src,
       isMirror: isMirrorSource,
       needsProxy: shouldProxy,
       playUrl,
+      ...(audioPlayUrl ? { audioUrl: audioPlayUrl } : { audioUrl: null }),
       ...(proxyPlayUrl ? { proxyPlayUrl } : {}),
+      ...(audioProxyPlayUrl ? { audioProxyPlayUrl } : {}),
     };
     return sanitizePlayableSourceForPublic(internalSource);
   });

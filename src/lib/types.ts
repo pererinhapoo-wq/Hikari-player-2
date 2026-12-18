@@ -3,11 +3,18 @@ import type { ExplicitSourceKind, NormalizedVideoSource } from '@/lib/video-sour
 export interface InternalPlayableSource extends NormalizedVideoSource {
   playUrl: string;
   proxyPlayUrl?: string;
+  audioProxyPlayUrl?: string;
 }
 
 export type PublicSafeSourceFields = Omit<
   NormalizedVideoSource,
-  'rawUrl' | 'resolvedUrl' | 'fallbackIframeUrl' | 'customReferer' | 'customOrigin' | 'customUserAgent'
+  | 'rawUrl'
+  | 'resolvedUrl'
+  | 'fallbackIframeUrl'
+  | 'customReferer'
+  | 'customOrigin'
+  | 'customUserAgent'
+  | 'resolvedAudioUrl'
 >;
 
 export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
@@ -17,15 +24,17 @@ export interface ProxiedPublicPlayableSource extends PublicSafeSourceFields {
   resolvedUrl?: never;
   fallbackIframeUrl?: never;
   proxyPlayUrl?: never;
+  audioProxyPlayUrl?: never;
 }
 
 export interface DirectPublicPlayableSource extends Omit<
   NormalizedVideoSource,
-  'customReferer' | 'customOrigin' | 'customUserAgent'
+  'customReferer' | 'customOrigin' | 'customUserAgent' | 'resolvedAudioUrl'
 > {
   needsProxy: false;
   playUrl: string;
   proxyPlayUrl?: string;
+  audioProxyPlayUrl?: string;
 }
 
 export type PublicPlayableSource =
@@ -38,6 +47,8 @@ export interface PlayableSource extends PublicSafeSourceFields {
   resolvedUrl?: string;
   fallbackIframeUrl?: string;
   proxyPlayUrl?: string;
+  audioUrl?: string | null;
+  audioProxyPlayUrl?: string;
 }
 
 export interface EpisodeDto {
@@ -53,6 +64,11 @@ export interface EpisodeDto {
   video_url_3: string | null;
   video_url_4: string | null;
   video_url_5: string | null;
+  audio_url: string | null;
+  audio_url_2: string | null;
+  audio_url_3: string | null;
+  audio_url_4: string | null;
+  audio_url_5: string | null;
   source_kind: ExplicitSourceKind | null;
   source_kind_2: ExplicitSourceKind | null;
   source_kind_3: ExplicitSourceKind | null;
@@ -105,6 +121,11 @@ export interface EpisodeFormPayload {
   video_url_3?: string | null;
   video_url_4?: string | null;
   video_url_5?: string | null;
+  audio_url?: string | null;
+  audio_url_2?: string | null;
+  audio_url_3?: string | null;
+  audio_url_4?: string | null;
+  audio_url_5?: string | null;
   source_kind?: ExplicitSourceKind | '' | null;
   source_kind_2?: ExplicitSourceKind | '' | null;
   source_kind_3?: ExplicitSourceKind | '' | null;

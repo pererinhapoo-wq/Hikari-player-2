@@ -198,6 +198,7 @@ interface SinglePlayerFormState {
   opening_end: string;
   poster_url: string;
   video_url: string;
+  audio_url: string;
   source_kind: ExplicitSourceKind | '';
   source_referer: string;
   force_proxy: boolean;
@@ -211,6 +212,7 @@ const EMPTY_FORM: SinglePlayerFormState = {
   opening_end: '',
   poster_url: '',
   video_url: '',
+  audio_url: '',
   source_kind: '',
   source_referer: '',
   force_proxy: true,
@@ -1623,6 +1625,7 @@ function AdminPage() {
       opening_end: formatOpeningTimestamp(ep.opening_end_seconds),
       poster_url: ep.poster_url,
       video_url: ep.video_url,
+      audio_url: ep.audio_url ?? '',
       source_kind: ep.source_kind ?? '',
       source_referer: ep.source_referer ?? '',
       force_proxy: ep.force_proxy !== false,
@@ -1650,6 +1653,7 @@ function AdminPage() {
     setForm((prev) => ({
       ...prev,
       video_url: '',
+      audio_url: '',
       source_kind: '',
       source_referer: '',
     }));
@@ -1834,6 +1838,7 @@ function AdminPage() {
           opening_end: formatOpeningTimestamp(editingEpisode.opening_end_seconds),
           poster_url: editingEpisode.poster_url,
           video_url: editingEpisode.video_url,
+          audio_url: editingEpisode.audio_url ?? '',
           source_kind: editingEpisode.source_kind ?? '',
           source_referer: editingEpisode.source_referer ?? '',
           force_proxy: editingEpisode.force_proxy !== false,
@@ -3640,6 +3645,24 @@ function AdminPage() {
                           <option value="hls">hls</option>
                           <option value="mp4">mp4</option>
                         </select>
+                      </div>
+
+                      <div className="mt-2.5 space-y-1">
+                        <label
+                          htmlFor="admin-audio-url"
+                          className="block text-[11px] font-medium text-slate-300"
+                        >
+                          URL do áudio (HLS){' '}
+                          <span className="text-slate-500 font-normal">(opcional)</span>
+                        </label>
+                        <input
+                          id="admin-audio-url"
+                          type="url"
+                          value={form.audio_url}
+                          onChange={(e) => setForm({ ...form, audio_url: e.target.value })}
+                          placeholder="https://.../index-a1.m3u8"
+                          className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
+                        />
                       </div>
                       {primarySourceInfo && !primarySourceInfo.check.valid && (
                         <p className="text-xs text-rose-400" role="alert">
