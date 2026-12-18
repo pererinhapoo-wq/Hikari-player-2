@@ -1177,6 +1177,59 @@ function isPassthroughUriScheme(trimmedUri: string): boolean {
   );
 }
 
+const WORKER_ANISTREAM_HOST = 'app.anistream.biz';
+
+const WORKER_ANISTREAM_SESSION_PARAM_NAMES = new Set([
+  'deviceid',
+  'mediasourceid',
+  'videocodec',
+  'audiocodec',
+  'audiostreamindex',
+  'playsessionid',
+  'apikey',
+  'tag',
+  'transcodereasons',
+]);
+
+function normalizeWorkerAniStreamHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.+$/, '');
+}
+
+function hasWorkerSearchParamIgnoreCase(searchParams: URLSearchParams, targetKey: string): boolean {
+  if (searchParams.has(targetKey)) return true;
+  const lowerTarget = targetKey.toLowerCase();
+  for (const existingKey of searchParams.keys()) {
+    if (existingKey.toLowerCase() === lowerTarget) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): string {
+  const baseObj = new URL(baseUrl);
+  const resolved = new URL(trimmedUri, baseObj);
+
+  if (
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    normalizeWorkerAniStreamHostname(baseObj.hostname) === WORKER_ANISTREAM_HOST &&
+    normalizeWorkerAniStreamHostname(resolved.hostname) === WORKER_ANISTREAM_HOST
+  ) {
+    for (const [key, value] of baseObj.searchParams.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (
+        WORKER_ANISTREAM_SESSION_PARAM_NAMES.has(lowerKey) &&
+        !hasWorkerSearchParamIgnoreCase(resolved.searchParams, key)
+      ) {
+        resolved.searchParams.set(key, value);
+      }
+    }
+  }
+
+  return resolved.toString();
+}
+
 async function rewriteM3u8PlaylistAsync(
   playlistContent: string,
   baseUrl: string,
@@ -1190,7 +1243,7 @@ async function rewriteM3u8PlaylistAsync(
     if (!trimmed || isPassthroughUriScheme(trimmed)) {
       return rawUri;
     }
-    const absolute = new URL(trimmed, baseUrl).toString();
+    const absolute = resolveWorkerHlsResourceUrl(trimmed, baseUrl);
     const cached = cache.get(absolute);
     if (cached) return cached;
     const signed = await signFn(absolute);

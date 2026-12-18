@@ -381,6 +381,44 @@ const AUTH_PARAM_NAMES = new Set([
   't',
 ]);
 
+const ANISTREAM_HOST = 'app.anistream.biz';
+
+const ANISTREAM_SESSION_PARAM_NAMES = new Set([
+  'deviceid',
+  'mediasourceid',
+  'videocodec',
+  'audiocodec',
+  'audiostreamindex',
+  'playsessionid',
+  'apikey',
+  'tag',
+  'transcodereasons',
+]);
+
+function normalizeAniStreamHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.+$/, '');
+}
+
+function isAniStreamAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
+  return (
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    normalizeAniStreamHostname(baseObj.hostname) === ANISTREAM_HOST &&
+    normalizeAniStreamHostname(resolved.hostname) === ANISTREAM_HOST
+  );
+}
+
+function hasSearchParamIgnoreCase(searchParams: URLSearchParams, targetKey: string): boolean {
+  if (searchParams.has(targetKey)) return true;
+  const lowerTarget = targetKey.toLowerCase();
+  for (const existingKey of searchParams.keys()) {
+    if (existingKey.toLowerCase() === lowerTarget) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
   const trimmed = rawUri.trim();
   if (!trimmed || isPassthroughUriScheme(trimmed)) {
@@ -388,15 +426,31 @@ function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
   }
   const baseObj = new URL(baseUrl);
   const resolved = new URL(trimmed, baseObj);
+  const isAniStreamBase = normalizeAniStreamHostname(baseObj.hostname) === ANISTREAM_HOST;
+  const isAniStreamSameHost = isAniStreamAuthorizedTarget(baseObj, resolved);
 
   for (const [key, value] of baseObj.searchParams.entries()) {
     const lowerKey = key.toLowerCase();
-    const isAuthParam =
+    const isGenericAuthParam =
       AUTH_PARAM_NAMES.has(lowerKey) ||
       lowerKey.startsWith('x-amz-') ||
       lowerKey.startsWith('x-goog-');
 
-    if (isAuthParam && !resolved.searchParams.has(key)) {
+    if (isAniStreamBase) {
+      if (!isAniStreamSameHost) {
+        // Nunca propaga credenciais ou identificadores de sessão do AniStream para domínios externos
+        continue;
+      }
+      if (
+        (ANISTREAM_SESSION_PARAM_NAMES.has(lowerKey) || isGenericAuthParam) &&
+        !hasSearchParamIgnoreCase(resolved.searchParams, key)
+      ) {
+        resolved.searchParams.set(key, value);
+      }
+      continue;
+    }
+
+    if (isGenericAuthParam && !resolved.searchParams.has(key)) {
       resolved.searchParams.set(key, value);
     }
   }

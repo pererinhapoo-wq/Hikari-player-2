@@ -15,9 +15,12 @@ import {
   buildSignedProxyPath,
   createProxyExpirableSignature,
   createProxyRefererSignature,
+  extractHlsVariantUrls,
   MAX_HLS_REWRITE_DEPTH,
   rewriteM3u8Playlist,
+  verifyProxySignature,
 } from '@/lib/proxy-signing';
+import { handleWorkerProxyRequest } from '../worker/src/index';
 import { diagnoseEpisodeSources, diagnoseVideoSource } from '@/lib/source-diagnostics';
 import {
   clearLearnedRefererCache,
@@ -2395,3 +2398,370 @@ describe('Reprodução HLS Maximaimg, Fallback Direto, Proxy e Segurança', () =
     }
   });
 });
+
+describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticação e regressões', () => {
+  const ANISTREAM_MEDIA_ID = 'media-test-12345';
+  const ANISTREAM_BASE_URL =
+    `https://app.anistream.biz/videos/${ANISTREAM_MEDIA_ID}/main.m3u8` +
+    '?DeviceId=dev-abc-123' +
+    '&MediaSourceId=ms-xyz-456' +
+    '&VideoCodec=h264' +
+    '&AudioCodec=aac' +
+    '&AudioStreamIndex=1' +
+    '&PlaySessionId=ps-session-789' +
+    '&ApiKey=test-api-key-placeholder' +
+    '&Tag=tag-hash-001' +
+    '&TranscodeReasons=ContainerNotSupported,VideoCodecNotSupported';
+
+  const EXPECTED_ANISTREAM_PARAMS: Array<[string, string]> = [
+    ['DeviceId', 'dev-abc-123'],
+    ['MediaSourceId', 'ms-xyz-456'],
+    ['VideoCodec', 'h264'],
+    ['AudioCodec', 'aac'],
+    ['AudioStreamIndex', '1'],
+    ['PlaySessionId', 'ps-session-789'],
+    ['ApiKey', 'test-api-key-placeholder'],
+    ['Tag', 'tag-hash-001'],
+    ['TranscodeReasons', 'ContainerNotSupported,VideoCodecNotSupported'],
+  ];
+
+  const extractProxiedTargetUrls = (rewrittenPlaylist: string): URL[] => {
+    const matches = rewrittenPlaylist.match(/\/api\/proxy\/stream\?[^\s"']+/g) ?? [];
+    return matches.map((proxyPath) => {
+      const proxyUrl = new URL(`http://localhost${proxyPath}`);
+      const target = proxyUrl.searchParams.get('url');
+      if (!target) {
+        throw new Error(`Proxy URL sem parâmetro url: ${proxyPath}`);
+      }
+      return new URL(target);
+    });
+  };
+
+  beforeEach(() => {
+    process.env.PLAYER_SESSION_SECRET = '0123456789abcdef0123456789abcdef';
+    clearLearnedRefererCache();
+  });
+
+  it('A1. preserva todos os parâmetros de sessão/autenticação do AniStream (casing exato e valores) em sub-playlists, segmentos .ts/.m4s e chaves HLS', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="JP",URI="hls1/audio/index.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720',
+      'hls1/main/index.m3u8',
+      '#EXT-X-KEY:METHOD=AES-128,URI="hls1/main/enc.key"',
+      '#EXT-X-MAP:URI="hls1/main/init.mp4"',
+      '#EXTINF:6.0,',
+      'hls1/main/0.ts',
+      '#EXTINF:6.0,',
+      'hls1/main/1.m4s',
+      '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay-key"',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const rewritten = rewriteM3u8Playlist(playlist, ANISTREAM_BASE_URL, (resolved) =>
+      buildSignedProxyPath(resolved, undefined, 1_750_000_000, 1)
+    );
+
+    const targets = extractProxiedTargetUrls(rewritten);
+    expect(targets).toHaveLength(6);
+
+    const expectedPathSuffixes = [
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/audio/index.m3u8`,
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/main/index.m3u8`,
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/main/enc.key`,
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/main/init.mp4`,
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/main/0.ts`,
+      `/videos/${ANISTREAM_MEDIA_ID}/hls1/main/1.m4s`,
+    ];
+
+    for (const suffix of expectedPathSuffixes) {
+      const targetUrl = targets.find((u) => u.pathname === suffix);
+      expect(targetUrl).toBeDefined();
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        // Casing original preservado exatamente na querystring
+        expect(Array.from(targetUrl!.searchParams.keys())).toContain(paramName);
+        expect(targetUrl!.searchParams.get(paramName)).toBe(paramValue);
+      }
+    }
+
+    // URI skd:// é preservada sem assinatura nem modificação
+    expect(rewritten).toContain('URI="skd://fairplay-key"');
+
+    // extractHlsVariantUrls também preserva os parâmetros nas variantes
+    const variantUrls = extractHlsVariantUrls(playlist, ANISTREAM_BASE_URL).map((u) => new URL(u));
+    expect(variantUrls).toHaveLength(2);
+    for (const vUrl of variantUrls) {
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(vUrl.searchParams.get(paramName)).toBe(paramValue);
+      }
+    }
+  });
+
+  it('A2. preserva parâmetros existentes no recurso de destino sem duplicação e mantendo o valor de destino', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="hls1/main/enc.key?ApiKey=target-specific-key&keyVersion=2"',
+      '#EXTINF:6.0,',
+      'hls1/main/0.ts?runtimeTicks=0&actualSegmentLengthTicks=60000000&DeviceId=target-device&tag=target-tag-lowercase',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const rewritten = rewriteM3u8Playlist(playlist, ANISTREAM_BASE_URL, (resolved) =>
+      buildSignedProxyPath(resolved, undefined, 1_750_000_000, 1)
+    );
+    const targets = extractProxiedTargetUrls(rewritten);
+
+    const keyUrl = targets.find((u) => u.pathname.endsWith('/enc.key'))!;
+    expect(keyUrl.searchParams.getAll('ApiKey')).toEqual(['target-specific-key']);
+    expect(keyUrl.searchParams.get('keyVersion')).toBe('2');
+    expect(keyUrl.searchParams.get('PlaySessionId')).toBe('ps-session-789');
+
+    const segUrl = targets.find((u) => u.pathname.endsWith('/0.ts'))!;
+    expect(segUrl.searchParams.get('runtimeTicks')).toBe('0');
+    expect(segUrl.searchParams.get('actualSegmentLengthTicks')).toBe('60000000');
+    expect(segUrl.searchParams.getAll('DeviceId')).toEqual(['target-device']);
+    // Não duplica parâmetro mesmo quando o destino usa casing diferente ("tag" vs "Tag")
+    expect(segUrl.searchParams.getAll('tag')).toEqual(['target-tag-lowercase']);
+    expect(segUrl.searchParams.has('Tag')).toBe(false);
+    expect(segUrl.searchParams.get('ApiKey')).toBe('test-api-key-placeholder');
+    expect(segUrl.searchParams.get('PlaySessionId')).toBe('ps-session-789');
+  });
+
+  it('A3. não propaga ApiKey nem identificadores de sessão do AniStream para domínios externos ou HTTP sem TLS', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.external-cdn.example/enc.key?v=1"',
+      '#EXTINF:6.0,',
+      'https://cdn.other-domain.example/videos/seg-001.ts',
+      '#EXTINF:6.0,',
+      '//mirror.another-domain.example/videos/seg-002.m4s',
+      '#EXTINF:6.0,',
+      'http://app.anistream.biz/videos/downgrade.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const rewritten = rewriteM3u8Playlist(playlist, ANISTREAM_BASE_URL, (resolved) =>
+      buildSignedProxyPath(resolved, undefined, 1_750_000_000, 1)
+    );
+    const targets = extractProxiedTargetUrls(rewritten);
+    expect(targets).toHaveLength(4);
+
+    for (const externalTarget of targets) {
+      for (const [paramName] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(externalTarget.searchParams.has(paramName)).toBe(false);
+        expect(externalTarget.searchParams.has(paramName.toLowerCase())).toBe(false);
+      }
+    }
+
+    expect(targets[0].toString()).toBe('https://keys.external-cdn.example/enc.key?v=1');
+  });
+
+  it('A4. preserva fluxo completo via proxy (assinatura HMAC, sub-playlist, .ts/.m4s, Range/206) e paridade com o Worker', async () => {
+    const masterPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720',
+      'hls1/main/index.m3u8',
+    ].join('\n');
+    const subPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-KEY:METHOD=AES-128,URI="enc.key"',
+      '#EXT-X-MAP:URI="init.mp4"',
+      '#EXTINF:6.0,',
+      '0.ts',
+      '#EXTINF:6.0,',
+      '1.m4s',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const segmentSlice = new Uint8Array([0x00, 0x00, 0x00, 0x1c, 0x6d, 0x6f, 0x6f, 0x66]);
+
+    const requestedUpstreamUrls: string[] = [];
+    let capturedRange: string | undefined;
+
+    const fetchWithRedirects = async (url: string, init?: { headers?: Record<string, string> }) => {
+      requestedUpstreamUrls.push(url);
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/main.m3u8')) {
+        return {
+          finalUrl: url,
+          response: new Response(masterPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      if (parsed.pathname.endsWith('/hls1/main/index.m3u8')) {
+        return {
+          finalUrl: url,
+          response: new Response(subPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      capturedRange = init?.headers?.['Range'];
+      return {
+        finalUrl: url,
+        response: new Response(segmentSlice, {
+          status: 206,
+          headers: {
+            'content-type': 'video/iso.segment',
+            'content-length': String(segmentSlice.byteLength),
+            'content-range': 'bytes 0-7/2048',
+            'accept-ranges': 'bytes',
+          },
+        }),
+      };
+    };
+
+    // Passo 1: main.m3u8 assinado
+    const signedMaster = buildSignedProxyPath(ANISTREAM_BASE_URL);
+    const masterReqUrl = new URL(`http://localhost${signedMaster}`);
+    expect(
+      verifyProxySignature(
+        masterReqUrl.searchParams.get('url')!,
+        masterReqUrl.searchParams.get('exp'),
+        masterReqUrl.searchParams.get('sig')
+      )
+    ).toBe(true);
+
+    const masterRes = await handleProxyStreamRequest(new Request(masterReqUrl.toString()), {
+      fetchWithRedirects,
+    });
+    expect(masterRes.status).toBe(200);
+    const masterBody = await masterRes.text();
+    const subProxyPath = masterBody
+      .split('\n')
+      .find((l) => l.includes('/api/proxy/stream?'))!
+      .trim();
+
+    // Passo 2: sub-playlist assinada (d=1) mantém todos os params do AniStream
+    const subReqUrl = new URL(`http://localhost${subProxyPath}`);
+    expect(subReqUrl.searchParams.get('d')).toBe('1');
+    expect(
+      verifyProxySignature(
+        subReqUrl.searchParams.get('url')!,
+        subReqUrl.searchParams.get('exp'),
+        subReqUrl.searchParams.get('sig')
+      )
+    ).toBe(true);
+
+    const subRes = await handleProxyStreamRequest(new Request(subReqUrl.toString()), {
+      fetchWithRedirects,
+    });
+    expect(subRes.status).toBe(200);
+    const subBody = await subRes.text();
+
+    // Verifica assinatura e params na chave, init.mp4, .ts e .m4s
+    const childProxyPaths = subBody.match(/\/api\/proxy\/stream\?[^\s"']+/g) ?? [];
+    expect(childProxyPaths).toHaveLength(4);
+    for (const childPath of childProxyPaths) {
+      const childReq = new URL(`http://localhost${childPath}`);
+      const childTarget = new URL(childReq.searchParams.get('url')!);
+      expect(childReq.searchParams.get('d')).toBe('2');
+      expect(
+        verifyProxySignature(
+          childTarget.toString(),
+          childReq.searchParams.get('exp'),
+          childReq.searchParams.get('sig')
+        )
+      ).toBe(true);
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(childTarget.searchParams.get(paramName)).toBe(paramValue);
+      }
+    }
+
+    // Passo 3: requisição de segmento .m4s com Range preserva HTTP 206 e Content-Range
+    const m4sProxyPath = childProxyPaths.find((p) =>
+      new URL(`http://localhost${p}`).searchParams.get('url')!.includes('/1.m4s')
+    )!;
+    const m4sRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${m4sProxyPath}`, {
+        headers: { Range: 'bytes=0-7' },
+      }),
+      { fetchWithRedirects }
+    );
+    expect(capturedRange).toBe('bytes=0-7');
+    expect(m4sRes.status).toBe(206);
+    expect(m4sRes.headers.get('content-range')).toBe('bytes 0-7/2048');
+    expect(m4sRes.headers.get('accept-ranges')).toBe('bytes');
+    expect(Array.from(new Uint8Array(await m4sRes.arrayBuffer()))).toEqual(Array.from(segmentSlice));
+
+    // Garante que a sub-playlist solicitada ao upstream continha todas as credenciais
+    const upstreamSubUrl = new URL(requestedUpstreamUrls[1]);
+    for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+      expect(upstreamSubUrl.searchParams.get(paramName)).toBe(paramValue);
+    }
+
+    // Passo 4: paridade no Cloudflare Worker (quando WORKER_BASE está ativo)
+    const workerRes = await handleWorkerProxyRequest(
+      new Request(`https://hikari-media-proxy.workers.dev${signedMaster}`),
+      { PLAYER_SESSION_SECRET: '0123456789abcdef0123456789abcdef' },
+      undefined,
+      {
+        fetcher: async () =>
+          new Response(masterPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        edgeCache: null,
+        nowSeconds: () => Math.floor(Date.now() / 1000),
+      }
+    );
+    expect(workerRes.status).toBe(200);
+    const workerBody = await workerRes.text();
+    const workerSubTarget = extractProxiedTargetUrls(workerBody)[0];
+    expect(workerSubTarget.pathname).toBe(`/videos/${ANISTREAM_MEDIA_ID}/hls1/main/index.m3u8`);
+    for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+      expect(workerSubTarget.searchParams.get(paramName)).toBe(paramValue);
+    }
+  });
+
+  it('A5. mantém inalterada a classificação de Maximaimg, Bunny, Mux e a propagação X-Amz-* de R2', () => {
+    const anistream = normalizeVideoSource(ANISTREAM_BASE_URL, 1);
+    expect(anistream?.kind).toBe('hls');
+    expect(anistream?.needsProxy).toBe(true);
+
+    const maximaimg = normalizeVideoSource(MAXIMAIMG_TEST_URL, 1);
+    expect(maximaimg?.kind).toBe('hls');
+    expect(maximaimg?.provider).toBe('maximaimg');
+    expect(maximaimg?.needsProxy).toBe(true);
+
+    const bunny = normalizeVideoSource('https://player.mediadelivery.net/embed/12345/abcdef', 2);
+    expect(bunny?.kind).toBe('bunny');
+    expect(bunny?.provider).toBe('bunny');
+    expect(bunny?.needsProxy).toBe(false);
+
+    const mux = normalizeVideoSource('https://stream.mux.com/testPlaybackId123.m3u8', 3);
+    expect(mux?.kind).toBe('hls');
+    expect(mux?.provider).toBe('mux');
+    expect(mux?.needsProxy).toBe(false);
+
+    // Reescrita M3U8 de provedores com tokens padrão (Bunny/Mux/Maximaimg) preservada
+    const bunnyHlsRewritten = rewriteM3u8Playlist(
+      '#EXTM3U\n#EXTINF:4.0,\n720p/seg0.ts\n#EXT-X-ENDLIST',
+      'https://vz-123.b-cdn.net/abc/playlist.m3u8?token=bunnytok&expires=1999999999&ignored=foo',
+      (resolved) => `/api/proxy/stream?url=${encodeURIComponent(resolved)}`
+    );
+    const bunnySeg = extractProxiedTargetUrls(bunnyHlsRewritten)[0];
+    expect(bunnySeg.searchParams.get('token')).toBe('bunnytok');
+    expect(bunnySeg.searchParams.get('expires')).toBe('1999999999');
+    expect(bunnySeg.searchParams.has('ignored')).toBe(false);
+
+    const r2ManifestUrl =
+      'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/bucket/ep01/master.m3u8' +
+      '?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=cred123&X-Amz-Date=20260101T000000Z' +
+      '&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=sig123';
+    const r2Playlist = ['#EXTM3U', '#EXTINF:6.0,', 'seg-001.ts', '#EXT-X-ENDLIST'].join('\n');
+    const r2Rewritten = rewriteM3u8Playlist(
+      r2Playlist,
+      r2ManifestUrl,
+      (resolved) => `/api/proxy/stream?url=${encodeURIComponent(resolved)}`
+    );
+    const r2Target = extractProxiedTargetUrls(r2Rewritten)[0];
+    expect(r2Target.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256');
+    expect(r2Target.searchParams.get('X-Amz-Expires')).toBe('3600');
+    expect(r2Target.searchParams.get('X-Amz-Signature')).toBe('sig123');
+  });
+});
+
