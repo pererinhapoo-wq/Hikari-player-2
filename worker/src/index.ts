@@ -1179,31 +1179,17 @@ function isPassthroughUriScheme(trimmedUri: string): boolean {
 
 const WORKER_ANISTREAM_HOST = 'app.anistream.biz';
 
-const WORKER_ANISTREAM_SESSION_PARAM_NAMES = new Set([
-  'deviceid',
-  'mediasourceid',
-  'videocodec',
-  'audiocodec',
-  'audiostreamindex',
-  'playsessionid',
-  'apikey',
-  'tag',
-  'transcodereasons',
-]);
-
 function normalizeWorkerAniStreamHostname(hostname: string): string {
   return hostname.toLowerCase().replace(/\.+$/, '');
 }
 
-function hasWorkerSearchParamIgnoreCase(searchParams: URLSearchParams, targetKey: string): boolean {
-  if (searchParams.has(targetKey)) return true;
-  const lowerTarget = targetKey.toLowerCase();
-  for (const existingKey of searchParams.keys()) {
-    if (existingKey.toLowerCase() === lowerTarget) {
-      return true;
-    }
+function isWorkerAniStreamUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    return normalizeWorkerAniStreamHostname(new URL(rawUrl).hostname) === WORKER_ANISTREAM_HOST;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): string {
@@ -1216,13 +1202,14 @@ function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): strin
     normalizeWorkerAniStreamHostname(baseObj.hostname) === WORKER_ANISTREAM_HOST &&
     normalizeWorkerAniStreamHostname(resolved.hostname) === WORKER_ANISTREAM_HOST
   ) {
+    const existingLowerKeys = new Set<string>();
+    for (const existingKey of resolved.searchParams.keys()) {
+      existingLowerKeys.add(existingKey.toLowerCase());
+    }
+
     for (const [key, value] of baseObj.searchParams.entries()) {
-      const lowerKey = key.toLowerCase();
-      if (
-        WORKER_ANISTREAM_SESSION_PARAM_NAMES.has(lowerKey) &&
-        !hasWorkerSearchParamIgnoreCase(resolved.searchParams, key)
-      ) {
-        resolved.searchParams.set(key, value);
+      if (!existingLowerKeys.has(key.toLowerCase())) {
+        resolved.searchParams.append(key, value);
       }
     }
   }
@@ -1366,6 +1353,9 @@ function buildBinaryResponseHeaders(
   const isGoogleVideoTarget =
     isGoogleVideoUrl(sourceTargetUrl ?? '') ||
     Boolean(targetUrl && isGoogleVideoPlaybackUrl(targetUrl));
+  const isAniStreamTarget =
+    isWorkerAniStreamUrl(sourceTargetUrl) ||
+    Boolean(targetUrl && normalizeWorkerAniStreamHostname(targetUrl.hostname) === WORKER_ANISTREAM_HOST);
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
@@ -1381,6 +1371,9 @@ function buildBinaryResponseHeaders(
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
     outHeaders.set('X-Hikari-Source-Expirable', '1');
+  } else if (isAniStreamTarget) {
+    cacheHeader = 'no-store';
+    cdnCacheHeader = 'no-store';
   } else if (isExpirable) {
     cdnCacheHeader = 'no-store';
     if (
@@ -1450,7 +1443,11 @@ function buildBinaryResponseHeaders(
   return outHeaders;
 }
 
-function buildManifestResponseHeaders(upstream: Response, isExpirable = false): Headers {
+function buildManifestResponseHeaders(
+  upstream: Response,
+  isExpirable = false,
+  isAniStreamTarget = false
+): Headers {
   const outHeaders = new Headers(getCorsHeaders());
   outHeaders.set('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
   const origin = parseOriginCacheDirectivesWorker(upstream);
@@ -1462,6 +1459,9 @@ function buildManifestResponseHeaders(upstream: Response, isExpirable = false): 
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
     outHeaders.set('X-Hikari-Source-Expirable', '1');
+  } else if (isAniStreamTarget) {
+    cacheHeader = 'no-store';
+    cdnCacheHeader = 'no-store';
   } else if (origin.hasNoStore) {
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
@@ -1881,6 +1881,7 @@ export async function handleWorkerProxyRequest(
   }
 
   const normalizedTargetUrl = urlCheck.normalizedUrl;
+  const targetIsAniStream = isWorkerAniStreamUrl(normalizedTargetUrl);
   const targetIsExpirable =
     expirableCheck.expirable ||
     isR2StorageUrl(normalizedTargetUrl) ||
@@ -1898,6 +1899,7 @@ export async function handleWorkerProxyRequest(
     !rangeHeader &&
     request.method === 'GET' &&
     !targetIsExpirable &&
+    !targetIsAniStream &&
     !refCheck.referer &&
     !origCheck.origin &&
     !uaCheck.userAgent
@@ -1929,12 +1931,13 @@ export async function handleWorkerProxyRequest(
   try {
     const targetUrl = new URL(normalizedTargetUrl);
     const isLikelyManifest = shouldInspectForHlsManifest('', targetUrl);
-    const cfProps: CloudflareCfProperties = targetIsExpirable
-      ? { cacheEverything: false, cacheTtl: 0 }
-      : {
-          cacheEverything: true,
-          cacheTtl: isLikelyManifest ? MANIFEST_CACHE_TTL_SECONDS : SEGMENT_CACHE_TTL_SECONDS,
-        };
+    const cfProps: CloudflareCfProperties =
+      targetIsExpirable || targetIsAniStream
+        ? { cacheEverything: false, cacheTtl: 0 }
+        : {
+            cacheEverything: true,
+            cacheTtl: isLikelyManifest ? MANIFEST_CACHE_TTL_SECONDS : SEGMENT_CACHE_TTL_SECONDS,
+          };
 
     const {
       response: upstream,
@@ -2068,12 +2071,13 @@ export async function handleWorkerProxyRequest(
         })
       );
       const isExpirable = baseExpirable || childTokenDetected;
+      const responseIsAniStream = targetIsAniStream || isWorkerAniStreamUrl(finalUrl);
       return cacheIfEligible(
         new Response(rewritten, {
           status: 200,
-          headers: buildManifestResponseHeaders(upstream, isExpirable),
+          headers: buildManifestResponseHeaders(upstream, isExpirable, responseIsAniStream),
         }),
-        isExpirable
+        isExpirable || responseIsAniStream
       );
     };
 

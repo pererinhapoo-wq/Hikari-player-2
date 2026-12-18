@@ -527,6 +527,20 @@ function parseOriginCacheDirectives(upstream: Response): OriginCacheDirectives {
   };
 }
 
+function isAniStreamProxyHost(hostname: string | undefined): boolean {
+  if (!hostname) return false;
+  return hostname.toLowerCase().replace(/\.+$/, '') === 'app.anistream.biz';
+}
+
+function isAniStreamProxyUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    return isAniStreamProxyHost(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function buildBinaryResponseHeaders(
   upstream: Response,
   contentType: string,
@@ -544,6 +558,8 @@ function buildBinaryResponseHeaders(
   const isGoogleVideoTarget =
     isGoogleVideoUrl(sourceTargetUrl ?? '') ||
     Boolean(targetUrl && isGoogleVideoPlaybackUrl(targetUrl.toString()));
+  const isAniStreamTarget =
+    isAniStreamProxyUrl(sourceTargetUrl) || isAniStreamProxyHost(targetUrl?.hostname);
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
@@ -555,7 +571,7 @@ function buildBinaryResponseHeaders(
   let cacheControl: string;
   let cdnCacheControl: string;
 
-  if (isGoogleVideoTarget) {
+  if (isGoogleVideoTarget || isAniStreamTarget) {
     cacheControl = 'no-store';
     cdnCacheControl = 'no-store';
   } else if (isExpirable) {
@@ -629,7 +645,11 @@ function buildBinaryResponseHeaders(
   return outHeaders;
 }
 
-function buildManifestResponseHeaders(upstream: Response, isExpirable = false): Headers {
+function buildManifestResponseHeaders(
+  upstream: Response,
+  isExpirable = false,
+  isAniStreamTarget = false
+): Headers {
   const outHeaders = new Headers();
   outHeaders.set('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
   const origin = parseOriginCacheDirectives(upstream);
@@ -637,7 +657,7 @@ function buildManifestResponseHeaders(upstream: Response, isExpirable = false): 
   let cacheControl = 'public, max-age=5, stale-while-revalidate=30';
   let cdnCacheControl = 'public, max-age=5, stale-while-revalidate=30';
 
-  if (isExpirable) {
+  if (isExpirable || isAniStreamTarget) {
     cacheControl = 'no-store';
     cdnCacheControl = 'no-store';
   } else if (origin.hasNoStore) {
@@ -767,9 +787,11 @@ async function handleInspectedUpstreamResponse(
       );
     });
     const isExpirable = baseExpirable || childTokenDetected;
+    const isAniStreamTarget =
+      isAniStreamProxyUrl(sourceTargetUrl) || isAniStreamProxyHost(finalParsed.hostname);
     return new Response(rewritten, {
       status: 200,
-      headers: buildManifestResponseHeaders(upstream, isExpirable),
+      headers: buildManifestResponseHeaders(upstream, isExpirable, isAniStreamTarget),
     });
   };
 

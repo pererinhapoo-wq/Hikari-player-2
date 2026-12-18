@@ -2408,6 +2408,16 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     '&VideoCodec=h264' +
     '&AudioCodec=aac' +
     '&AudioStreamIndex=1' +
+    '&VideoBitrate=139808000' +
+    '&AudioBitrate=320000' +
+    '&AudioSampleRate=48000' +
+    '&MaxFramerate=23.976025' +
+    '&SegmentContainer=mp4' +
+    '&MinSegments=1' +
+    '&BreakOnNonKeyFrames=True' +
+    '&SubtitleStreamIndex=-1' +
+    '&SubtitleMethod=Encode' +
+    '&h264-profile=high,main,baseline,constrained%20baseline' +
     '&PlaySessionId=ps-session-789' +
     '&ApiKey=test-api-key-placeholder' +
     '&Tag=tag-hash-001' +
@@ -2419,6 +2429,16 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     ['VideoCodec', 'h264'],
     ['AudioCodec', 'aac'],
     ['AudioStreamIndex', '1'],
+    ['VideoBitrate', '139808000'],
+    ['AudioBitrate', '320000'],
+    ['AudioSampleRate', '48000'],
+    ['MaxFramerate', '23.976025'],
+    ['SegmentContainer', 'mp4'],
+    ['MinSegments', '1'],
+    ['BreakOnNonKeyFrames', 'True'],
+    ['SubtitleStreamIndex', '-1'],
+    ['SubtitleMethod', 'Encode'],
+    ['h264-profile', 'high,main,baseline,constrained baseline'],
     ['PlaySessionId', 'ps-session-789'],
     ['ApiKey', 'test-api-key-placeholder'],
     ['Tag', 'tag-hash-001'],
@@ -2442,7 +2462,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     clearLearnedRefererCache();
   });
 
-  it('A1. preserva todos os parâmetros de sessão/autenticação do AniStream (casing exato e valores) em sub-playlists, segmentos .ts/.m4s e chaves HLS', () => {
+  it('A1. preserva todos os parâmetros de sessão, autenticação e transcodificação do AniStream (casing exato e valores) em sub-playlists, segmentos .ts/.m4s e chaves HLS', () => {
     const playlist = [
       '#EXTM3U',
       '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="JP",URI="hls1/audio/index.m3u8"',
@@ -2487,7 +2507,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     // URI skd:// é preservada sem assinatura nem modificação
     expect(rewritten).toContain('URI="skd://fairplay-key"');
 
-    // extractHlsVariantUrls também preserva os parâmetros nas variantes
+    // extractHlsVariantUrls também preserva todos os parâmetros nas variantes
     const variantUrls = extractHlsVariantUrls(playlist, ANISTREAM_BASE_URL).map((u) => new URL(u));
     expect(variantUrls).toHaveLength(2);
     for (const vUrl of variantUrls) {
@@ -2502,7 +2522,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       '#EXTM3U',
       '#EXT-X-KEY:METHOD=AES-128,URI="hls1/main/enc.key?ApiKey=target-specific-key&keyVersion=2"',
       '#EXTINF:6.0,',
-      'hls1/main/0.ts?runtimeTicks=0&actualSegmentLengthTicks=60000000&DeviceId=target-device&tag=target-tag-lowercase',
+      'hls1/main/0.ts?runtimeTicks=0&actualSegmentLengthTicks=60000000&DeviceId=target-device&tag=target-tag-lowercase&SegmentContainer=ts',
       '#EXT-X-ENDLIST',
     ].join('\n');
 
@@ -2515,19 +2535,22 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     expect(keyUrl.searchParams.getAll('ApiKey')).toEqual(['target-specific-key']);
     expect(keyUrl.searchParams.get('keyVersion')).toBe('2');
     expect(keyUrl.searchParams.get('PlaySessionId')).toBe('ps-session-789');
+    expect(keyUrl.searchParams.get('VideoBitrate')).toBe('139808000');
 
     const segUrl = targets.find((u) => u.pathname.endsWith('/0.ts'))!;
     expect(segUrl.searchParams.get('runtimeTicks')).toBe('0');
     expect(segUrl.searchParams.get('actualSegmentLengthTicks')).toBe('60000000');
     expect(segUrl.searchParams.getAll('DeviceId')).toEqual(['target-device']);
+    expect(segUrl.searchParams.getAll('SegmentContainer')).toEqual(['ts']);
     // Não duplica parâmetro mesmo quando o destino usa casing diferente ("tag" vs "Tag")
     expect(segUrl.searchParams.getAll('tag')).toEqual(['target-tag-lowercase']);
     expect(segUrl.searchParams.has('Tag')).toBe(false);
     expect(segUrl.searchParams.get('ApiKey')).toBe('test-api-key-placeholder');
     expect(segUrl.searchParams.get('PlaySessionId')).toBe('ps-session-789');
+    expect(segUrl.searchParams.get('MinSegments')).toBe('1');
   });
 
-  it('A3. não propaga ApiKey nem identificadores de sessão do AniStream para domínios externos ou HTTP sem TLS', () => {
+  it('A3. não propaga ApiKey nem identificadores de sessão do AniStream para domínios externos, HTTP sem TLS ou outra porta', () => {
     const playlist = [
       '#EXTM3U',
       '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.external-cdn.example/enc.key?v=1"',
@@ -2537,6 +2560,8 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       '//mirror.another-domain.example/videos/seg-002.m4s',
       '#EXTINF:6.0,',
       'http://app.anistream.biz/videos/downgrade.ts',
+      '#EXTINF:6.0,',
+      'https://app.anistream.biz:8443/videos/other-port.ts',
       '#EXT-X-ENDLIST',
     ].join('\n');
 
@@ -2544,7 +2569,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       buildSignedProxyPath(resolved, undefined, 1_750_000_000, 1)
     );
     const targets = extractProxiedTargetUrls(rewritten);
-    expect(targets).toHaveLength(4);
+    expect(targets).toHaveLength(5);
 
     for (const externalTarget of targets) {
       for (const [paramName] of EXPECTED_ANISTREAM_PARAMS) {
@@ -2556,9 +2581,10 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     expect(targets[0].toString()).toBe('https://keys.external-cdn.example/enc.key?v=1');
   });
 
-  it('A4. preserva fluxo completo via proxy (assinatura HMAC, sub-playlist, .ts/.m4s, Range/206) e paridade com o Worker', async () => {
+  it('A4. preserva fluxo completo via proxy (assinatura HMAC, sub-playlist, .ts/.m4s, Range/206, sem cache público) e paridade com o Worker', async () => {
     const masterPlaylist = [
       '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="JP",URI="hls1/audio/index.m3u8"',
       '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720',
       'hls1/main/index.m3u8',
     ].join('\n');
@@ -2614,7 +2640,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       };
     };
 
-    // Passo 1: main.m3u8 assinado
+    // Passo 1: main.m3u8 assinado (proxy interno nunca aplica cache público em AniStream)
     const signedMaster = buildSignedProxyPath(ANISTREAM_BASE_URL);
     const masterReqUrl = new URL(`http://localhost${signedMaster}`);
     expect(
@@ -2629,10 +2655,20 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       fetchWithRedirects,
     });
     expect(masterRes.status).toBe(200);
+    expect(masterRes.headers.get('cache-control')).toBe('no-store');
+    expect(masterRes.headers.get('cdn-cache-control')).toBe('no-store');
     const masterBody = await masterRes.text();
+    const masterTargets = extractProxiedTargetUrls(masterBody);
+    expect(masterTargets).toHaveLength(2);
+    for (const target of masterTargets) {
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(target.searchParams.get(paramName)).toBe(paramValue);
+      }
+    }
+
     const subProxyPath = masterBody
       .split('\n')
-      .find((l) => l.includes('/api/proxy/stream?'))!
+      .find((l) => l.includes('hls1%2Fmain%2Findex.m3u8'))!
       .trim();
 
     // Passo 2: sub-playlist assinada (d=1) mantém todos os params do AniStream
@@ -2650,9 +2686,10 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       fetchWithRedirects,
     });
     expect(subRes.status).toBe(200);
+    expect(subRes.headers.get('cache-control')).toBe('no-store');
     const subBody = await subRes.text();
 
-    // Verifica assinatura e params na chave, init.mp4, .ts e .m4s
+    // Verifica assinatura e todos os params na chave, init.mp4, .ts e .m4s
     const childProxyPaths = subBody.match(/\/api\/proxy\/stream\?[^\s"']+/g) ?? [];
     expect(childProxyPaths).toHaveLength(4);
     for (const childPath of childProxyPaths) {
@@ -2671,7 +2708,7 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
       }
     }
 
-    // Passo 3: requisição de segmento .m4s com Range preserva HTTP 206 e Content-Range
+    // Passo 3: requisição de segmento .m4s com Range preserva HTTP 206, Content-Range e no-store
     const m4sProxyPath = childProxyPaths.find((p) =>
       new URL(`http://localhost${p}`).searchParams.get('url')!.includes('/1.m4s')
     )!;
@@ -2683,24 +2720,63 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
     );
     expect(capturedRange).toBe('bytes=0-7');
     expect(m4sRes.status).toBe(206);
+    expect(m4sRes.headers.get('cache-control')).toBe('no-store');
+    expect(m4sRes.headers.get('cdn-cache-control')).toBe('no-store');
     expect(m4sRes.headers.get('content-range')).toBe('bytes 0-7/2048');
     expect(m4sRes.headers.get('accept-ranges')).toBe('bytes');
     expect(Array.from(new Uint8Array(await m4sRes.arrayBuffer()))).toEqual(Array.from(segmentSlice));
 
-    // Garante que a sub-playlist solicitada ao upstream continha todas as credenciais
+    // Garante que a sub-playlist solicitada ao upstream continha todas as credenciais e parâmetros de transcodificação
     const upstreamSubUrl = new URL(requestedUpstreamUrls[1]);
     for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
       expect(upstreamSubUrl.searchParams.get(paramName)).toBe(paramValue);
     }
 
-    // Passo 4: paridade no Cloudflare Worker (quando WORKER_BASE está ativo)
+    // Passo 4: paridade no Cloudflare Worker (propagação completa + sem edgeCache/cacheEverything)
+    let workerCfProps: { cacheEverything?: boolean; cacheTtl?: number } | undefined;
     const workerRes = await handleWorkerProxyRequest(
       new Request(`https://hikari-media-proxy.workers.dev${signedMaster}`),
       { PLAYER_SESSION_SECRET: '0123456789abcdef0123456789abcdef' },
       undefined,
       {
+        fetcher: async (_input, init) => {
+          workerCfProps = init?.cf;
+          return new Response(masterPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          });
+        },
+        edgeCache: null,
+        nowSeconds: () => Math.floor(Date.now() / 1000),
+      }
+    );
+    expect(workerRes.status).toBe(200);
+    expect(workerCfProps).toEqual({ cacheEverything: false, cacheTtl: 0 });
+    expect(workerRes.headers.get('cache-control')).toBe('no-store');
+    expect(workerRes.headers.get('cdn-cache-control')).toBe('no-store');
+
+    const workerBody = await workerRes.text();
+    const workerTargets = extractProxiedTargetUrls(workerBody);
+    expect(workerTargets).toHaveLength(2);
+    expect(workerTargets[1].pathname).toBe(`/videos/${ANISTREAM_MEDIA_ID}/hls1/main/index.m3u8`);
+    for (const target of workerTargets) {
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(target.searchParams.get(paramName)).toBe(paramValue);
+      }
+    }
+
+    // Passo 4b: Worker também preserva todos os parâmetros na sub-playlist e Range/206 nos segmentos
+    const workerSubProxyPath = workerBody
+      .split('\n')
+      .find((l) => l.includes('hls1%2Fmain%2Findex.m3u8'))!
+      .trim();
+    const workerSubRes = await handleWorkerProxyRequest(
+      new Request(`https://hikari-media-proxy.workers.dev${workerSubProxyPath}`),
+      { PLAYER_SESSION_SECRET: '0123456789abcdef0123456789abcdef' },
+      undefined,
+      {
         fetcher: async () =>
-          new Response(masterPlaylist, {
+          new Response(subPlaylist, {
             status: 200,
             headers: { 'content-type': 'application/vnd.apple.mpegurl' },
           }),
@@ -2708,13 +2784,53 @@ describe('AniStream HLS (app.anistream.biz): propagação de sessão/autenticaç
         nowSeconds: () => Math.floor(Date.now() / 1000),
       }
     );
-    expect(workerRes.status).toBe(200);
-    const workerBody = await workerRes.text();
-    const workerSubTarget = extractProxiedTargetUrls(workerBody)[0];
-    expect(workerSubTarget.pathname).toBe(`/videos/${ANISTREAM_MEDIA_ID}/hls1/main/index.m3u8`);
-    for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
-      expect(workerSubTarget.searchParams.get(paramName)).toBe(paramValue);
+    expect(workerSubRes.status).toBe(200);
+    const workerSubBody = await workerSubRes.text();
+    const workerChildPaths = workerSubBody.match(/\/api\/proxy\/stream\?[^\s"']+/g) ?? [];
+    expect(workerChildPaths).toHaveLength(4);
+    for (const childPath of workerChildPaths) {
+      const childTarget = new URL(
+        new URL(`https://hikari-media-proxy.workers.dev${childPath}`).searchParams.get('url')!
+      );
+      for (const [paramName, paramValue] of EXPECTED_ANISTREAM_PARAMS) {
+        expect(childTarget.searchParams.get(paramName)).toBe(paramValue);
+      }
     }
+
+    const workerSegPath = workerChildPaths.find((p) =>
+      new URL(`https://hikari-media-proxy.workers.dev${p}`).searchParams
+        .get('url')!
+        .includes('/1.m4s')
+    )!;
+    let workerCapturedRange: string | undefined;
+    const workerSegRes = await handleWorkerProxyRequest(
+      new Request(`https://hikari-media-proxy.workers.dev${workerSegPath}`, {
+        headers: { Range: 'bytes=0-7' },
+      }),
+      { PLAYER_SESSION_SECRET: '0123456789abcdef0123456789abcdef' },
+      undefined,
+      {
+        fetcher: async (_input, init) => {
+          workerCapturedRange = new Headers(init?.headers).get('range') ?? undefined;
+          return new Response(segmentSlice, {
+            status: 206,
+            headers: {
+              'content-type': 'video/iso.segment',
+              'content-length': String(segmentSlice.byteLength),
+              'content-range': 'bytes 0-7/2048',
+              'accept-ranges': 'bytes',
+            },
+          });
+        },
+        edgeCache: null,
+        nowSeconds: () => Math.floor(Date.now() / 1000),
+      }
+    );
+    expect(workerCapturedRange).toBe('bytes=0-7');
+    expect(workerSegRes.status).toBe(206);
+    expect(workerSegRes.headers.get('cache-control')).toBe('no-store');
+    expect(workerSegRes.headers.get('cdn-cache-control')).toBe('no-store');
+    expect(workerSegRes.headers.get('content-range')).toBe('bytes 0-7/2048');
   });
 
   it('A5. mantém inalterada a classificação de Maximaimg, Bunny, Mux e a propagação X-Amz-* de R2', () => {
