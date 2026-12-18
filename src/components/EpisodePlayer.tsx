@@ -47,6 +47,7 @@ import {
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
 } from '@/lib/video-sources';
+import { AudioDiagnosticPanel } from '@/components/AudioDiagnosticPanel';
 
 interface EpisodePlayerProps {
   title: string;
@@ -2945,6 +2946,14 @@ export function EpisodePlayer({
           {statusNotice}
         </p>
       )}
+
+      {/* Temporary Audio Diagnostic Panel for Mobile/Android */}
+      <AudioDiagnosticPanel
+        hlsInstanceRef={hlsInstanceRef}
+        videoRef={videoRef}
+        activeSource={activeSource}
+        resolvedRuntime={resolvedRuntime}
+      />
     </div>
   );
 }
