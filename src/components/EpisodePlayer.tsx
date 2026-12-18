@@ -877,11 +877,46 @@ export function EpisodePlayer({
 
         const videoPlaylistUrl = resolvedRuntime.url;
         const audioPlaylistUrl = resolvedRuntime.audioUrl?.trim() || null;
-        const masterPlaylistUrl = audioPlaylistUrl
-          ? createHlsMasterPlaylistBlobUrl(videoPlaylistUrl, audioPlaylistUrl)
-          : videoPlaylistUrl;
-        if (audioPlaylistUrl && masterPlaylistUrl.startsWith('blob:')) {
-          activeMasterBlobUrlRef.current = masterPlaylistUrl;
+        let finalMasterUrl = videoPlaylistUrl;
+        let masterContent = '';
+        const sourceAudioPresent = Boolean(activeSourceRef.current?.audioUrl);
+        const resolvedAudioPresent = Boolean(audioPlaylistUrl);
+
+        if (audioPlaylistUrl) {
+          masterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
+          const startsWithExt = masterContent.startsWith('#EXTM3U');
+          const containsAudioMedia = masterContent.includes('#EXT-X-MEDIA:TYPE=AUDIO');
+          const containsGroupAudio = masterContent.includes('AUDIO="audio"') || masterContent.includes('GROUP-ID="audio"');
+
+          if (!startsWithExt || !containsAudioMedia || !containsGroupAudio) {
+            console.error('[Hikari Player] Erro crítico: Manifesto mestre HLS inválido para áudio separado!', {
+              startsWithExt,
+              containsAudioMedia,
+              containsGroupAudio,
+            });
+            throw new Error('Falha ao gerar manifesto mestre HLS válido com áudio separado.');
+          }
+
+          const blob = new Blob([masterContent], { type: 'application/vnd.apple.mpegurl' });
+          finalMasterUrl = URL.createObjectURL(blob);
+          activeMasterBlobUrlRef.current = finalMasterUrl;
+        }
+
+        const loadArgIsBlob = finalMasterUrl.startsWith('blob:');
+        const loadArgMatchesMaster = Boolean(audioPlaylistUrl ? loadArgIsBlob : !loadArgIsBlob);
+
+        if (typeof window !== 'undefined') {
+          (window as any).__hikariPhase0Audit = {
+            ...(window as any).__hikariPhase0Audit,
+            sourceAudioUrlPresent: sourceAudioPresent,
+            resolvedAudioUrlPresent: resolvedAudioPresent,
+            masterManifestStartsWithExtm3u: masterContent ? masterContent.startsWith('#EXTM3U') : false,
+            masterManifestContainsAudio: masterContent ? masterContent.includes('#EXT-X-MEDIA:TYPE=AUDIO') : false,
+            loadSourceArgumentType: typeof finalMasterUrl,
+            loadSourceArgumentIsBlob: loadArgIsBlob,
+            loadSourceArgumentMatchesGeneratedMaster: loadArgMatchesMaster,
+            audioTracksCount: 0,
+          };
         }
 
         if (Hls.isSupported()) {
@@ -1003,9 +1038,9 @@ export function EpisodePlayer({
           if (typeof window !== 'undefined') {
             (window as any).__hikariPhase0Audit = {
               audioUrlPresent: Boolean(audioPlaylistUrl),
-              masterManifestGenerated: Boolean(audioPlaylistUrl && masterPlaylistUrl.startsWith('blob:')),
+              masterManifestGenerated: Boolean(audioPlaylistUrl && finalMasterUrl.startsWith('blob:')),
               masterManifestHasAudioGroup: Boolean(sanitizedMasterContent.includes('#EXT-X-MEDIA') && sanitizedMasterContent.includes('AUDIO="audio"')),
-              loadSourceUsesBlob: masterPlaylistUrl.startsWith('blob:'),
+              loadSourceUsesBlob: finalMasterUrl.startsWith('blob:'),
               audioTracksCount: hls.audioTracks?.length ?? 0,
               audioTrackIndex: hls.audioTrack ?? -1,
               audioPlaylistLoading: 0,
@@ -1013,7 +1048,7 @@ export function EpisodePlayer({
               audioFragmentLoading: 0,
               audioFragmentLoaded: 0,
               masterContent: sanitizedMasterContent,
-              masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
+              masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl),
               events: [],
             };
           }
@@ -1027,10 +1062,10 @@ export function EpisodePlayer({
 
           if (audioPlaylistUrl) {
             console.info('[HIKARI-PHASE0] Master Playlist Generated:', {
-              masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
+              masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl),
               masterContentSanitized: sanitizedMasterContent,
             });
-            pushAuditEvt('master', 'Master Playlist Generated', { masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl) });
+            pushAuditEvt('master', 'Master Playlist Generated', { masterPlaylistUrl: sanitizeUrlForConsole(finalMasterUrl) });
           }
 
           hls.on(Hls.Events.MANIFEST_LOADING, (_e: any, d: any) => {
@@ -1215,7 +1250,7 @@ export function EpisodePlayer({
               levels: d?.levels?.length,
               audioTracks: hls.audioTracks?.map((t: any, idx: number) => ({ index: idx, name: t.name, url: sanitizeDiagUrl(t.url), default: t.default })),
               selectedAudioTrack: hls.audioTrack,
-              masterUrl: sanitizeDiagUrl(masterPlaylistUrl),
+              masterUrl: sanitizeDiagUrl(finalMasterUrl),
               audioPlaylistUrl: sanitizeDiagUrl(audioPlaylistUrl),
             });
           });
@@ -1660,7 +1695,7 @@ export function EpisodePlayer({
             recoveryController.handleFatalError(errorInput);
           });
 
-          hls.loadSource(masterPlaylistUrl);
+          hls.loadSource(finalMasterUrl);
           hls.attachMedia(el);
           return;
         }
@@ -1670,7 +1705,7 @@ export function EpisodePlayer({
           console.info(
             `[Hikari Player] Usando HLS nativo do navegador (slot=${resolvedRuntime.slot}, estratégia=${resolvedRuntime.strategy}).`
           );
-          el.src = masterPlaylistUrl;
+          el.src = finalMasterUrl;
           el.load();
           setIsLoadingSource(false);
           void startPlayback();
