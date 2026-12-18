@@ -243,7 +243,7 @@ export function buildHlsMasterPlaylistContent(
     '#EXTM3U',
     '#EXT-X-VERSION:6',
     `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="${safeAudioUri}"`,
-    '#EXT-X-STREAM-INF:BANDWIDTH=1400000,CODECS="avc1.4d401f",AUDIO="audio"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1400000,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="audio"',
     videoPlaylistUrl,
   ].join('\n');
 }
