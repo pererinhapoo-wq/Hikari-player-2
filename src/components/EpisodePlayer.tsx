@@ -33,6 +33,7 @@ import {
   createHlsRecoveryController,
   createSegmentTelemetryTracker,
   doesFragmentCoverTime,
+  getForwardBufferSeconds,
   isAniStreamHlsSource,
   isBCdnHlsSource,
   isDirectAniStreamHlsSource,
@@ -122,6 +123,13 @@ export function EpisodePlayer({
     null
   );
   const bcdnStartupTrackerRef = useRef<ReturnType<typeof createBCdnStartupTracker> | null>(null);
+  const bcdnPostSeekMonitorRef = useRef<{
+    targetTime: number;
+    resumedAtTime: number | null;
+    stalled: boolean;
+    logged15s: boolean;
+  } | null>(null);
+  const bcdnFragLoadedCountRef = useRef(0);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
@@ -290,6 +298,8 @@ export function EpisodePlayer({
     hlsRecoveryControllerRef.current = null;
     segmentTelemetryRef.current = null;
     bcdnStartupTrackerRef.current = null;
+    bcdnPostSeekMonitorRef.current = null;
+    bcdnFragLoadedCountRef.current = 0;
     activeSeekTargetRef.current = null;
     lastIssuedSeekRef.current = null;
     if (hlsInstanceRef.current) {
@@ -1460,6 +1470,23 @@ export function EpisodePlayer({
             if (isFastStartupSource) {
               setIsLoadingSource(false);
             }
+            if (isBCdnSource) {
+              const fwd = getForwardBufferSeconds(el.buffered, el.currentTime);
+              const afterSeek = segmentTelemetry?.getSnapshot().loadedAfterSeekCount ?? 0;
+              if (afterSeek > 0 && afterSeek <= 3) {
+                console.info('[Hikari Player Telemetry][B-CDN] Buffer pós-seek', {
+                  currentTime: Number(el.currentTime.toFixed(2)),
+                  forwardBufferSec: Number(fwd.toFixed(2)),
+                  loadedAfterSeek: afterSeek,
+                  loadLevel: hls.loadLevel,
+                  currentLevel: hls.currentLevel,
+                  forwardBufferEndSec:
+                    typeof hls.mainForwardBufferInfo?.end === 'number'
+                      ? Number(hls.mainForwardBufferInfo.end.toFixed(2))
+                      : null,
+                });
+              }
+            }
             syncBufferedSegmentsRef.current(el);
           });
 
@@ -1523,14 +1550,53 @@ export function EpisodePlayer({
               });
             }
             if (segmentTelemetry) {
+              const fragBytes =
+                typeof data.frag?.stats?.loaded === 'number' && Number.isFinite(data.frag.stats.loaded)
+                  ? data.frag.stats.loaded
+                  : typeof data.frag?.stats?.total === 'number' && Number.isFinite(data.frag.stats.total)
+                    ? data.frag.stats.total
+                    : null;
               const rec = segmentTelemetry.onFragLoaded({
                 nowMs,
                 frag: data.frag,
                 url: data.frag?.url,
+                bytes: fragBytes,
               });
-              if (rec.durationMs !== null && (rec.durationMs > 2000 || rec.isRetry)) {
-                const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
-                console.info(`[Hikari Player Telemetry][${tag}] Segmento carregado`, {
+              if (isBCdnSource) {
+                bcdnFragLoadedCountRef.current += 1;
+                const snap = segmentTelemetry.getSnapshot();
+                const shouldLog =
+                  bcdnFragLoadedCountRef.current <= 4 ||
+                  (snap.loadedAfterSeekCount > 0 && snap.loadedAfterSeekCount <= 4) ||
+                  (rec.durationMs !== null && rec.durationMs > 1500) ||
+                  rec.isRetry;
+                if (shouldLog) {
+                  console.info('[Hikari Player Telemetry][B-CDN] Segmento carregado', {
+                    key: rec.key,
+                    origin: rec.origin,
+                    mode: rec.deliveryMode,
+                    durationMs: rec.durationMs !== null ? Math.round(rec.durationMs) : null,
+                    bytes: rec.bytes,
+                    bytesPerSec: rec.bytesPerSec,
+                    gapFromPrevMs: rec.gapFromPrevMs,
+                    fragDurationSec:
+                      typeof data.frag?.duration === 'number'
+                        ? Number(data.frag.duration.toFixed(2))
+                        : null,
+                    forwardBufferSec: Number(
+                      getForwardBufferSeconds(el.buffered, el.currentTime).toFixed(2)
+                    ),
+                    loadLevel: hls.loadLevel,
+                    currentLevel: hls.currentLevel,
+                    forwardBufferEndSec:
+                      typeof hls.mainForwardBufferInfo?.end === 'number'
+                        ? Number(hls.mainForwardBufferInfo.end.toFixed(2))
+                        : null,
+                    isRetry: rec.isRetry,
+                  });
+                }
+              } else if (rec.durationMs !== null && (rec.durationMs > 2000 || rec.isRetry)) {
+                console.info('[Hikari Player Telemetry][AniStream] Segmento carregado', {
                   key: rec.key,
                   origin: rec.origin,
                   mode: rec.deliveryMode,
@@ -1602,6 +1668,27 @@ export function EpisodePlayer({
             }
 
             if (!data.fatal) {
+              if (isBCdnSource) {
+                console.warn('[Hikari Player Telemetry][B-CDN] Erro não fatal HLS.js', {
+                  category: diagnostic.category,
+                  type: diagnostic.type,
+                  details: diagnostic.details,
+                  httpCode: diagnostic.httpCode,
+                  origin: diagnostic.url,
+                  currentTime: Number(el.currentTime.toFixed(2)),
+                  forwardBufferSec: Number(
+                    getForwardBufferSeconds(el.buffered, el.currentTime).toFixed(2)
+                  ),
+                  readyState: el.readyState,
+                  networkState: el.networkState,
+                  loadLevel: hls.loadLevel,
+                  currentLevel: hls.currentLevel,
+                  forwardBufferEndSec:
+                    typeof hls.mainForwardBufferInfo?.end === 'number'
+                      ? Number(hls.mainForwardBufferInfo.end.toFixed(2))
+                      : null,
+                });
+              }
               if (data.type === 'networkError') {
                 const mapped = mapHlsErrorToDiagnostic(errorInput, diagnostic);
                 emitDiagnosticRef.current({
@@ -1753,6 +1840,20 @@ export function EpisodePlayer({
 
       // Cancela qualquer retry agendado da posição anterior para não interferir no novo seek
       hlsRecoveryControllerRef.current?.cancelPendingRetry();
+      if (activeSourceRef.current?.provider === 'bcdn') {
+        const bufferBeforeSeek = getForwardBufferSeconds(video.buffered, video.currentTime);
+        bcdnPostSeekMonitorRef.current = {
+          targetTime: clamped,
+          resumedAtTime: null,
+          stalled: false,
+          logged15s: false,
+        };
+        console.info('[Hikari Player Telemetry][B-CDN] Seek iniciado', {
+          fromTime: Number(video.currentTime.toFixed(2)),
+          targetTime: Number(clamped.toFixed(2)),
+          forwardBufferBeforeSec: Number(bufferBeforeSeek.toFixed(2)),
+        });
+      }
       segmentTelemetryRef.current?.onSeek();
 
       seekStartTimeRef.current = nowPerf;
@@ -2697,11 +2798,22 @@ export function EpisodePlayer({
                   const seekToPlayingMs = performance.now() - seekStartTimeRef.current;
                   if (activeSourceRef.current?.provider === 'bcdn') {
                     const segSnap = segmentTelemetryRef.current?.getSnapshot();
+                    const monitor = bcdnPostSeekMonitorRef.current;
+                    if (monitor && monitor.resumedAtTime === null) {
+                      monitor.resumedAtTime = e.currentTarget.currentTime;
+                    }
                     console.info('[Hikari Player Telemetry][B-CDN] Seek', {
                       seekToPlayingMs: Math.round(seekToPlayingMs),
+                      forwardBufferSec: Number(
+                        getForwardBufferSeconds(
+                          e.currentTarget.buffered,
+                          e.currentTarget.currentTime
+                        ).toFixed(2)
+                      ),
                       canceledCount: segSnap?.canceledCount ?? 0,
                       retryCount: segSnap?.retryCount ?? 0,
                       timeoutCount: segSnap?.timeoutCount ?? 0,
+                      loadedAfterSeekCount: segSnap?.loadedAfterSeekCount ?? 0,
                     });
                   } else {
                     console.info(`[Hikari Player Telemetry] Tempo entre seek e playing: ${seekToPlayingMs.toFixed(1)}ms`);
@@ -2763,6 +2875,32 @@ export function EpisodePlayer({
               }}
               onWaiting={(e) => {
                 setIsLoadingSource(true);
+                if (activeSourceRef.current?.provider === 'bcdn') {
+                  const v = e.currentTarget;
+                  const hls = hlsInstanceRef.current;
+                  const segSnap = segmentTelemetryRef.current?.getSnapshot();
+                  if (bcdnPostSeekMonitorRef.current) {
+                    bcdnPostSeekMonitorRef.current.stalled = true;
+                  }
+                  console.warn('[Hikari Player Telemetry][B-CDN] Waiting/Stall', {
+                    currentTime: Number(v.currentTime.toFixed(2)),
+                    forwardBufferSec: Number(
+                      getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                    ),
+                    readyState: v.readyState,
+                    networkState: v.networkState,
+                    loadLevel: hls?.loadLevel ?? null,
+                    currentLevel: hls?.currentLevel ?? null,
+                    forwardBufferEndSec:
+                      typeof hls?.mainForwardBufferInfo?.end === 'number'
+                        ? Number(hls.mainForwardBufferInfo.end.toFixed(2))
+                        : null,
+                    canceledCount: segSnap?.canceledCount ?? 0,
+                    retryCount: segSnap?.retryCount ?? 0,
+                    timeoutCount: segSnap?.timeoutCount ?? 0,
+                    loadedAfterSeekCount: segSnap?.loadedAfterSeekCount ?? 0,
+                  });
+                }
                 emitRemoteControlVideoDiagnostic('waiting', e.currentTarget, true);
                 if (
                   hasPlaybackStartedRef.current &&
@@ -2784,6 +2922,28 @@ export function EpisodePlayer({
                 setCurrentTime(v.currentTime);
                 if (!v.paused && !isPlaying) {
                   setIsPlaying(true);
+                }
+                if (activeSourceRef.current?.provider === 'bcdn') {
+                  const monitor = bcdnPostSeekMonitorRef.current;
+                  if (
+                    monitor &&
+                    monitor.resumedAtTime !== null &&
+                    !monitor.logged15s &&
+                    v.currentTime - monitor.resumedAtTime >= 15
+                  ) {
+                    monitor.logged15s = true;
+                    const segSnap = segmentTelemetryRef.current?.getSnapshot();
+                    console.info('[Hikari Player Telemetry][B-CDN] Post-seek 15s', {
+                      continuousWithoutStall: !monitor.stalled,
+                      forwardBufferSec: Number(
+                        getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                      ),
+                      loadedAfterSeekCount: segSnap?.loadedAfterSeekCount ?? 0,
+                      retryCount: segSnap?.retryCount ?? 0,
+                      timeoutCount: segSnap?.timeoutCount ?? 0,
+                      canceledCount: segSnap?.canceledCount ?? 0,
+                    });
+                  }
                 }
                 syncBufferedSegments(v);
               }}

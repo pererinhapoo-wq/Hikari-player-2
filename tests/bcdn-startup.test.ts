@@ -12,12 +12,13 @@ import {
   decideHlsErrorAction,
   doesFragmentCoverTime,
   getActiveSourcePreconnectLinks,
+  getForwardBufferSeconds,
   getSafeRequestOrigin,
   isBCdnHlsSource,
   isDirectBCdnHlsSource,
   isFragmentStaleForSeek,
 } from '@/lib/hls-playback';
-import { rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
+import { buildSignedProxyPath, rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import { isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
@@ -406,18 +407,21 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(isBCdnHlsSource({ provider: 'bcdn', kind: 'hls', needsProxy: false, requiresServerResolve: false, playUrl: BCDN_SIGNED_URL })).toBe(true);
     expect(isDirectBCdnHlsSource({ provider: 'bcdn', kind: 'hls', needsProxy: false, requiresServerResolve: false, playUrl: 'https://vz-123.b-cdn.net.evil.com/playlist.m3u8' })).toBe(false);
 
-    expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxTimeToFirstByteMs).toBe(5000);
-    expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxLoadTimeMs).toBe(8000);
-    expect(BCDN_HLS_LOAD_POLICIES.fragLoadPolicy.default.maxLoadTimeMs).toBe(18000);
+    expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxTimeToFirstByteMs).toBe(6000);
+    expect(BCDN_HLS_LOAD_POLICIES.manifestLoadPolicy.default.maxLoadTimeMs).toBe(10000);
+    expect(BCDN_HLS_LOAD_POLICIES.fragLoadPolicy.default.maxTimeToFirstByteMs).toBe(8000);
+    expect(BCDN_HLS_LOAD_POLICIES.fragLoadPolicy.default.maxLoadTimeMs).toBe(25000);
+    expect(BCDN_HLS_LOAD_POLICIES.fragLoadPolicy.default.errorRetry.maxNumRetry).toBe(2);
     expect(BCDN_HLS_CONFIG.testBandwidth).toBe(false);
     expect(BCDN_HLS_CONFIG.capLevelToPlayerSize).toBe(true);
     expect(BCDN_HLS_CONFIG.startFragPrefetch).toBe(true);
-    expect(BCDN_HLS_CONFIG.maxBufferLength).toBe(12);
-    expect(BCDN_HLS_CONFIG.maxMaxBufferLength).toBe(30);
+    expect(BCDN_HLS_CONFIG.maxBufferLength).toBe(24);
+    expect(BCDN_HLS_CONFIG.maxMaxBufferLength).toBe(45);
+    expect(BCDN_HLS_CONFIG.maxBufferSize).toBe(30 * 1000 * 1000);
     expect(BCDN_HLS_CONFIG.backBufferLength).toBe(20);
     expect(BCDN_HLS_CONFIG.maxFragLookUpTolerance).toBe(0.25);
-    expect(BCDN_HLS_CONFIG.maxLoadingDelay).toBe(2);
-    expect(BCDN_HLS_CONFIG.maxStarvationDelay).toBe(2);
+    expect(BCDN_HLS_CONFIG.maxLoadingDelay).toBe(3);
+    expect(BCDN_HLS_CONFIG.maxStarvationDelay).toBe(3);
 
     const tracker = createBCdnStartupTracker(1000);
     tracker.markFirstRequest(1020);
@@ -442,6 +446,37 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(loading.origin).not.toContain('SECRET');
     segTracker.onSeek();
     expect(segTracker.getSnapshot().canceledCount).toBe(1);
+    expect(segTracker.getSnapshot().loadedAfterSeekCount).toBe(0);
+
+    // 3 fragmentos consecutivos após o seek com bytes, bytesPerSec e gapFromPrevMs
+    for (let i = 0; i < 3; i++) {
+      const start = 2000 + i * 500;
+      segTracker.onFragLoading({
+        nowMs: start,
+        frag: { type: 'main', level: 0, sn: 40 + i },
+        url: `https://vz-123.b-cdn.net/abc/seg${40 + i}.ts?token=SECRET`,
+      });
+      const done = segTracker.onFragLoaded({
+        nowMs: start + 400,
+        frag: { type: 'main', level: 0, sn: 40 + i },
+        url: `https://vz-123.b-cdn.net/abc/seg${40 + i}.ts?token=SECRET`,
+        bytes: 400_000,
+      });
+      expect(done.bytes).toBe(400_000);
+      expect(done.bytesPerSec).toBe(1_000_000);
+      if (i > 0) {
+        expect(done.gapFromPrevMs).toBe(500);
+      }
+    }
+    expect(segTracker.getSnapshot().loadedAfterSeekCount).toBe(3);
+
+    const mockBuffered = {
+      length: 2,
+      start: (i: number) => (i === 0 ? 0 : 238),
+      end: (i: number) => (i === 0 ? 64 : 256),
+    };
+    expect(getForwardBufferSeconds(mockBuffered, 240)).toBe(16);
+    expect(getForwardBufferSeconds(mockBuffered, 100)).toBe(0);
     expect(getSafeRequestOrigin('/api/proxy/stream?url=https%3A%2F%2Fvz-123.b-cdn.net%2Fseg0.ts%3Ftoken%3DSECRET')).toBe('proxy:https://vz-123.b-cdn.net');
 
     expect(isFragmentStaleForSeek({ start: 56, end: 62 }, 300)).toBe(true);
@@ -573,5 +608,73 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
       },
     });
     expect(seenLwInit?.timeoutMs).toBe(30000);
+  });
+
+  it('9. proxy transmite segmentos *.b-cdn.net progressivamente e isola AbortSignal por requisição', async () => {
+    const seg2ProxyPath = buildSignedProxyPath(
+      'https://vz-123.b-cdn.net/abc/seg41.ts?token=tok2&expires=1999999999',
+      undefined,
+      Math.floor(Date.now() / 1000),
+      1,
+      'https://player.example/'
+    );
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    let emitSecondChunk: (() => void) | null = null;
+    const chunk1 = new Uint8Array([0x47, 0x40, 0x00, 0x10]);
+    const chunk2 = new Uint8Array([0x47, 0x41, 0x00, 0x11]);
+
+    const progressiveRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${seg2ProxyPath}`, { signal: ac2.signal }),
+      {
+        fetchWithRedirects: async (url) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(chunk1);
+              emitSecondChunk = () => {
+                controller.enqueue(chunk2);
+                controller.close();
+              };
+            },
+          });
+          return {
+            finalUrl: url,
+            response: new Response(stream, {
+              status: 200,
+              headers: { 'content-type': 'video/mp2t' },
+            }),
+          };
+        },
+      }
+    );
+    expect(progressiveRes.status).toBe(200);
+    const reader = progressiveRes.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual(chunk1);
+
+    // Abortar uma requisição obsoleta (seg40) NÃO interrompe a leitura progressiva de seg41
+    ac1.abort();
+    expect(ac2.signal.aborted).toBe(false);
+    emitSecondChunk!();
+    const second = await reader.read();
+    expect(second.done).toBe(false);
+    expect(second.value).toEqual(chunk2);
+    const end = await reader.read();
+    expect(end.done).toBe(true);
+  });
+
+  it('10. EpisodePlayer registra telemetria sanitizada de stall, erros não fatais e estabilidade 15s pós-seek para B-CDN', () => {
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).toContain('[Hikari Player Telemetry][B-CDN] Erro não fatal HLS.js');
+    expect(playerSource).toContain('[Hikari Player Telemetry][B-CDN] Waiting/Stall');
+    expect(playerSource).toContain('[Hikari Player Telemetry][B-CDN] Buffer pós-seek');
+    expect(playerSource).toContain('[Hikari Player Telemetry][B-CDN] Post-seek 15s');
+    expect(playerSource).toContain('bytesPerSec: rec.bytesPerSec');
+    expect(playerSource).toContain('gapFromPrevMs: rec.gapFromPrevMs');
   });
 });

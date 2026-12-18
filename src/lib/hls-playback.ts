@@ -223,12 +223,13 @@ export const ANISTREAM_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
 export const ANISTREAM_MAX_RECOVERY_RETRIES = 1;
 
 // Políticas explícitas do HLS.js v1.7.5 para fontes *.b-cdn.net (substituem opções legadas *LoadingTimeOut ignoradas).
-// Reduzem travamentos de manifesto/playlist/fragmento sem sacrificar estabilidade em segmentos HD.
+// Manifesto/playlist permanecem ágeis; fragmentos recebem margem realista de TTFB (8s) e transferência (25s)
+// para evitar abortar segmentos lentos logo antes da chegada dos bytes e causar paradas após ~3s.
 export const BCDN_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
   manifestLoadPolicy: {
     default: {
-      maxTimeToFirstByteMs: 5000,
-      maxLoadTimeMs: 8000,
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 10000,
       timeoutRetry: {
         maxNumRetry: 1,
         retryDelayMs: 200,
@@ -243,8 +244,8 @@ export const BCDN_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
   },
   playlistLoadPolicy: {
     default: {
-      maxTimeToFirstByteMs: 5000,
-      maxLoadTimeMs: 8000,
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 10000,
       timeoutRetry: {
         maxNumRetry: 1,
         retryDelayMs: 200,
@@ -259,17 +260,17 @@ export const BCDN_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
   },
   fragLoadPolicy: {
     default: {
-      maxTimeToFirstByteMs: 5000,
-      maxLoadTimeMs: 18000,
+      maxTimeToFirstByteMs: 8000,
+      maxLoadTimeMs: 25000,
       timeoutRetry: {
         maxNumRetry: 1,
-        retryDelayMs: 200,
-        maxRetryDelayMs: 200,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 250,
       },
       errorRetry: {
-        maxNumRetry: 1,
+        maxNumRetry: 2,
         retryDelayMs: 300,
-        maxRetryDelayMs: 800,
+        maxRetryDelayMs: 1200,
       },
     },
   },
@@ -282,12 +283,13 @@ export const BCDN_HLS_CONFIG = {
   capLevelToPlayerSize: true,
   startFragPrefetch: true,
   backBufferLength: 20,
-  maxBufferLength: 12,
-  maxMaxBufferLength: 30,
-  maxBufferSize: 18 * 1000 * 1000,
+  // Buffer de continuidade amplo (não atrasa o primeiro frame; evita starvation de ~3s após seek).
+  maxBufferLength: 24,
+  maxMaxBufferLength: 45,
+  maxBufferSize: 30 * 1000 * 1000,
   maxFragLookUpTolerance: 0.25,
-  maxLoadingDelay: 2,
-  maxStarvationDelay: 2,
+  maxLoadingDelay: 3,
+  maxStarvationDelay: 3,
   abrEwmaDefaultEstimate: 5e5,
 } as const;
 
@@ -430,10 +432,28 @@ export function doesFragmentCoverTime(
   return targetTime >= frag.start - toleranceSeconds && targetTime <= fragEnd + toleranceSeconds;
 }
 
+export function getForwardBufferSeconds(
+  buffered: { length: number; start: (i: number) => number; end: (i: number) => number } | null | undefined,
+  currentTime: number
+): number {
+  if (!buffered || !Number.isFinite(currentTime) || currentTime < 0) return 0;
+  for (let i = 0; i < buffered.length; i++) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (currentTime >= start - 0.1 && currentTime <= end + 0.1) {
+      return Math.max(0, end - currentTime);
+    }
+  }
+  return 0;
+}
+
 export interface SegmentTelemetryRecord {
   key: string;
   startedAtMs: number;
   durationMs: number | null;
+  bytes: number | null;
+  bytesPerSec: number | null;
+  gapFromPrevMs: number | null;
   origin: string;
   deliveryMode: 'direct' | 'proxy';
   isDuplicate: boolean;
@@ -449,6 +469,7 @@ export interface SegmentTelemetrySnapshot {
   timeoutCount: number;
   errorCount: number;
   canceledCount: number;
+  loadedAfterSeekCount: number;
 }
 
 const MAX_TELEMETRY_KEYS = 32;
@@ -464,6 +485,9 @@ export function createSegmentTelemetryTracker(options: {
   let timeoutCount = 0;
   let errorCount = 0;
   let canceledCount = 0;
+  let loadedAfterSeekCount = 0;
+  let hasSeeked = false;
+  let lastFragLoadedAtMs: number | null = null;
   const inFlight = new Map<string, { startedAtMs: number; origin: string; isRetry: boolean }>();
   const recentCompleted = new Set<string>();
   const failedKeys = new Set<string>();
@@ -493,6 +517,8 @@ export function createSegmentTelemetryTracker(options: {
 
   const onSeek = () => {
     canceledCount += inFlight.size;
+    hasSeeked = true;
+    loadedAfterSeekCount = 0;
     inFlight.clear();
     failedKeys.clear();
   };
@@ -520,12 +546,17 @@ export function createSegmentTelemetryTracker(options: {
       }
     }
     const origin = getSafeRequestOrigin(params.url);
+    const gapFromPrevMs =
+      lastFragLoadedAtMs !== null ? Math.max(0, Math.round(params.nowMs - lastFragLoadedAtMs)) : null;
     inFlight.set(key, { startedAtMs: params.nowMs, origin, isRetry });
     pruneMap();
     return {
       key,
       startedAtMs: params.nowMs,
       durationMs: null,
+      bytes: null,
+      bytesPerSec: null,
+      gapFromPrevMs,
       origin,
       deliveryMode: options.deliveryMode,
       isDuplicate,
@@ -539,6 +570,7 @@ export function createSegmentTelemetryTracker(options: {
     nowMs: number;
     frag?: { type?: string; level?: number; sn?: number | string };
     url?: string | null;
+    bytes?: number | null;
   }): SegmentTelemetryRecord => {
     const key = makeKey(params.frag);
     const active = inFlight.get(key);
@@ -546,10 +578,28 @@ export function createSegmentTelemetryTracker(options: {
     failedKeys.delete(key);
     recentCompleted.add(key);
     pruneSet(recentCompleted);
+    const durationMs = active ? Math.max(0, params.nowMs - active.startedAtMs) : null;
+    const validBytes =
+      typeof params.bytes === 'number' && Number.isFinite(params.bytes) && params.bytes >= 0
+        ? params.bytes
+        : null;
+    const bytesPerSec =
+      validBytes !== null && durationMs !== null && durationMs > 0
+        ? Math.round((validBytes * 1000) / durationMs)
+        : null;
+    const gapFromPrevMs =
+      lastFragLoadedAtMs !== null ? Math.max(0, Math.round(params.nowMs - lastFragLoadedAtMs)) : null;
+    lastFragLoadedAtMs = params.nowMs;
+    if (hasSeeked) {
+      loadedAfterSeekCount += 1;
+    }
     return {
       key,
       startedAtMs: active?.startedAtMs ?? params.nowMs,
-      durationMs: active ? Math.max(0, params.nowMs - active.startedAtMs) : null,
+      durationMs,
+      bytes: validBytes,
+      bytesPerSec,
+      gapFromPrevMs,
       origin: active?.origin ?? getSafeRequestOrigin(params.url),
       deliveryMode: options.deliveryMode,
       isDuplicate: false,
@@ -579,6 +629,9 @@ export function createSegmentTelemetryTracker(options: {
       key,
       startedAtMs: active?.startedAtMs ?? params.nowMs,
       durationMs: active ? Math.max(0, params.nowMs - active.startedAtMs) : null,
+      bytes: null,
+      bytesPerSec: null,
+      gapFromPrevMs: null,
       origin: active?.origin ?? getSafeRequestOrigin(params.url),
       deliveryMode: options.deliveryMode,
       isDuplicate: false,
@@ -595,6 +648,7 @@ export function createSegmentTelemetryTracker(options: {
     timeoutCount,
     errorCount,
     canceledCount,
+    loadedAfterSeekCount,
   });
 
   return {
