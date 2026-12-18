@@ -1002,6 +1002,16 @@ export function EpisodePlayer({
           
           if (typeof window !== 'undefined') {
             (window as any).__hikariPhase0Audit = {
+              audioUrlPresent: Boolean(audioPlaylistUrl),
+              masterManifestGenerated: Boolean(audioPlaylistUrl && masterPlaylistUrl.startsWith('blob:')),
+              masterManifestHasAudioGroup: Boolean(sanitizedMasterContent.includes('#EXT-X-MEDIA') && sanitizedMasterContent.includes('AUDIO="audio"')),
+              loadSourceUsesBlob: masterPlaylistUrl.startsWith('blob:'),
+              audioTracksCount: hls.audioTracks?.length ?? 0,
+              audioTrackIndex: hls.audioTrack ?? -1,
+              audioPlaylistLoading: 0,
+              audioPlaylistLoaded: 0,
+              audioFragmentLoading: 0,
+              audioFragmentLoaded: 0,
               masterContent: sanitizedMasterContent,
               masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
               events: [],
@@ -1068,12 +1078,22 @@ export function EpisodePlayer({
           const audioTrackLoadedEvent = Hls.Events.AUDIO_TRACK_LOADED || 'audioTrackLoaded';
 
           hls.on(audioTrackLoadingEvent, (_e: any, d: any) => {
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioPlaylistLoading = ((window as any).__hikariPhase0Audit.audioPlaylistLoading || 0) + 1;
+            }
             const url = sanitizeUrlForConsole(d?.url);
             console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADING', { id: d?.id, url });
             pushAuditEvt('event', `AUDIO_TRACK_LOADING [ID=${d?.id}]: ${url}`);
           });
 
           hls.on(audioTrackLoadedEvent, (_e: any, d: any) => {
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioPlaylistLoaded = ((window as any).__hikariPhase0Audit.audioPlaylistLoaded || 0) + 1;
+              if (hls.audioTracks) {
+                (window as any).__hikariPhase0Audit.audioTracksCount = hls.audioTracks.length;
+              }
+              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
+            }
             const net = d?.networkDetails;
             const status = net?.status ?? 200;
             const respUrl = sanitizeUrlForConsole(net?.responseURL || d?.url);
@@ -1232,6 +1252,9 @@ export function EpisodePlayer({
 
           hls.on(Hls.Events.FRAG_LOADING, (_e: any, d: any) => {
             if (cancelled) return;
+            if (d?.frag?.type === 'audio' && typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioFragmentLoading = ((window as any).__hikariPhase0Audit.audioFragmentLoading || 0) + 1;
+            }
             const u = d?.frag?.url;
             let hostPath = '';
             try {
@@ -1250,6 +1273,9 @@ export function EpisodePlayer({
 
           hls.on(Hls.Events.FRAG_LOADED, (_e: any, d: any) => {
             if (cancelled) return;
+            if (d?.frag?.type === 'audio' && typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioFragmentLoaded = ((window as any).__hikariPhase0Audit.audioFragmentLoaded || 0) + 1;
+            }
             const payload = d?.payload;
             const probeStr = probePayload(payload, d?.frag?.type ?? 'unknown');
             console.info('[HIKARI-AUDIO-DIAG] FRAG_LOADED', {
