@@ -164,6 +164,7 @@ import {
   parseSourceUrlWithPipes,
   type R2SourceInspection,
   validateHttpUrl,
+  validateSignedRemoteControlUrlForIngestion,
   validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import {
@@ -2019,6 +2020,12 @@ function AdminPage() {
         setFormError(`Qualidade ${q.label} inválida: ${qCheck.error}`);
         return;
       }
+      const qRcCheck = validateSignedRemoteControlUrlForIngestion(q.value);
+      if (qRcCheck.applies && !qRcCheck.valid) {
+        logRemoteControlAuditStage(`2_admin_reject_${q.label}`, q.value, form.source_kind || null);
+        setFormError(`Qualidade ${q.label} inválida: ${qRcCheck.reason}`);
+        return;
+      }
     }
     const hasQualityUrl = qualityEntries.some((q) => q.value.length > 0);
 
@@ -2031,6 +2038,13 @@ function AdminPage() {
     } else if (primarySourceInfo && !primarySourceInfo.check.valid) {
       setFormError(primarySourceInfo.check.error ?? 'URL da fonte inválida.');
       return;
+    } else if (form.video_url.trim()) {
+      const primaryRcCheck = validateSignedRemoteControlUrlForIngestion(form.video_url);
+      if (primaryRcCheck.applies && !primaryRcCheck.valid) {
+        logRemoteControlAuditStage('2_admin_reject_video_url', form.video_url, form.source_kind || null);
+        setFormError(`Player 1 inválido: ${primaryRcCheck.reason}`);
+        return;
+      }
     }
 
     let openingRange: { opening_start_seconds: number | null; opening_end_seconds: number | null };
@@ -4081,9 +4095,13 @@ function AdminPage() {
                             className={`font-semibold ${
                               slotReport.verdict === 'direto_ok'
                                 ? 'text-emerald-400'
-                                : slotReport.verdict === 'proxy_necessario'
+                                : slotReport.verdict === 'proxy_necessario' ||
+                                    slotReport.verdict === 'incompleto' ||
+                                    slotReport.verdict === 'expirado'
                                   ? 'text-amber-300'
-                                  : 'text-rose-400'
+                                  : slotReport.verdict === 'inconclusivo'
+                                    ? 'text-sky-300'
+                                    : 'text-rose-400'
                             }`}
                           >
                             Veredito: {slotReport.verdictLabel}
@@ -4186,6 +4204,53 @@ function AdminPage() {
                                 )}
                               </>
                             )}
+                          </div>
+                        )}
+                        {slotReport.remoteControlDiagnostic && (
+                          <div className="text-slate-200 pt-1.5 border-t border-white/10 space-y-1">
+                            <div>
+                              KVS remote_control.php:{' '}
+                              <span className="text-amber-200 font-semibold">
+                                {slotReport.remoteControlDiagnostic.classification}
+                              </span>
+                            </div>
+                            <div className="text-slate-300 font-sans leading-snug">
+                              {slotReport.remoteControlDiagnostic.evidence}
+                            </div>
+                            <div className="text-slate-400 font-sans leading-snug">
+                              {slotReport.remoteControlDiagnostic.versionCheck.note}
+                            </div>
+                            <div className="text-slate-400 font-sans leading-snug">
+                              {slotReport.remoteControlDiagnostic.clock.note}
+                            </div>
+                            <div className="text-slate-500">
+                              cv3: {slotReport.remoteControlDiagnostic.hasCv3 ? 'presente' : 'ausente'} ·{' '}
+                              {slotReport.remoteControlDiagnostic.refererStrategy}
+                            </div>
+                            <div className="space-y-1 pt-0.5">
+                              {slotReport.remoteControlDiagnostic.requests.map((req, idx) => (
+                                <div
+                                  key={`${req.role}-${idx}`}
+                                  className="rounded border border-white/10 bg-white/[0.02] p-1.5 space-y-0.5"
+                                >
+                                  <div className="text-slate-200 font-semibold">
+                                    {req.role} · HTTP {req.status ?? 'erro'} · {req.classification}
+                                  </div>
+                                  <div className="text-slate-400 break-all">{req.redactedUrl}</div>
+                                  <div className="text-slate-300 break-all">
+                                    Corpo: {req.bodySnippet ?? 'vazio'}
+                                  </div>
+                                  <div className="text-slate-400">
+                                    KVS-Errno: {req.kvsErrno ?? 'ausente'} · Location:{' '}
+                                    {req.location ?? 'ausente'}
+                                  </div>
+                                  <div className="text-slate-400">
+                                    Content-Type: {req.contentType ?? 'ausente'} · Content-Length:{' '}
+                                    {req.contentLength ?? 'ausente'}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         )}
                         {(slotReport.withHeaders.firstLine || slotReport.noHeaders.firstLine) && (
@@ -6620,16 +6685,19 @@ function SourceDiagnosticTable({ reports }: { reports: SourceTestReport[] }) {
                       className={`font-semibold whitespace-nowrap ${
                         report.verdict === 'direto_ok'
                           ? 'text-emerald-400'
-                          : report.verdict === 'proxy_necessario'
+                          : report.verdict === 'proxy_necessario' ||
+                              report.verdict === 'incompleto' ||
+                              report.verdict === 'expirado'
                             ? 'text-amber-300'
                             : report.verdict === 'inconclusivo'
                               ? 'text-sky-300'
                               : 'text-rose-400'
                       }`}
                     >
+                      {report.verdictLabel}
                       {report.remoteControlDiagnostic
-                        ? report.remoteControlDiagnostic.classification
-                        : report.verdictLabel}
+                        ? ` (${report.remoteControlDiagnostic.classification})`
+                        : ''}
                     </span>
                     {report.isExpirable && (
                       <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-semibold text-amber-300 whitespace-nowrap">

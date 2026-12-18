@@ -536,6 +536,27 @@ export function isRemoteControlEndpointUrl(rawUrl: string | URL): boolean {
   }
 }
 
+const HEX_32_REGEX = /^[0-9a-f]{32}$/i;
+
+export interface RemoteControlIngestionValidationResult extends RemoteControlValidationResult {
+  issues: string[];
+}
+
+function formatRemoteControlMissingReason(missingParams: RemoteControlRequiredParam[]): string {
+  const details: string[] = [];
+  if (missingParams.includes('file')) {
+    details.push('file ausente (captura quebrada ou URL mutilada)');
+  }
+  if (missingParams.includes('cv4')) {
+    details.push('cv4 ausente (captura parcial da URL assinada)');
+  }
+  const others = missingParams.filter((p) => p !== 'file' && p !== 'cv4');
+  if (others.length > 0) {
+    details.push(`parâmetro(s) obrigatório(s) ausente(s): ${others.join(', ')}`);
+  }
+  return `URL remote_control.php incompleta: ${details.join('; ')}.`;
+}
+
 export function validateRemoteControlUrl(rawUrl: string): RemoteControlValidationResult {
   const cleanUrl = typeof rawUrl === 'string' ? parseSourceUrlWithPipes(rawUrl).cleanUrl : '';
   if (!cleanUrl || !isRemoteControlEndpointUrl(cleanUrl)) {
@@ -560,7 +581,7 @@ export function validateRemoteControlUrl(rawUrl: string): RemoteControlValidatio
       applies: true,
       valid: false,
       missingParams,
-      reason: `URL remote_control.php incompleta: parâmetro(s) obrigatório(s) ausente(s): ${missingParams.join(', ')}.`,
+      reason: formatRemoteControlMissingReason(missingParams),
     };
   }
 
@@ -570,6 +591,72 @@ export function validateRemoteControlUrl(rawUrl: string): RemoteControlValidatio
     missingParams: [],
     reason: null,
   };
+}
+
+export function validateSignedRemoteControlUrlForIngestion(
+  rawUrl: string
+): RemoteControlIngestionValidationResult {
+  const cleanUrl = typeof rawUrl === 'string' ? parseSourceUrlWithPipes(rawUrl).cleanUrl : '';
+  if (!cleanUrl || !isRemoteControlEndpointUrl(cleanUrl)) {
+    return {
+      applies: false,
+      valid: true,
+      missingParams: [],
+      issues: [],
+      reason: null,
+    };
+  }
+
+  const baseCheck = validateRemoteControlUrl(cleanUrl);
+  const issues: string[] = [];
+
+  if (baseCheck.missingParams.includes('file')) {
+    issues.push('file ausente (captura quebrada ou URL mutilada)');
+  } else {
+    const rawFile = extractRawQueryParam(cleanUrl, 'file') ?? '';
+    if (!/%2f/i.test(rawFile)) {
+      issues.push('file sem caminho codificado válido (%2F ausente)');
+    }
+  }
+
+  if (baseCheck.missingParams.includes('time')) {
+    issues.push('time ausente');
+  }
+  if (baseCheck.missingParams.includes('cv2')) {
+    issues.push('cv2 ausente');
+  }
+
+  if (baseCheck.missingParams.includes('cv4')) {
+    issues.push('cv4 ausente (captura parcial da URL assinada)');
+  } else {
+    const rawCv4 = (extractRawQueryParam(cleanUrl, 'cv4') ?? '').trim();
+    if (!HEX_32_REGEX.test(rawCv4)) {
+      issues.push('cv4 inválido (esperados 32 caracteres hexadecimais)');
+    }
+  }
+
+  if (issues.length > 0) {
+    return {
+      applies: true,
+      valid: false,
+      missingParams: baseCheck.missingParams,
+      issues,
+      reason: `URL remote_control.php incompleta ou inválida: ${issues.join('; ')}.`,
+    };
+  }
+
+  return {
+    applies: true,
+    valid: true,
+    missingParams: [],
+    issues: [],
+    reason: null,
+  };
+}
+
+export function isCompleteSignedRemoteControlUrl(rawUrl: string): boolean {
+  const result = validateSignedRemoteControlUrlForIngestion(rawUrl);
+  return result.applies && result.valid;
 }
 
 export function isRemoteControlMp4Url(rawUrl: string | URL): boolean {
@@ -759,7 +846,7 @@ export function detectSourceKind(
     const path = parsed.pathname.toLowerCase();
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
-    if (isRemoteControlMp4Url(trimmed)) return 'mp4';
+    if (isRemoteControlEndpointUrl(trimmed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
     if (
       isLatencywriterUplinkHost(host) &&
@@ -1017,7 +1104,7 @@ export function normalizeVideoSource(
       provider = 'hls';
       formatLabel = 'Stream · HLS';
       needsProxy = true;
-    } else if (isRemoteControlMp4Url(resolvedUrl) && kind !== 'iframe') {
+    } else if (isRemoteControlEndpointUrl(resolvedUrl) && kind !== 'iframe') {
       const hasCustomPipeHeaders = Boolean(
         parsedInput.customReferer || parsedInput.customOrigin || parsedInput.customUserAgent
       );

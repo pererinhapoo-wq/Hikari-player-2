@@ -31,12 +31,14 @@ import { sanitizeEpisodeInput } from '@/lib/db';
 import {
   detectSourceKind,
   extractRawQueryParam,
+  isCompleteSignedRemoteControlUrl,
   isRemoteControlEndpointUrl,
   isRemoteControlMp4Url,
   normalizeVideoSource,
   preserveRawUrlQuery,
   validateHttpUrl,
   validateRemoteControlUrl,
+  validateSignedRemoteControlUrlForIngestion,
 } from '@/lib/video-sources';
 import { Route as EpisodeRoute } from '@/routes/e/$id';
 
@@ -968,15 +970,38 @@ describe('Compatibilidade MP4 remote_control.php', () => {
       reason: null,
     });
 
-    // Admin/db.ts continua permitindo salvar URL remote_control.php incompleta, preservando a query intacta
+    // Admin/db.ts rejeita URL remote_control.php incompleta na ingestão com mensagem específica
+    expect(() =>
+      sanitizeEpisodeInput({
+        anime_name: 'Anime Teste',
+        episode_number: '01',
+        title: 'Episódio 01',
+        poster_url: 'https://images.example.test/poster.jpg',
+        video_url: missingCv4,
+      })
+    ).toThrow(/cv4 ausente/i);
+
+    expect(() =>
+      sanitizeEpisodeInput({
+        anime_name: 'Anime Teste',
+        episode_number: '01',
+        title: 'Episódio 01',
+        poster_url: 'https://images.example.test/poster.jpg',
+        video_url: missingFile,
+      })
+    ).toThrow(/file ausente/i);
+
+    const completeShortSignedUrl =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=a%2Bb+c&lr=0&cv2=def456&file=%2Fvideos%2F1086&tag=1&tag=2+3&cv4=0123456789abcdef0123456789abcdef';
+    expect(completeShortSignedUrl.length).toBeLessThan(200);
     const sanitized = sanitizeEpisodeInput({
       anime_name: 'Anime Teste',
       episode_number: '01',
       title: 'Episódio 01',
       poster_url: 'https://images.example.test/poster.jpg',
-      video_url: missingCv4,
+      video_url: completeShortSignedUrl,
     });
-    expect(sanitized.video_url).toBe(missingCv4);
+    expect(sanitized.video_url).toBe(completeShortSignedUrl);
 
     // EpisodePlayer aplica o gate antes de setResolvedRuntime/tocar no <video> e usa triggerFailover
     const playerSource = fs.readFileSync(
@@ -1280,5 +1305,204 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     expect(report.remoteControlDiagnostic?.classification).toBe('ok');
     expect(report.remoteControlDiagnostic?.refererStrategy).toBe('cv3_origin_from_map');
     expect(report.remoteControlDiagnostic?.clock.diffSeconds).toBe(100);
+  });
+
+  it('21. classifica /remote_control.php sem file como mp4/incompleto, preserva %2F/%2B na ingestão e mapeia vereditos KVS sem marcar HTTP 200 como bloqueado', async () => {
+    const noFileUrl = 'https://a72.filevideo1.com/remote_control.php?id=123';
+    expect(isRemoteControlEndpointUrl(noFileUrl)).toBe(true);
+    expect(detectSourceKind(noFileUrl)).toBe('mp4');
+    const normalizedNoFile = normalizeVideoSource(noFileUrl, 1);
+    expect(normalizedNoFile).not.toBeNull();
+    expect(normalizedNoFile?.kind).toBe('mp4');
+    expect(normalizedNoFile?.provider).toBe('remote_control');
+    expect(normalizedNoFile?.needsProxy).toBe(false);
+    // Autorização de proxy/mídia continua exigindo file não vazio
+    expect(isRemoteControlMp4Url(noFileUrl)).toBe(false);
+    expect(isAllowedProxyMediaUrl(new URL(noFileUrl))).toBe(false);
+
+    // Fixture literal com %2F e %2B preservada até cv4 (32 hex) sem limite rígido de 200 chars
+    const validCv4 = '0123456789abcdef0123456789abcdef';
+    const completeFixture = `https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=x%2By+z&lr=0&cv2=ab12&file=%2Fvideos%2F1086&tag=a&tag=b%2Bc&cv4=${validCv4}`;
+    expect(validateHttpUrl(completeFixture).normalizedUrl).toBe(completeFixture);
+    expect(isCompleteSignedRemoteControlUrl(completeFixture)).toBe(true);
+    expect(extractRawQueryParam(completeFixture, 'file')).toBe('%2Fvideos%2F1086');
+    expect(extractRawQueryParam(completeFixture, 'cv')).toBe('x%2By+z');
+    expect(extractRawQueryParam(completeFixture, 'cv4')).toBe(validCv4);
+
+    // Validação específica de ingestão: file sem %2F e cv4 fora de 32 hex
+    const unencodedFile = `https://a72.filevideo1.com/remote_control.php?time=1766000000&cv2=ab12&file=/videos/1086&cv4=${validCv4}`;
+    const unencodedCheck = validateSignedRemoteControlUrlForIngestion(unencodedFile);
+    expect(unencodedCheck.valid).toBe(false);
+    expect(unencodedCheck.reason).toContain('%2F');
+
+    const badCv4 =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv2=ab12&file=%2Fvideos%2F1086&cv4=curto';
+    const badCv4Check = validateSignedRemoteControlUrlForIngestion(badCv4);
+    expect(badCv4Check.valid).toBe(false);
+    expect(badCv4Check.reason).toContain('32 caracteres hexadecimais');
+
+    // Fontes não remote_control.php ficam inalteradas
+    for (const other of [
+      'https://cdn.example.com/live/master.m3u8?token=abc',
+      'https://cdn.example.com/video/ep01.mp4',
+      'https://embed.example.com/player/123',
+    ]) {
+      expect(isCompleteSignedRemoteControlUrl(other)).toBe(false);
+      expect(validateSignedRemoteControlUrlForIngestion(other)).toMatchObject({
+        applies: false,
+        valid: true,
+      });
+    }
+
+    // Mapeamento de vereditos no diagnoseVideoSource
+    const cases: Array<{
+      label: string;
+      status: number;
+      body: string | Uint8Array;
+      headers: Record<string, string>;
+      expectedVerdict: string;
+      expectedLabel: string;
+      expectedCode: string;
+    }> = [
+      {
+        label: 'HTTP 200 connected.',
+        status: 200,
+        body: 'connected.',
+        headers: { 'Content-Type': 'text/plain' },
+        expectedVerdict: 'incompleto',
+        expectedLabel: 'incompleto',
+        expectedCode: 'url_sem_file',
+      },
+      {
+        label: 'errno 3',
+        status: 403,
+        body: 'Access denied (errno 3)',
+        headers: { 'Content-Type': 'text/plain', 'KVS-Errno': '3' },
+        expectedVerdict: 'expirado',
+        expectedLabel: 'expirado',
+        expectedCode: 'expirado',
+      },
+      {
+        label: 'errno 6',
+        status: 403,
+        body: 'Access denied (errno 6)',
+        headers: { 'Content-Type': 'text/plain', 'KVS-Errno': '6' },
+        expectedVerdict: 'incompleto',
+        expectedLabel: 'incompleto',
+        expectedCode: 'assinatura_cv4',
+      },
+      {
+        label: 'errno 4',
+        status: 403,
+        body: 'Access denied (errno 4)',
+        headers: { 'Content-Type': 'text/plain', 'KVS-Errno': '4' },
+        expectedVerdict: 'assinatura_invalida',
+        expectedLabel: 'assinatura inválida',
+        expectedCode: 'assinatura_cv2',
+      },
+      {
+        label: 'errno 5',
+        status: 403,
+        body: 'Access denied (errno 5)',
+        headers: { 'Content-Type': 'text/plain', 'KVS-Errno': '5' },
+        expectedVerdict: 'bloqueado_referer',
+        expectedLabel: 'bloqueado_referer',
+        expectedCode: 'referer',
+      },
+      {
+        label: 'HTTP 403 Location',
+        status: 403,
+        body: '',
+        headers: { 'Content-Type': 'text/html', Location: 'https://cdn.example.com/stub.jpg' },
+        expectedVerdict: 'bloqueado_hotlink',
+        expectedLabel: 'bloqueado_hotlink',
+        expectedCode: 'anti_hotlink',
+      },
+      {
+        label: 'HTTP 404',
+        status: 404,
+        body: 'Not Found',
+        headers: { 'Content-Type': 'text/plain' },
+        expectedVerdict: 'nao_encontrado',
+        expectedLabel: 'nao_encontrado',
+        expectedCode: 'no_errado_ou_arquivo_ausente',
+      },
+      {
+        label: 'HTTP 200 video/mp4 válido',
+        status: 200,
+        body: new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '1024000' },
+        expectedVerdict: 'direto_ok',
+        expectedLabel: 'direto ok',
+        expectedCode: 'ok',
+      },
+      {
+        label: 'HTTP 200 HTML não é mídia nem bloqueado',
+        status: 200,
+        body: '<!doctype html><html><body>error</body></html>',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        expectedVerdict: 'inconclusivo',
+        expectedLabel: 'inconclusivo',
+        expectedCode: 'inconclusivo',
+      },
+    ];
+
+    for (const tc of cases) {
+      const url = tc.expectedCode === 'url_sem_file' ? noFileUrl : completeFixture;
+      const r = await diagnoseVideoSource(
+        { slot: 1, url },
+        {
+          fetchWithRedirects: async (reqUrl) => {
+            if (reqUrl.endsWith('?action=version')) {
+              return { finalUrl: reqUrl, response: new Response('5.3.0', { status: 200 }) };
+            }
+            if (reqUrl.endsWith('?action=time')) {
+              return { finalUrl: reqUrl, response: new Response('1766000010', { status: 200 }) };
+            }
+            return {
+              finalUrl: reqUrl,
+              response: new Response(tc.body, {
+                status: tc.status,
+                headers: tc.headers,
+              }),
+            };
+          },
+        }
+      );
+      expect(r.detectedKind, tc.label).toBe('mp4');
+      expect(r.verdict, tc.label).toBe(tc.expectedVerdict);
+      expect(r.verdictLabel, tc.label).toBe(tc.expectedLabel);
+      expect(r.remoteControlDiagnostic?.classification, tc.label).toBe(tc.expectedCode);
+      if (tc.status === 200) {
+        expect(r.verdict, `${tc.label} nunca deve ser bloqueado`).not.toBe('bloqueado');
+      }
+    }
+
+    // Garante que o erro de errno 4 menciona verificação de IP para modo B64
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Access denied (errno 4)',
+        kvsErrno: '4',
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '23',
+      }).evidence
+    ).toMatch(/IP/i);
+
+    // Garante que admin.tsx bloqueia URL incompleta antes de executeAdminEpisodeSave
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    const saveIdx = adminSource.indexOf('const handleSaveEpisode =');
+    const rcCheckIdx = adminSource.indexOf(
+      'const primaryRcCheck = validateSignedRemoteControlUrlForIngestion(form.video_url);',
+      saveIdx
+    );
+    const execIdx = adminSource.indexOf('await executeAdminEpisodeSave(', saveIdx);
+    expect(saveIdx).toBeGreaterThan(-1);
+    expect(rcCheckIdx).toBeGreaterThan(saveIdx);
+    expect(rcCheckIdx).toBeLessThan(execIdx);
   });
 });

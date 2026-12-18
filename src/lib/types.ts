@@ -237,7 +237,29 @@ export interface DatabaseDiagnosticResult {
   correctionSql: string | null;
 }
 
-export type SourceTestVerdict = 'direto_ok' | 'proxy_necessario' | 'bloqueado' | 'inconclusivo';
+export type SourceTestVerdict =
+  | 'direto_ok'
+  | 'proxy_necessario'
+  | 'bloqueado'
+  | 'inconclusivo'
+  | 'incompleto'
+  | 'expirado'
+  | 'assinatura_invalida'
+  | 'bloqueado_referer'
+  | 'bloqueado_hotlink'
+  | 'nao_encontrado';
+
+export type SourceTestVerdictLabel =
+  | 'direto ok'
+  | 'proxy necessário'
+  | 'bloqueado'
+  | 'inconclusivo'
+  | 'incompleto'
+  | 'expirado'
+  | 'assinatura inválida'
+  | 'bloqueado_referer'
+  | 'bloqueado_hotlink'
+  | 'nao_encontrado';
 
 export type KvsDiagnosticCode =
   | 'url_sem_file'
@@ -338,7 +360,7 @@ export interface SourceTestReport {
   noHeaders: SourceAttemptDiagnostic;
   withHeaders: SourceAttemptDiagnostic;
   verdict: SourceTestVerdict;
-  verdictLabel: 'direto ok' | 'proxy necessário' | 'bloqueado' | 'inconclusivo';
+  verdictLabel: SourceTestVerdictLabel;
   verdictReason: string;
   isExpirable?: boolean;
   expirableReason?: string | null;

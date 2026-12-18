@@ -22,6 +22,7 @@ import {
   MAX_VIDEO_SOURCE_URL_LENGTH,
   normalizeExplicitSourceKind,
   validateHttpUrl,
+  validateSignedRemoteControlUrlForIngestion,
   validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
@@ -201,6 +202,11 @@ export function sanitizeEpisodeInput(
     if (!check.valid || !check.normalizedUrl) {
       throw new Error(`${label} inválido: ${check.error}`);
     }
+    const rcCheck = validateSignedRemoteControlUrlForIngestion(check.normalizedUrl);
+    if (rcCheck.applies && !rcCheck.valid) {
+      logRemoteControlAuditStage(`3_db_reject_${key}`, check.normalizedUrl, null);
+      throw new Error(`${label} inválido: ${rcCheck.reason}`);
+    }
     sanitizedOptional[key] = check.normalizedUrl;
   }
 
@@ -233,6 +239,11 @@ export function sanitizeEpisodeInput(
     const check = validateVideoSourceUrl(raw, MAX_VIDEO_SOURCE_URL_LENGTH);
     if (!check.valid || !check.normalizedUrl) {
       throw new Error(`${label} inválida: ${check.error}`);
+    }
+    const rcCheck = validateSignedRemoteControlUrlForIngestion(check.normalizedUrl);
+    if (rcCheck.applies && !rcCheck.valid) {
+      logRemoteControlAuditStage(`3_db_reject_${key}`, check.normalizedUrl, null);
+      throw new Error(`${label} inválida: ${rcCheck.reason}`);
     }
     sanitizedQualities[key] = check.normalizedUrl;
   }
@@ -270,6 +281,11 @@ export function sanitizeEpisodeInput(
       throw new Error(`Player 1 inválido: ${primaryCheck.error}`);
     }
     normalizedPrimaryUrl = primaryCheck.normalizedUrl;
+    const primaryRcCheck = validateSignedRemoteControlUrlForIngestion(normalizedPrimaryUrl);
+    if (primaryRcCheck.applies && !primaryRcCheck.valid) {
+      logRemoteControlAuditStage('3_db_reject_video_url', normalizedPrimaryUrl, input.source_kind ?? null);
+      throw new Error(`Player 1 inválido: ${primaryRcCheck.reason}`);
+    }
     logRemoteControlAuditStage('3_db_sanitize', normalizedPrimaryUrl, input.source_kind ?? null);
   }
 
