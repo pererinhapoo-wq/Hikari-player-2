@@ -108,6 +108,318 @@ const defaultHlsModuleLoader = createHlsModuleLoader(() => import('hls.js'));
 export const loadHlsModule = defaultHlsModuleLoader.load;
 export const preloadHlsModule = defaultHlsModuleLoader.preload;
 
+export interface HlsRetryPolicyConfig {
+  maxNumRetry: number;
+  retryDelayMs: number;
+  maxRetryDelayMs: number;
+}
+
+export interface HlsLoadPolicyConfig {
+  default: {
+    maxTimeToFirstByteMs: number;
+    maxLoadTimeMs: number;
+    timeoutRetry: HlsRetryPolicyConfig;
+    errorRetry: HlsRetryPolicyConfig;
+  };
+}
+
+export interface AniStreamHlsLoadPolicies {
+  manifestLoadPolicy: HlsLoadPolicyConfig;
+  playlistLoadPolicy: HlsLoadPolicyConfig;
+  fragLoadPolicy: HlsLoadPolicyConfig;
+}
+
+// Políticas explícitas do HLS.js v1.7.4 (substituem opções legadas ignoradas *LoadingTimeOut).
+// Mantêm margem real para download de segmentos após TTFB (25s) sem empilhar 5×10s = 50s por segmento.
+export const ANISTREAM_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
+  manifestLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 10000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 300,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 500,
+        maxRetryDelayMs: 1000,
+      },
+    },
+  },
+  playlistLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 10000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 300,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 500,
+        maxRetryDelayMs: 1000,
+      },
+    },
+  },
+  fragLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 25000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 250,
+      },
+      errorRetry: {
+        maxNumRetry: 2,
+        retryDelayMs: 400,
+        maxRetryDelayMs: 1500,
+      },
+    },
+  },
+};
+
+export const ANISTREAM_MAX_RECOVERY_RETRIES = 1;
+
+export function getSafeRequestOrigin(rawUrl: string | undefined | null): string {
+  if (!rawUrl) return 'unknown';
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    if (parsed.protocol === 'blob:') return 'blob:';
+    if (parsed.protocol === 'data:') return 'data:';
+    if (parsed.pathname === '/api/proxy/stream') {
+      const target = parsed.searchParams.get('url');
+      if (target) {
+        try {
+          const targetParsed = new URL(target);
+          return `proxy:${targetParsed.origin}`;
+        } catch {
+          return 'proxy';
+        }
+      }
+      return 'proxy';
+    }
+    return parsed.origin;
+  } catch {
+    return 'unknown';
+  }
+}
+
+export interface FragmentTimeRange {
+  start?: number;
+  end?: number;
+  duration?: number;
+}
+
+export function isFragmentStaleForSeek(
+  frag: FragmentTimeRange | null | undefined,
+  seekTargetTime: number | null,
+  options: { backwardToleranceSeconds?: number; forwardToleranceSeconds?: number } = {}
+): boolean {
+  if (seekTargetTime === null || !Number.isFinite(seekTargetTime) || seekTargetTime < 0) {
+    return false;
+  }
+  if (!frag || typeof frag.start !== 'number' || !Number.isFinite(frag.start)) {
+    return false;
+  }
+  const backwardTol = options.backwardToleranceSeconds ?? 2;
+  const forwardTol = options.forwardToleranceSeconds ?? 30;
+  const fragEnd =
+    typeof frag.end === 'number' && Number.isFinite(frag.end)
+      ? frag.end
+      : frag.start + (typeof frag.duration === 'number' && Number.isFinite(frag.duration) ? frag.duration : 0);
+  return fragEnd < seekTargetTime - backwardTol || frag.start > seekTargetTime + forwardTol;
+}
+
+export function doesFragmentCoverTime(
+  frag: FragmentTimeRange | null | undefined,
+  targetTime: number,
+  toleranceSeconds = 1.5
+): boolean {
+  if (!Number.isFinite(targetTime) || targetTime < 0) return false;
+  if (!frag || typeof frag.start !== 'number' || !Number.isFinite(frag.start)) return false;
+  const fragEnd =
+    typeof frag.end === 'number' && Number.isFinite(frag.end)
+      ? frag.end
+      : frag.start + (typeof frag.duration === 'number' && Number.isFinite(frag.duration) ? frag.duration : 0);
+  return targetTime >= frag.start - toleranceSeconds && targetTime <= fragEnd + toleranceSeconds;
+}
+
+export interface SegmentTelemetryRecord {
+  key: string;
+  startedAtMs: number;
+  durationMs: number | null;
+  origin: string;
+  deliveryMode: 'direct' | 'proxy';
+  isDuplicate: boolean;
+  isRetry: boolean;
+  status: 'loading' | 'loaded' | 'error' | 'timeout';
+  httpStatus: number | null;
+}
+
+export interface SegmentTelemetrySnapshot {
+  playToFirstFragMs: number | null;
+  duplicateCount: number;
+  retryCount: number;
+  timeoutCount: number;
+  errorCount: number;
+}
+
+const MAX_TELEMETRY_KEYS = 32;
+
+export function createSegmentTelemetryTracker(options: {
+  playStartedAtMs: number | null;
+  deliveryMode: 'direct' | 'proxy';
+}) {
+  let firstFragStarted = false;
+  let playToFirstFragMs: number | null = null;
+  let duplicateCount = 0;
+  let retryCount = 0;
+  let timeoutCount = 0;
+  let errorCount = 0;
+  const inFlight = new Map<string, { startedAtMs: number; origin: string; isRetry: boolean }>();
+  const recentCompleted = new Set<string>();
+  const failedKeys = new Set<string>();
+
+  const pruneSet = (target: Set<string>) => {
+    while (target.size > MAX_TELEMETRY_KEYS) {
+      const oldest = target.values().next().value;
+      if (oldest === undefined) break;
+      target.delete(oldest);
+    }
+  };
+
+  const pruneMap = () => {
+    while (inFlight.size > MAX_TELEMETRY_KEYS) {
+      const oldest = inFlight.keys().next().value;
+      if (oldest === undefined) break;
+      inFlight.delete(oldest);
+    }
+  };
+
+  const makeKey = (frag: { type?: string; level?: number; sn?: number | string } | undefined) => {
+    const type = frag?.type ?? 'main';
+    const level = typeof frag?.level === 'number' ? frag.level : -1;
+    const sn = frag?.sn ?? 'unknown';
+    return `${type}:${level}:${sn}`;
+  };
+
+  const onSeek = () => {
+    inFlight.clear();
+    failedKeys.clear();
+  };
+
+  const onFragLoading = (params: {
+    nowMs: number;
+    frag?: { type?: string; level?: number; sn?: number | string; stats?: { retry?: number } };
+    url?: string | null;
+  }): SegmentTelemetryRecord => {
+    const key = makeKey(params.frag);
+    const retryNum = typeof params.frag?.stats?.retry === 'number' ? params.frag.stats.retry : 0;
+    const isRetry = retryNum > 0 || failedKeys.has(key);
+    const isDuplicate = !isRetry && (inFlight.has(key) || recentCompleted.has(key));
+    if (isRetry) {
+      retryCount += 1;
+      failedKeys.delete(key);
+    }
+    if (isDuplicate) {
+      duplicateCount += 1;
+    }
+    if (!firstFragStarted) {
+      firstFragStarted = true;
+      if (options.playStartedAtMs !== null && Number.isFinite(options.playStartedAtMs)) {
+        playToFirstFragMs = Math.max(0, params.nowMs - options.playStartedAtMs);
+      }
+    }
+    const origin = getSafeRequestOrigin(params.url);
+    inFlight.set(key, { startedAtMs: params.nowMs, origin, isRetry });
+    pruneMap();
+    return {
+      key,
+      startedAtMs: params.nowMs,
+      durationMs: null,
+      origin,
+      deliveryMode: options.deliveryMode,
+      isDuplicate,
+      isRetry,
+      status: 'loading',
+      httpStatus: null,
+    };
+  };
+
+  const onFragLoaded = (params: {
+    nowMs: number;
+    frag?: { type?: string; level?: number; sn?: number | string };
+    url?: string | null;
+  }): SegmentTelemetryRecord => {
+    const key = makeKey(params.frag);
+    const active = inFlight.get(key);
+    inFlight.delete(key);
+    failedKeys.delete(key);
+    recentCompleted.add(key);
+    pruneSet(recentCompleted);
+    return {
+      key,
+      startedAtMs: active?.startedAtMs ?? params.nowMs,
+      durationMs: active ? Math.max(0, params.nowMs - active.startedAtMs) : null,
+      origin: active?.origin ?? getSafeRequestOrigin(params.url),
+      deliveryMode: options.deliveryMode,
+      isDuplicate: false,
+      isRetry: active?.isRetry ?? false,
+      status: 'loaded',
+      httpStatus: 200,
+    };
+  };
+
+  const onFragError = (params: {
+    nowMs: number;
+    frag?: { type?: string; level?: number; sn?: number | string };
+    url?: string | null;
+    isTimeout: boolean;
+    httpStatus: number | null;
+  }): SegmentTelemetryRecord => {
+    const key = makeKey(params.frag);
+    const active = inFlight.get(key);
+    inFlight.delete(key);
+    failedKeys.add(key);
+    pruneSet(failedKeys);
+    errorCount += 1;
+    if (params.isTimeout) {
+      timeoutCount += 1;
+    }
+    return {
+      key,
+      startedAtMs: active?.startedAtMs ?? params.nowMs,
+      durationMs: active ? Math.max(0, params.nowMs - active.startedAtMs) : null,
+      origin: active?.origin ?? getSafeRequestOrigin(params.url),
+      deliveryMode: options.deliveryMode,
+      isDuplicate: false,
+      isRetry: active?.isRetry ?? false,
+      status: params.isTimeout ? 'timeout' : 'error',
+      httpStatus: params.httpStatus,
+    };
+  };
+
+  const getSnapshot = (): SegmentTelemetrySnapshot => ({
+    playToFirstFragMs,
+    duplicateCount,
+    retryCount,
+    timeoutCount,
+    errorCount,
+  });
+
+  return {
+    onSeek,
+    onFragLoading,
+    onFragLoaded,
+    onFragError,
+    getSnapshot,
+  };
+}
+
 export type PlaybackStrategy = 'proxy' | 'direct' | 'iframe';
 
 export type HlsErrorCategory =
@@ -440,6 +752,7 @@ export function decideHlsErrorAction(params: {
   alreadyAttemptedProxy?: boolean;
   networkRetriesUsed: number;
   mediaRecoveriesUsed: number;
+  maxNetworkRetries?: number;
   diagnostic: HlsDiagnosticInfo;
 }): HlsErrorAction {
   const {
@@ -449,6 +762,7 @@ export function decideHlsErrorAction(params: {
     alreadyAttemptedProxy = false,
     networkRetriesUsed,
     mediaRecoveriesUsed,
+    maxNetworkRetries = MAX_HLS_NETWORK_RETRIES,
     diagnostic,
   } = params;
 
@@ -517,7 +831,7 @@ export function decideHlsErrorAction(params: {
     diagnostic.category === 'timeout' ||
     diagnostic.category === 'server_error';
 
-  if (isRetryableTransient && networkRetriesUsed < MAX_HLS_NETWORK_RETRIES) {
+  if (isRetryableTransient && networkRetriesUsed < maxNetworkRetries) {
     return {
       action: 'retry_load',
       attempt: networkRetriesUsed + 1,
@@ -584,6 +898,9 @@ export interface CreateHlsRecoveryControllerOptions {
   onFallbackDirect: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
   onFallbackProxy?: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
   onFailover: (reason: string, diagnostic: HlsDiagnosticInfo) => void;
+  maxNetworkRetries?: number;
+  getRetryStartPosition?: () => number | null;
+  isErrorStale?: (input: HlsErrorInput) => boolean;
   timers?: HlsTimerApi;
 }
 
@@ -592,6 +909,7 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
     setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
     clearTimeout: (id) => globalThis.clearTimeout(id),
   };
+  const maxNetworkRetries = options.maxNetworkRetries ?? MAX_HLS_NETWORK_RETRIES;
 
   let disposed = false;
   let networkRetriesUsed = 0;
@@ -602,8 +920,12 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
     if (pendingRetryTimer !== null) {
       timers.clearTimeout(pendingRetryTimer);
       pendingRetryTimer = null;
+      return true;
     }
+    return false;
   };
+
+  const cancelPendingRetry = () => clearPendingTimer();
 
   const dispose = () => {
     disposed = true;
@@ -612,6 +934,10 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
 
   const handleFatalError = (input: HlsErrorInput): HlsErrorAction | null => {
     if (disposed) {
+      return null;
+    }
+
+    if (options.isErrorStale?.(input)) {
       return null;
     }
 
@@ -627,6 +953,7 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
       alreadyAttemptedProxy: options.alreadyAttemptedProxy,
       networkRetriesUsed,
       mediaRecoveriesUsed,
+      maxNetworkRetries,
       diagnostic,
     });
 
@@ -648,7 +975,7 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
 
       options.onRetryScheduled?.({
         attempt: currentAttempt,
-        maxRetries: MAX_HLS_NETWORK_RETRIES,
+        maxRetries: maxNetworkRetries,
         delayMs,
         diagnostic,
       });
@@ -660,11 +987,19 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
         }
         options.onRetryExecuted?.({
           attempt: currentAttempt,
-          maxRetries: MAX_HLS_NETWORK_RETRIES,
+          maxRetries: maxNetworkRetries,
           delayMs,
           diagnostic,
         });
-        options.hls.startLoad();
+        const retryPos = options.getRetryStartPosition?.();
+        if (typeof retryPos === 'number' && Number.isFinite(retryPos) && retryPos >= 0) {
+          (options.hls as { startLoad: (pos?: number, skipSeek?: boolean) => void }).startLoad(
+            retryPos,
+            true
+          );
+        } else {
+          options.hls.startLoad();
+        }
       }, delayMs);
 
       return decision;
@@ -693,6 +1028,7 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
 
   return {
     handleFatalError,
+    cancelPendingRetry,
     dispose,
     hasPendingRetry: () => pendingRetryTimer !== null,
     getState: () => ({

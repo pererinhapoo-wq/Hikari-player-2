@@ -16,13 +16,19 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ANISTREAM_HLS_LOAD_POLICIES,
+  ANISTREAM_MAX_RECOVERY_RETRIES,
+  MAX_HLS_NETWORK_RETRIES,
   canUseDirectMaximaimgFallback,
   canUseProxyFallback,
   classifyHlsError,
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
+  createSegmentTelemetryTracker,
+  doesFragmentCoverTime,
   isAniStreamHlsSource,
   isDirectAniStreamHlsSource,
+  isFragmentStaleForSeek,
   loadHlsModule,
   preloadHlsModule,
   resolveLatencywriterDirectRequestUrl,
@@ -87,12 +93,19 @@ export function EpisodePlayer({
   const hideControlsTimerRef = useRef<number | null>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<any>(null);
+  const hlsRecoveryControllerRef = useRef<ReturnType<typeof createHlsRecoveryController> | null>(
+    null
+  );
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
+  const segmentTelemetryRef = useRef<ReturnType<typeof createSegmentTelemetryTracker> | null>(
+    null
+  );
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
   );
   const playClickedAtRef = useRef<number | null>(null);
+  const playStartedPerfMsRef = useRef<number | null>(null);
   const sourceLoadStartedAtRef = useRef<number | null>(null);
   const hasInitialLoadRecordedRef = useRef(false);
   const hasPlaybackStartedRef = useRef(false);
@@ -100,6 +113,12 @@ export function EpisodePlayer({
   const isBufferingRef = useRef(false);
   const seekStartTimeRef = useRef<number | null>(null);
   const seekFragLoadTimeRef = useRef<number | null>(null);
+  const activeSeekTargetRef = useRef<{
+    targetTime: number;
+    startedAtMs: number;
+    firstFragLogged: boolean;
+  } | null>(null);
+  const lastIssuedSeekRef = useRef<{ targetTime: number; issuedAtMs: number } | null>(null);
   const pendingHlsRecoveryRef = useRef<'network' | 'media' | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const seekFeedbackTimerRef = useRef<number | null>(null);
@@ -218,6 +237,10 @@ export function EpisodePlayer({
       }
       hlsRecoveryCleanupRef.current = null;
     }
+    hlsRecoveryControllerRef.current = null;
+    segmentTelemetryRef.current = null;
+    activeSeekTargetRef.current = null;
+    lastIssuedSeekRef.current = null;
     if (hlsInstanceRef.current) {
       try {
         hlsInstanceRef.current.destroy();
@@ -926,6 +949,15 @@ export function EpisodePlayer({
               ? audioPlaylistUrl
               : '';
 
+          const isAniStreamSource = activeSourceRef.current?.provider === 'anistream';
+          const segmentTelemetry = isAniStreamSource
+            ? createSegmentTelemetryTracker({
+                playStartedAtMs: playStartedPerfMsRef.current,
+                deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+              })
+            : null;
+          segmentTelemetryRef.current = segmentTelemetry;
+
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
@@ -936,9 +968,13 @@ export function EpisodePlayer({
             maxBufferHole: 0.5,
             maxFragLookUpTolerance: 0.4,
             startFragPrefetch: true,
-            fragLoadingTimeOut: 10000,
-            manifestLoadingTimeOut: 8000,
-            levelLoadingTimeOut: 8000,
+            ...(isAniStreamSource
+              ? ANISTREAM_HLS_LOAD_POLICIES
+              : {
+                  fragLoadingTimeOut: 10000,
+                  manifestLoadingTimeOut: 8000,
+                  levelLoadingTimeOut: 8000,
+                }),
             ...(isLatencywriterDirect
               ? {
                   xhrSetup: (xhr, url, context) => {
@@ -1121,6 +1157,15 @@ export function EpisodePlayer({
             alreadyAttemptedProxy: attemptedProxySlotsRef.current.has(
               resolvedRuntime.slot
             ),
+            maxNetworkRetries: isAniStreamSource
+              ? ANISTREAM_MAX_RECOVERY_RETRIES
+              : MAX_HLS_NETWORK_RETRIES,
+            getRetryStartPosition: () => {
+              const current = videoRef.current?.currentTime;
+              return typeof current === 'number' && Number.isFinite(current) && current >= 0
+                ? current
+                : null;
+            },
             hls,
             onRetryScheduled: ({ attempt, maxRetries, delayMs, diagnostic }) => {
               console.info(
@@ -1215,6 +1260,7 @@ export function EpisodePlayer({
               triggerFailoverRef.current(resolvedRuntime.slot, reason);
             },
           });
+          hlsRecoveryControllerRef.current = recoveryController;
           hlsRecoveryCleanupRef.current = recoveryController.dispose;
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -1247,45 +1293,102 @@ export function EpisodePlayer({
                 errorCode: recoveryMode === 'media' ? 'media_recovery' : 'network_recovery',
               });
             }
-            setIsLoadingSource(false);
+            if (!isAniStreamSource) {
+              setIsLoadingSource(false);
+            }
             if (resolvedRuntime.strategy === 'direct') {
               setStatusNotice(null);
             }
             void startPlayback();
           });
 
-          hls.on(Hls.Events.FRAG_LOADED, () => {
-            if (cancelled || !pendingHlsRecoveryRef.current) return;
-            const recoveryMode = pendingHlsRecoveryRef.current;
-            pendingHlsRecoveryRef.current = null;
-            emitDiagnosticRef.current({
-              type: 'hls_recovery_succeeded',
-              slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
-              source: activeSourceRef.current,
-              strategy: resolvedRuntime.strategy,
-              errorCode: recoveryMode === 'media' ? 'media_recovery' : 'network_recovery',
-            });
-          });
-
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
             if (cancelled) return;
+            if (isAniStreamSource) {
+              setIsLoadingSource(false);
+            }
             syncBufferedSegmentsRef.current(el);
           });
 
           hls.on(Hls.Events.FRAG_LOADING, (_event, data) => {
             if (cancelled) return;
-            if (seekStartTimeRef.current !== null && seekFragLoadTimeRef.current === null) {
-              seekFragLoadTimeRef.current = performance.now();
-              const elapsedMs = seekFragLoadTimeRef.current - seekStartTimeRef.current;
-              console.info(`[Hikari Player Telemetry] Tempo até iniciar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms (frag: ${data.frag?.start?.toFixed(1)}s)`);
+            const nowMs = performance.now();
+            if (segmentTelemetry) {
+              const isFirst = segmentTelemetry.getSnapshot().playToFirstFragMs === null;
+              const rec = segmentTelemetry.onFragLoading({
+                nowMs,
+                frag: data.frag,
+                url: data.frag?.url,
+              });
+              if (isFirst || rec.isDuplicate || rec.isRetry) {
+                console.info('[Hikari Player Telemetry][AniStream] Segmento iniciando', {
+                  key: rec.key,
+                  origin: rec.origin,
+                  mode: rec.deliveryMode,
+                  isDuplicate: rec.isDuplicate,
+                  isRetry: rec.isRetry,
+                  playToFirstFragMs: isFirst
+                    ? segmentTelemetry.getSnapshot().playToFirstFragMs
+                    : undefined,
+                });
+              }
+            }
+            const activeSeek = activeSeekTargetRef.current;
+            if (
+              activeSeek &&
+              !activeSeek.firstFragLogged &&
+              !isFragmentStaleForSeek(data.frag, activeSeek.targetTime)
+            ) {
+              activeSeek.firstFragLogged = true;
+              seekFragLoadTimeRef.current = nowMs;
+              const elapsedMs = nowMs - activeSeek.startedAtMs;
+              console.info(
+                `[Hikari Player Telemetry] Tempo até iniciar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms (frag: ${data.frag?.start?.toFixed(1)}s)`
+              );
             }
           });
 
-          hls.on(Hls.Events.FRAG_LOADED, () => {
+          hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
             if (cancelled) return;
-            if (seekStartTimeRef.current !== null && seekFragLoadTimeRef.current !== null) {
-              const elapsedMs = performance.now() - seekStartTimeRef.current;
-              console.info(`[Hikari Player Telemetry] Tempo total até carregar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms`);
+            const nowMs = performance.now();
+            if (pendingHlsRecoveryRef.current) {
+              const recoveryMode = pendingHlsRecoveryRef.current;
+              pendingHlsRecoveryRef.current = null;
+              emitDiagnosticRef.current({
+                type: 'hls_recovery_succeeded',
+                slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+                source: activeSourceRef.current,
+                strategy: resolvedRuntime.strategy,
+                errorCode: recoveryMode === 'media' ? 'media_recovery' : 'network_recovery',
+              });
+            }
+            if (segmentTelemetry) {
+              const rec = segmentTelemetry.onFragLoaded({
+                nowMs,
+                frag: data.frag,
+                url: data.frag?.url,
+              });
+              if (rec.durationMs !== null && (rec.durationMs > 2000 || rec.isRetry)) {
+                console.info('[Hikari Player Telemetry][AniStream] Segmento carregado', {
+                  key: rec.key,
+                  origin: rec.origin,
+                  mode: rec.deliveryMode,
+                  durationMs: Math.round(rec.durationMs),
+                  isRetry: rec.isRetry,
+                });
+              }
+            }
+            const activeSeek = activeSeekTargetRef.current;
+            if (
+              activeSeek &&
+              doesFragmentCoverTime(data.frag, activeSeek.targetTime)
+            ) {
+              const elapsedMs = nowMs - activeSeek.startedAtMs;
+              console.info(
+                `[Hikari Player Telemetry] Tempo total até carregar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms`
+              );
+              activeSeekTargetRef.current = null;
+              seekFragLoadTimeRef.current = null;
             }
           });
 
@@ -1297,6 +1400,15 @@ export function EpisodePlayer({
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (cancelled) return;
 
+            if (
+              isAniStreamSource &&
+              data.frag &&
+              activeSeekTargetRef.current &&
+              isFragmentStaleForSeek(data.frag, activeSeekTargetRef.current.targetTime)
+            ) {
+              return;
+            }
+
             const errorInput = {
               type: data.type,
               details: data.details,
@@ -1304,6 +1416,28 @@ export function EpisodePlayer({
               url: data.url ?? data.frag?.url ?? data.context?.url ?? resolvedRuntime.url,
             };
             const diagnostic = classifyHlsError(errorInput);
+
+            if (segmentTelemetry && (data.frag || String(data.details ?? '').toLowerCase().includes('frag'))) {
+              const isTimeout =
+                diagnostic.category === 'timeout' ||
+                String(data.details ?? '').toLowerCase().includes('timeout');
+              const rec = segmentTelemetry.onFragError({
+                nowMs: performance.now(),
+                frag: data.frag,
+                url: errorInput.url,
+                isTimeout,
+                httpStatus: diagnostic.httpCode,
+              });
+              console.warn('[Hikari Player Telemetry][AniStream] Erro de segmento', {
+                key: rec.key,
+                origin: rec.origin,
+                mode: rec.deliveryMode,
+                status: rec.status,
+                httpStatus: rec.httpStatus,
+                durationMs: rec.durationMs !== null ? Math.round(rec.durationMs) : null,
+                fatal: Boolean(data.fatal),
+              });
+            }
 
             if (!data.fatal) {
               if (data.type === 'networkError') {
@@ -1451,9 +1585,19 @@ export function EpisodePlayer({
       const validDuration =
         Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
       const clamped = Math.max(0, Math.min(validDuration, targetTime));
+      const nowPerf = performance.now();
 
-      seekStartTimeRef.current = performance.now();
+      // Cancela qualquer retry agendado da posição anterior para não interferir no novo seek
+      hlsRecoveryControllerRef.current?.cancelPendingRetry();
+      segmentTelemetryRef.current?.onSeek();
+
+      seekStartTimeRef.current = nowPerf;
       seekFragLoadTimeRef.current = null;
+      activeSeekTargetRef.current = {
+        targetTime: clamped,
+        startedAtMs: nowPerf,
+        firstFragLogged: false,
+      };
 
       const alreadyBuffered = isTimeInBufferedRanges(
         video.buffered,
@@ -1462,14 +1606,18 @@ export function EpisodePlayer({
       );
 
       const hls = hlsInstanceRef.current;
-      if (!alreadyBuffered && hls) {
+      const lastSeek = lastIssuedSeekRef.current;
+      const isRedundantRapidSeek =
+        !alreadyBuffered &&
+        lastSeek !== null &&
+        Math.abs(lastSeek.targetTime - clamped) < 0.25 &&
+        nowPerf - lastSeek.issuedAtMs < 80;
+
+      if (!alreadyBuffered && hls && !isRedundantRapidSeek) {
         if (typeof hls.stopLoad === 'function') {
           try {
             hls.stopLoad();
           } catch {}
-        }
-        if (typeof hls.nextLoadPosition === 'number') {
-          hls.nextLoadPosition = clamped;
         }
       }
 
@@ -1478,12 +1626,13 @@ export function EpisodePlayer({
       syncBufferedSegments(video);
       reportActivity();
 
-      if (!alreadyBuffered && hls && typeof hls.startLoad === 'function') {
+      if (!alreadyBuffered && hls && !isRedundantRapidSeek && typeof hls.startLoad === 'function') {
+        lastIssuedSeekRef.current = { targetTime: clamped, issuedAtMs: nowPerf };
         try {
-          hls.startLoad(clamped);
+          hls.startLoad(clamped, true);
         } catch {
           try {
-            hls.startLoad();
+            hls.startLoad(clamped);
           } catch {}
         }
       }
@@ -1643,7 +1792,7 @@ export function EpisodePlayer({
         setSeekFeedback(null);
       }
     }, TIMEOUT_MS);
-  }, [reportActivity, seekFeedback?.key]);
+  }, [performSeek, reportActivity, seekFeedback?.key]);
 
   const getScrubTimeFromClientX = useCallback(
     (clientX: number): { time: number; pct: number } | null => {
@@ -1725,7 +1874,7 @@ export function EpisodePlayer({
       }
       reportActivity();
     },
-    [getScrubTimeFromClientX, reportActivity, scrubTime]
+    [getScrubTimeFromClientX, performSeek, reportActivity, scrubTime]
   );
 
   const handleStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -1873,7 +2022,7 @@ export function EpisodePlayer({
         };
       }
     },
-    [clearHideControlsTimer, reportActivity]
+    [clearHideControlsTimer, performSeek, reportActivity]
   );
 
   const handleStagePointerCancel = useCallback(() => {
@@ -2163,6 +2312,7 @@ export function EpisodePlayer({
                 onClick={() => {
                   const now = Date.now();
                   playClickedAtRef.current = now;
+                  playStartedPerfMsRef.current = performance.now();
                   sourceLoadStartedAtRef.current = now;
                   if (activeSource) {
                     emitDiagnostic({
