@@ -22,6 +22,8 @@ import {
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
   resolveLatencywriterDirectRequestUrl,
+  sanitizeUrlForConsole,
+  buildHlsMasterPlaylistContent,
   type PlaybackStrategy,
 } from '@/lib/hls-playback';
 import {
@@ -981,6 +983,85 @@ export function EpisodePlayer({
               : {}),
           });
           hlsInstanceRef.current = hls;
+
+          // Phase 0: Mandatory Manifest & Audio Audit Instrumentation
+          if (audioPlaylistUrl) {
+            const rawMasterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
+            const sanitizedMasterContent = rawMasterContent.replace(/([?&](token|sig|key|auth|secure)=)[^&]+/gi, '$1[scrubbed]');
+            console.info('[HIKARI-PHASE0] Master Playlist Generated:', {
+              masterPlaylistUrl: sanitizeUrlForConsole(masterPlaylistUrl),
+              masterContentSanitized: sanitizedMasterContent,
+            });
+          }
+
+          hls.on(Hls.Events.MANIFEST_LOADING, (_e: any, d: any) => {
+            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { url: sanitizeUrlForConsole(d?.url) });
+          });
+
+          hls.on(Hls.Events.MANIFEST_LOADED, (_e: any, d: any) => {
+            const net = d?.networkDetails;
+            console.info('[HIKARI-PHASE0] MANIFEST_LOADED', {
+              url: sanitizeUrlForConsole(d?.url),
+              status: net?.status ?? 200,
+              responseURL: sanitizeUrlForConsole(net?.responseURL || d?.url),
+              textSample: d?.text ? d.text.slice(0, 400) : 'N/A',
+            });
+          });
+
+          hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
+            const firstLevelAttrs = d?.levels?.[0]?.attrs;
+            console.info('[HIKARI-PHASE0] MANIFEST_PARSED', {
+              levelsCount: d?.levels?.length,
+              firstLevelAttrs,
+              audioGroupId: firstLevelAttrs?.AUDIO,
+              audioTracksCount: hls.audioTracks?.length ?? 0,
+              audioTrackIndex: hls.audioTrack,
+              audioTracks: hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
+            });
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
+            console.info('[HIKARI-PHASE0] AUDIO_TRACKS_UPDATED', {
+              tracks: hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
+            });
+          });
+
+          const audioTrackLoadingEvent = Hls.Events.AUDIO_TRACK_LOADING || 'audioTrackLoading';
+          const audioTrackLoadedEvent = Hls.Events.AUDIO_TRACK_LOADED || 'audioTrackLoaded';
+          const audioTrackLoadErrorEvent = 'audioTrackLoadError';
+
+          hls.on(audioTrackLoadingEvent, (_e: any, d: any) => {
+            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADING', { id: d?.id, url: sanitizeUrlForConsole(d?.url) });
+          });
+
+          hls.on(audioTrackLoadedEvent, (_e: any, d: any) => {
+            const net = d?.networkDetails;
+            console.info('[HIKARI-PHASE0] AUDIO_TRACK_LOADED', {
+              id: d?.id,
+              status: net?.status ?? 200,
+              responseURL: sanitizeUrlForConsole(net?.responseURL || d?.url),
+            });
+          });
+
+          hls.on(Hls.Events.ERROR, (_e: any, d: any) => {
+            const net = d?.networkDetails;
+            console.warn('[HIKARI-PHASE0] ERROR', {
+              type: d?.type,
+              details: d?.details,
+              fatal: d?.fatal,
+              url: sanitizeUrlForConsole(d?.url || d?.frag?.url),
+              status: net?.status ?? null,
+            });
+            if (d?.details?.toLowerCase().includes('audiotrack') || d?.details?.toLowerCase().includes('audio')) {
+              console.warn('[HIKARI-PHASE0] AUDIO_TRACK_ERROR', {
+                details: d?.details,
+                type: d?.type,
+                fatal: d?.fatal,
+                status: net?.status ?? null,
+                url: sanitizeUrlForConsole(d?.url || d?.frag?.url),
+              });
+            }
+          });
 
           const selectAudioTrackIfNeeded = () => {
             if (!audioPlaylistUrl) return;
