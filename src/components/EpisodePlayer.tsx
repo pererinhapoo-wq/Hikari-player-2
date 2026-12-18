@@ -38,9 +38,11 @@ import {
 import {
   classifyPlaybackSourceCategory,
   createPlaybackDiagnosticsCollector,
+  formatRemoteControlDiagnosticCode,
   mapHlsErrorToDiagnostic,
   type PlaybackDeliveryMode,
   type PlaybackDiagnosticEvent,
+  type VideoMediaLifecycleEvent,
 } from '@/lib/playback-diagnostics';
 import { isOpeningSkipVisible } from '@/lib/opening-skip';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
@@ -371,6 +373,65 @@ export function EpisodePlayer({
 
   const emitDiagnosticRef = useRef(emitDiagnostic);
   emitDiagnosticRef.current = emitDiagnostic;
+
+  const isLoadingSourceRef = useRef(isLoadingSource);
+  isLoadingSourceRef.current = isLoadingSource;
+
+  const emitRemoteControlVideoDiagnostic = useCallback(
+    (
+      mediaEvent: VideoMediaLifecycleEvent,
+      videoEl?: HTMLVideoElement | null,
+      loadingOverride?: boolean
+    ) => {
+      if (
+        !resolvedRuntime ||
+        resolvedRuntime.mode !== 'video' ||
+        runtimeSource?.provider !== 'remote_control'
+      ) {
+        return;
+      }
+      const v = videoEl ?? videoRef.current;
+      const readyState = typeof v?.readyState === 'number' ? v.readyState : null;
+      const networkState = typeof v?.networkState === 'number' ? v.networkState : null;
+      const mediaErrorCode = typeof v?.error?.code === 'number' ? v.error.code : null;
+      const isLoading =
+        typeof loadingOverride === 'boolean' ? loadingOverride : isLoadingSourceRef.current;
+      const deliveryMode: PlaybackDeliveryMode =
+        resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct';
+      const errorCode = formatRemoteControlDiagnosticCode({
+        mediaEvent,
+        readyState,
+        networkState,
+        mediaErrorCode,
+        isLoading,
+      });
+
+      console.info('[Hikari Player MP4 Diagnostic]', {
+        provider: 'remote_control',
+        deliveryMode,
+        event: mediaEvent,
+        readyState,
+        networkState,
+        mediaErrorCode,
+        isLoading,
+      });
+
+      emitDiagnostic({
+        type: 'video_lifecycle',
+        slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+        source: runtimeSource,
+        strategy: resolvedRuntime.strategy,
+        provider: 'remote_control',
+        mediaEvent,
+        readyState,
+        networkState,
+        ...(mediaErrorCode !== null ? { mediaErrorCode } : {}),
+        isLoading,
+        errorCode,
+      });
+    },
+    [emitDiagnostic, resolvedRuntime, runtimeSource]
+  );
 
   const syncBufferedSegments = useCallback((videoEl?: HTMLVideoElement | null) => {
     const v = videoEl ?? videoRef.current;
@@ -2436,12 +2497,19 @@ export function EpisodePlayer({
               playsInline
               preload={resolvedRuntime.mode === 'video' ? 'auto' : 'metadata'}
               {...videoReferrerPolicyProps}
-              onLoadStart={() => setIsLoadingSource(true)}
-              onLoadedData={() => syncBufferedSegments()}
+              onLoadStart={(e) => {
+                setIsLoadingSource(true);
+                emitRemoteControlVideoDiagnostic('loadstart', e.currentTarget, true);
+              }}
+              onLoadedData={(e) => {
+                syncBufferedSegments();
+                emitRemoteControlVideoDiagnostic('loadeddata', e.currentTarget);
+              }}
               onProgress={() => syncBufferedSegments()}
-              onCanPlay={() => {
+              onCanPlay={(e) => {
                 setIsLoadingSource(false);
                 syncBufferedSegments();
+                emitRemoteControlVideoDiagnostic('canplay', e.currentTarget, false);
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -2469,10 +2537,11 @@ export function EpisodePlayer({
                 }
                 reportActivity();
               }}
-              onPlaying={() => {
+              onPlaying={(e) => {
                 setIsPlaying(true);
                 setIsLoadingSource(false);
                 isBufferingRef.current = false;
+                emitRemoteControlVideoDiagnostic('playing', e.currentTarget, false);
                 if (seekStartTimeRef.current !== null) {
                   const seekToPlayingMs = performance.now() - seekStartTimeRef.current;
                   console.info(`[Hikari Player Telemetry] Tempo entre seek e playing: ${seekToPlayingMs.toFixed(1)}ms`);
@@ -2520,8 +2589,9 @@ export function EpisodePlayer({
                   });
                 }
               }}
-              onWaiting={() => {
+              onWaiting={(e) => {
                 setIsLoadingSource(true);
+                emitRemoteControlVideoDiagnostic('waiting', e.currentTarget, true);
                 if (
                   hasPlaybackStartedRef.current &&
                   !isSeekingRef.current &&
@@ -2554,11 +2624,21 @@ export function EpisodePlayer({
                 setCurrentTime(v.currentTime);
                 syncBufferedSegments(v);
               }}
-              onLoadedMetadata={() => {
+              onStalled={(e) => {
+                emitRemoteControlVideoDiagnostic('stalled', e.currentTarget);
+              }}
+              onSuspend={(e) => {
+                emitRemoteControlVideoDiagnostic('suspend', e.currentTarget);
+              }}
+              onAbort={(e) => {
+                emitRemoteControlVideoDiagnostic('abort', e.currentTarget);
+              }}
+              onLoadedMetadata={(e) => {
                 const v = videoRef.current;
                 if (!v) return;
                 setDuration(Number.isFinite(v.duration) ? v.duration : 0);
                 syncBufferedSegments(v);
+                emitRemoteControlVideoDiagnostic('loadedmetadata', e.currentTarget);
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -2580,8 +2660,38 @@ export function EpisodePlayer({
                 setVolume(v.volume);
                 setIsMuted(v.muted);
               }}
-              onError={() => {
-                if (activeSource) {
+              onError={(e) => {
+                const isRemoteControlVideo =
+                  resolvedRuntime?.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control';
+                if (isRemoteControlVideo) {
+                  const v = e.currentTarget;
+                  const readyState = typeof v?.readyState === 'number' ? v.readyState : null;
+                  const networkState = typeof v?.networkState === 'number' ? v.networkState : null;
+                  const mediaErrorCode = typeof v?.error?.code === 'number' ? v.error.code : null;
+                  const isLoading = isLoadingSourceRef.current;
+                  const errorCode = formatRemoteControlDiagnosticCode({
+                    mediaEvent: 'error',
+                    readyState,
+                    networkState,
+                    mediaErrorCode,
+                    isLoading,
+                  });
+                  emitRemoteControlVideoDiagnostic('error', v, isLoading);
+                  emitDiagnostic({
+                    type: 'network_error',
+                    slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
+                    source: runtimeSource,
+                    strategy: resolvedRuntime.strategy,
+                    provider: 'remote_control',
+                    mediaEvent: 'error',
+                    readyState,
+                    networkState,
+                    ...(mediaErrorCode !== null ? { mediaErrorCode } : {}),
+                    isLoading,
+                    errorCode,
+                  });
+                } else if (activeSource) {
                   emitDiagnostic({
                     type: 'network_error',
                     slot: activeSource.slot,

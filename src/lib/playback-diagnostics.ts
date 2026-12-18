@@ -40,7 +40,20 @@ export type PlaybackDiagnosticEventType =
   | 'failover'
   | 'source_switch'
   | 'fatal_playback_failure'
-  | 'playback_completed';
+  | 'playback_completed'
+  | 'video_lifecycle';
+
+export type VideoMediaLifecycleEvent =
+  | 'loadstart'
+  | 'loadedmetadata'
+  | 'loadeddata'
+  | 'canplay'
+  | 'playing'
+  | 'waiting'
+  | 'stalled'
+  | 'suspend'
+  | 'abort'
+  | 'error';
 
 export type PlaybackSwitchReason = 'manual' | 'failover' | 'direct_fallback' | 'proxy_fallback' | 'mux_embed';
 
@@ -61,6 +74,12 @@ export interface PlaybackDiagnosticEvent {
   fromSlot?: (1 | 2 | 3 | 4 | 5) | null;
   toSlot?: (1 | 2 | 3 | 4 | 5) | null;
   switchReason?: PlaybackSwitchReason | null;
+  provider?: 'remote_control' | null;
+  mediaEvent?: VideoMediaLifecycleEvent | null;
+  readyState?: number | null;
+  networkState?: number | null;
+  mediaErrorCode?: number | null;
+  isLoading?: boolean | null;
 }
 
 export interface PlaybackSourceCategoryBreakdown {
@@ -121,6 +140,20 @@ const VALID_EVENT_TYPES = new Set<PlaybackDiagnosticEventType>([
   'source_switch',
   'fatal_playback_failure',
   'playback_completed',
+  'video_lifecycle',
+]);
+
+export const VALID_VIDEO_MEDIA_EVENTS = new Set<VideoMediaLifecycleEvent>([
+  'loadstart',
+  'loadedmetadata',
+  'loadeddata',
+  'canplay',
+  'playing',
+  'waiting',
+  'stalled',
+  'suspend',
+  'abort',
+  'error',
 ]);
 
 const VALID_SOURCE_CATEGORIES = new Set<PlaybackSourceCategory>([
@@ -212,6 +245,31 @@ function sanitizeHttpStatus(raw: unknown): number | null {
   return code;
 }
 
+function sanitizeBoundedInt(raw: unknown, min: number, max: number): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  const n = Math.floor(raw);
+  if (n < min || n > max) return null;
+  return n;
+}
+
+export function formatRemoteControlDiagnosticCode(input: {
+  mediaEvent: VideoMediaLifecycleEvent;
+  readyState: number | null;
+  networkState: number | null;
+  mediaErrorCode: number | null;
+  isLoading: boolean;
+}): string {
+  const rs = sanitizeBoundedInt(input.readyState, 0, 4);
+  const ns = sanitizeBoundedInt(input.networkState, 0, 3);
+  const err = sanitizeBoundedInt(input.mediaErrorCode, 1, 4);
+  const parts = [`rc_${input.mediaEvent}`];
+  if (rs !== null) parts.push(`rs${rs}`);
+  if (ns !== null) parts.push(`ns${ns}`);
+  if (err !== null) parts.push(`e${err}`);
+  parts.push(`l${input.isLoading ? 1 : 0}`);
+  return parts.join('_');
+}
+
 export function sanitizeDiagnosticEvent(raw: unknown): PlaybackDiagnosticEvent | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Record<string, unknown>;
@@ -276,6 +334,27 @@ export function sanitizeDiagnosticEvent(raw: unknown): PlaybackDiagnosticEvent |
 
   if (VALID_SWITCH_REASONS.has(candidate.switchReason as PlaybackSwitchReason)) {
     sanitized.switchReason = candidate.switchReason as PlaybackSwitchReason;
+  }
+
+  if (candidate.provider === 'remote_control') {
+    sanitized.provider = 'remote_control';
+  }
+
+  if (VALID_VIDEO_MEDIA_EVENTS.has(candidate.mediaEvent as VideoMediaLifecycleEvent)) {
+    sanitized.mediaEvent = candidate.mediaEvent as VideoMediaLifecycleEvent;
+  }
+
+  const readyState = sanitizeBoundedInt(candidate.readyState, 0, 4);
+  if (readyState !== null) sanitized.readyState = readyState;
+
+  const networkState = sanitizeBoundedInt(candidate.networkState, 0, 3);
+  if (networkState !== null) sanitized.networkState = networkState;
+
+  const mediaErrorCode = sanitizeBoundedInt(candidate.mediaErrorCode, 1, 4);
+  if (mediaErrorCode !== null) sanitized.mediaErrorCode = mediaErrorCode;
+
+  if (typeof candidate.isLoading === 'boolean') {
+    sanitized.isLoading = candidate.isLoading;
   }
 
   if (containsSensitiveDiagnosticData(sanitized)) {
@@ -686,7 +765,20 @@ export function createPlaybackDiagnosticsCollector(
     sessionEvents.push(sanitized);
     pendingQueue.push(sanitized);
 
-    if (MILESTONE_FLUSH_TYPES.has(sanitized.type) || pendingQueue.length >= MAX_DIAGNOSTIC_BATCH_SIZE) {
+    const shouldFlushLifecycle =
+      sanitized.type === 'video_lifecycle' &&
+      (sanitized.mediaEvent === 'loadstart' ||
+        sanitized.mediaEvent === 'canplay' ||
+        sanitized.mediaEvent === 'playing' ||
+        sanitized.mediaEvent === 'stalled' ||
+        sanitized.mediaEvent === 'abort' ||
+        sanitized.mediaEvent === 'error');
+
+    if (
+      MILESTONE_FLUSH_TYPES.has(sanitized.type) ||
+      shouldFlushLifecycle ||
+      pendingQueue.length >= MAX_DIAGNOSTIC_BATCH_SIZE
+    ) {
       flush();
     } else {
       scheduleFlushIfNeeded();

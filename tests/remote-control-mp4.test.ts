@@ -3,6 +3,18 @@ import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  computePlaybackDiagnosticsSummary,
+  createPlaybackDiagnosticsCollector,
+  formatRemoteControlDiagnosticCode,
+  sanitizeDiagnosticEvent,
+  VALID_VIDEO_MEDIA_EVENTS,
+} from '@/lib/playback-diagnostics';
+import {
+  clearPlaybackDiagnosticsStore,
+  getPlaybackDiagnosticsSnapshot,
+  recordDiagnosticEventsBatch,
+} from '@/lib/playback-diagnostics-store';
 import { buildSignedProxyPath } from '@/lib/proxy-signing';
 import { applySecurityHeaders } from '@/lib/security-headers';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
@@ -304,5 +316,146 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     // Episódio não encontrado ou contexto vazio não lança erro e preserva política padrão
     const emptyHeaders = await EpisodeRoute.options.headers?.({} as never);
     expect(emptyHeaders?.['Referrer-Policy']).toBeUndefined();
+  });
+
+  it('11. registra os 10 eventos de ciclo de vida do MP4 remote_control com readyState/networkState/mediaErrorCode sem expor URL ou tokens', () => {
+    clearPlaybackDiagnosticsStore();
+    const expectedEvents = [
+      'loadstart',
+      'loadedmetadata',
+      'loadeddata',
+      'canplay',
+      'playing',
+      'waiting',
+      'stalled',
+      'suspend',
+      'abort',
+      'error',
+    ] as const;
+
+    expect([...VALID_VIDEO_MEDIA_EVENTS]).toEqual(expectedEvents);
+
+    const flushedBatches: unknown[][] = [];
+    const collector = createPlaybackDiagnosticsCollector({
+      sessionId: 's_rc_diag_01',
+      transport: (events) => {
+        flushedBatches.push(events);
+        recordDiagnosticEventsBatch(events);
+      },
+    });
+
+    for (const mediaEvent of expectedEvents) {
+      const mediaErrorCode = mediaEvent === 'error' ? 4 : null;
+      const readyState = mediaEvent === 'playing' ? 4 : mediaEvent === 'canplay' ? 3 : 0;
+      const networkState = mediaEvent === 'error' ? 3 : 2;
+      const isLoading = mediaEvent !== 'canplay' && mediaEvent !== 'playing';
+      const deliveryMode = mediaEvent === 'suspend' ? 'proxy' : 'direct';
+      const errorCode = formatRemoteControlDiagnosticCode({
+        mediaEvent,
+        readyState,
+        networkState,
+        mediaErrorCode,
+        isLoading,
+      });
+
+      const recorded = collector.record({
+        type: 'video_lifecycle',
+        slot: 1,
+        sourceCategory: deliveryMode === 'proxy' ? 'proxy' : 'mp4_direct',
+        deliveryMode,
+        provider: 'remote_control',
+        mediaEvent,
+        readyState,
+        networkState,
+        ...(mediaErrorCode !== null ? { mediaErrorCode } : {}),
+        isLoading,
+        errorCode,
+      });
+
+      expect(recorded).not.toBeNull();
+      expect(recorded?.mediaEvent).toBe(mediaEvent);
+      expect(recorded?.readyState).toBe(readyState);
+      expect(recorded?.networkState).toBe(networkState);
+      expect(recorded?.isLoading).toBe(isLoading);
+      expect(recorded?.deliveryMode).toBe(deliveryMode);
+      expect(recorded?.provider).toBe('remote_control');
+      if (mediaEvent === 'error') {
+        expect(recorded?.mediaErrorCode).toBe(4);
+        expect(recorded?.errorCode).toBe('rc_error_rs0_ns3_e4_l1');
+      }
+      const serialized = JSON.stringify(recorded);
+      expect(serialized).not.toContain('http://');
+      expect(serialized).not.toContain('https://');
+      expect(serialized).not.toContain('remote_control.php');
+      expect(serialized).not.toContain('cv=');
+      expect(serialized).not.toContain('token');
+    }
+
+    collector.flush();
+    const snapshot = getPlaybackDiagnosticsSnapshot(30);
+    expect(snapshot.recentEvents).toHaveLength(expectedEvents.length);
+
+    // video_lifecycle não deve distorcer KPIs de erro/buffering/failover
+    const summary = computePlaybackDiagnosticsSummary(snapshot.recentEvents);
+    expect(summary.networkErrors).toBe(0);
+    expect(summary.fatalFailures).toBe(0);
+    expect(summary.bufferingCount).toBe(0);
+    expect(summary.failoverCount).toBe(0);
+
+    // Sanitizador bloqueia tentativa de injetar URL assinada ou query string
+    expect(
+      sanitizeDiagnosticEvent({
+        type: 'video_lifecycle',
+        sessionId: 's_rc_diag_02',
+        slot: 1,
+        sourceCategory: 'mp4_direct',
+        deliveryMode: 'direct',
+        provider: 'remote_control',
+        mediaEvent: 'error',
+        errorCode: REMOTE_CONTROL_URL,
+      })?.errorCode
+    ).toBeUndefined();
+
+    // Valores fora de faixa de readyState/networkState/mediaErrorCode são descartados
+    const bounded = sanitizeDiagnosticEvent({
+      type: 'video_lifecycle',
+      sessionId: 's_rc_diag_03',
+      slot: 1,
+      sourceCategory: 'mp4_direct',
+      deliveryMode: 'direct',
+      provider: 'remote_control',
+      mediaEvent: 'error',
+      readyState: 99,
+      networkState: -1,
+      mediaErrorCode: 7,
+      isLoading: true,
+    });
+    expect(bounded?.readyState).toBeUndefined();
+    expect(bounded?.networkState).toBeUndefined();
+    expect(bounded?.mediaErrorCode).toBeUndefined();
+
+    // Confirma escopo exclusivo em EpisodePlayer.tsx e ausência de URL/query no log
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).toContain(
+      "resolvedRuntime.mode !== 'video' ||\n        runtimeSource?.provider !== 'remote_control'"
+    );
+    for (const ev of expectedEvents) {
+      expect(playerSource).toContain(`emitRemoteControlVideoDiagnostic('${ev}'`);
+    }
+    const helperMatch = playerSource.match(
+      /const emitRemoteControlVideoDiagnostic = useCallback\([\s\S]*?\n  \);/
+    );
+    expect(helperMatch?.[0]).toBeTruthy();
+    expect(helperMatch?.[0]).not.toContain('currentSrc');
+    expect(helperMatch?.[0]).not.toContain('resolvedRuntime.url');
+    expect(helperMatch?.[0]).not.toContain('playUrl');
+    expect(helperMatch?.[0]).not.toContain('rawUrl');
+    expect(helperMatch?.[0]).not.toContain('resolvedUrl');
+    expect(flushedBatches.length).toBeGreaterThan(0);
+
+    clearPlaybackDiagnosticsStore();
   });
 });
