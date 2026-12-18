@@ -443,4 +443,235 @@ describe('Persistência do campo audio_url', () => {
       )
     ).rejects.toThrow(/A limpeza da URL de áudio não foi persistida no banco de dados \(audio_url/);
   });
+
+  it('salva, recupera, preserva e limpa audio_url quando anime_name (0004) e source_referer (0008) não existem no Neon', async () => {
+    const createSchemaMock = (missingColumns: Set<string>) => {
+      const rows = new Map<string, Record<string, unknown>>();
+      const sqlErrors: string[] = [];
+
+      const assertNoMissingColumns = (query: string) => {
+        for (const col of missingColumns) {
+          const pattern = new RegExp(`\\b${col}\\b`);
+          if (pattern.test(query)) {
+            const err = new Error(`column "${col}" does not exist`) as Error & { code?: string };
+            err.code = '42703';
+            sqlErrors.push(err.message);
+            throw err;
+          }
+        }
+      };
+
+      const parseColumnsFromInsert = (query: string): string[] => {
+        const match = query.match(/INSERT INTO public\.player_episodes\s*\(([\s\S]*?)\)\s*VALUES/i);
+        if (!match) return [];
+        return match[1]
+          .split(',')
+          .map((col) => col.trim())
+          .filter(Boolean);
+      };
+
+      const parseAssignmentsFromUpdate = (query: string): string[] => {
+        const match = query.match(/SET\s+([\s\S]*?)\s+WHERE id =/i);
+        if (!match) return [];
+        return match[1]
+          .split(',')
+          .map((part) => part.trim().split('=')[0].trim())
+          .filter((col) => col && col !== 'updated_at');
+      };
+
+      const sqlTag: DiagnosticSqlTag = async (strings, ...values) => {
+        const query = strings.join(' ');
+
+        if (query.includes('to_jsonb(p) AS row_data')) {
+          const id = String(values[0]);
+          const existing = rows.get(id);
+          if (!existing) return [];
+          return [
+            {
+              id: existing.id,
+              title: existing.title,
+              poster_url: existing.poster_url,
+              video_url: existing.video_url,
+              video_url_2: existing.video_url_2 ?? null,
+              video_url_3: existing.video_url_3 ?? null,
+              video_url_4: existing.video_url_4 ?? null,
+              video_url_5: existing.video_url_5 ?? null,
+              created_at: existing.created_at,
+              updated_at: existing.updated_at,
+              row_data: { ...existing },
+            },
+          ];
+        }
+
+        assertNoMissingColumns(query);
+
+        if (query.includes('INSERT INTO public.player_episodes')) {
+          const cols = parseColumnsFromInsert(query);
+          const now = '2026-12-18T11:00:00.000Z';
+          const row: Record<string, unknown> = {
+            video_url_2: null,
+            video_url_3: null,
+            video_url_4: null,
+            video_url_5: null,
+            audio_url: null,
+            audio_url_2: null,
+            audio_url_3: null,
+            audio_url_4: null,
+            audio_url_5: null,
+            is_mirror: false,
+            is_mirror_2: false,
+            is_mirror_3: false,
+            is_mirror_4: false,
+            is_mirror_5: false,
+            created_at: now,
+            updated_at: now,
+          };
+          cols.forEach((col, index) => {
+            row[col] = values[index] ?? null;
+          });
+          rows.set(String(row.id), row);
+          return [{ ...row }];
+        }
+
+        if (query.includes('UPDATE public.player_episodes')) {
+          const cols = parseAssignmentsFromUpdate(query);
+          const id = String(values[values.length - 1]);
+          const existing = rows.get(id);
+          if (!existing) return [];
+          const updated: Record<string, unknown> = {
+            ...existing,
+            updated_at: '2026-12-18T11:05:00.000Z',
+          };
+          cols.forEach((col, index) => {
+            updated[col] = values[index] ?? null;
+          });
+          rows.set(id, updated);
+          return [{ ...updated }];
+        }
+
+        if (query.includes('WHERE id =')) {
+          const id = String(values[0]);
+          const found = rows.get(id);
+          return found ? [{ ...found }] : [];
+        }
+
+        return Array.from(rows.values()).map((r) => ({ ...r }));
+      };
+
+      return { rows, sqlErrors, sqlTag };
+    };
+
+    // Cenário A: somente migration 0004 (anime_name/episode_number) ausente
+    const missing0004 = createSchemaMock(new Set(['anime_name', 'episode_number']));
+    const createdA = await createEpisode(
+      {
+        anime_name: 'Frieren',
+        episode_number: '04',
+        title: 'Episódio 04',
+        poster_url: 'https://cdn.example.com/poster.jpg',
+        video_url: VIDEO_URL,
+        audio_url: AUDIO_URL,
+        source_kind: 'hls',
+        source_referer: 'https://referer.example.com/',
+      },
+      missing0004.sqlTag
+    );
+    expect(createdA.audio_url).toBe(AUDIO_URL);
+    expect(createdA.source_referer).toBe('https://referer.example.com/');
+    expect((await getEpisodeById(createdA.id, missing0004.sqlTag))?.audio_url).toBe(AUDIO_URL);
+
+    // Atualização parcial (preserveAdditionalSources = true) sem enviar audio_url
+    const updatedPartialA = await updateEpisode(
+      createdA.id,
+      {
+        anime_name: 'Frieren',
+        episode_number: '04',
+        title: 'Episódio 04 - Atualizado',
+        poster_url: createdA.poster_url,
+        video_url: createdA.video_url,
+        source_kind: 'hls',
+      },
+      missing0004.sqlTag
+    );
+    expect(updatedPartialA?.title).toBe('Episódio 04 - Atualizado');
+    expect(updatedPartialA?.audio_url).toBe(AUDIO_URL);
+
+    // Atualização completa (preserveAdditionalSources = false) com nova URL de áudio
+    const updatedFullA = await updateEpisode(
+      createdA.id,
+      {
+        anime_name: 'Frieren',
+        episode_number: '04',
+        title: 'Episódio 04 - Full',
+        poster_url: createdA.poster_url,
+        video_url: createdA.video_url,
+        video_url_2: FALLBACK_VIDEO_URL,
+        audio_url: AUDIO_URL,
+        audio_url_2: null,
+        source_kind: 'hls',
+      },
+      missing0004.sqlTag
+    );
+    expect(updatedFullA?.video_url_2).toBe(FALLBACK_VIDEO_URL);
+    expect(updatedFullA?.audio_url).toBe(AUDIO_URL);
+
+    // Limpeza explícita de audio_url com 0004 ausente
+    const clearedA = await updateEpisode(
+      createdA.id,
+      {
+        anime_name: 'Frieren',
+        episode_number: '04',
+        title: 'Episódio 04 - Sem Áudio',
+        poster_url: createdA.poster_url,
+        video_url: createdA.video_url,
+        audio_url: '',
+      },
+      missing0004.sqlTag
+    );
+    expect(clearedA?.audio_url).toBeNull();
+    expect((await getEpisodeById(createdA.id, missing0004.sqlTag))?.audio_url).toBeNull();
+
+    // Cenário B: migrations 0004 (anime_name/episode_number) e 0008 (source_referer) ausentes
+    const missing0004And0008 = createSchemaMock(
+      new Set([
+        'anime_name',
+        'episode_number',
+        'source_referer',
+        'source_referer_2',
+        'source_referer_3',
+        'source_referer_4',
+        'source_referer_5',
+      ])
+    );
+    const createdB = await createEpisode(
+      {
+        anime_name: 'Frieren',
+        episode_number: '05',
+        title: 'Episódio 05',
+        poster_url: 'https://cdn.example.com/poster.jpg',
+        video_url: VIDEO_URL,
+        audio_url: AUDIO_URL,
+        source_kind: 'hls',
+      },
+      missing0004And0008.sqlTag
+    );
+    expect(createdB.audio_url).toBe(AUDIO_URL);
+    expect(missing0004And0008.rows.get(createdB.id)?.audio_url).toBe(AUDIO_URL);
+
+    // Cenário C: migration 0014 (audio_url) ausente continua falhando explicitamente
+    const missing0014 = createSchemaMock(new Set(['audio_url']));
+    await expect(
+      createEpisode(
+        {
+          anime_name: 'Frieren',
+          episode_number: '06',
+          title: 'Episódio 06',
+          poster_url: 'https://cdn.example.com/poster.jpg',
+          video_url: VIDEO_URL,
+          audio_url: AUDIO_URL,
+        },
+        missing0014.sqlTag
+      )
+    ).rejects.toThrow(/colunas audio_url ainda não existem/);
+  });
 });

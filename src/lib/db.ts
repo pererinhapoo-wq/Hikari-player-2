@@ -709,14 +709,201 @@ async function insertEpisodeRecord(
         input.audio_url_5
     );
     if (hasAudioUrls) {
-      const errMessage = String((err as { message?: unknown } | null)?.message ?? '');
-      if (errMessage.includes('audio_url')) {
+      let lastAudioErrMessage = String((err as { message?: unknown } | null)?.message ?? '');
+      const handleAudioFallbackError = (fallbackErr: unknown): void => {
+        if (!isUndefinedColumnError(fallbackErr)) {
+          throw fallbackErr;
+        }
+        const msg = String((fallbackErr as { message?: unknown } | null)?.message ?? '');
+        if (/audio_url/i.test(msg)) {
+          throw new Error(
+            'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+          );
+        }
+        if (msg) {
+          lastAudioErrMessage = msg;
+        }
+      };
+
+      if (/audio_url/i.test(lastAudioErrMessage)) {
         throw new Error(
           'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
         );
       }
+
+      // Audio Fallback A: migration 0004 (anime_name/episode_number) pendente, mas 0002/0003/0005/0008/0014 presentes
+      try {
+        const rows = await sql`
+          INSERT INTO public.player_episodes (
+            id, opening_start_seconds, opening_end_seconds,
+            title, poster_url,
+            video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+            source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+            force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
+            source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+            audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
+          ) VALUES (
+            ${id},
+            ${input.opening_start_seconds ?? null},
+            ${input.opening_end_seconds ?? null},
+            ${input.title},
+            ${input.poster_url},
+            ${input.video_url},
+            ${input.video_url_2 ?? null},
+            ${input.video_url_3 ?? null},
+            ${input.video_url_4 ?? null},
+            ${input.video_url_5 ?? null},
+            ${input.source_kind ?? null},
+            ${input.source_kind_2 ?? null},
+            ${input.source_kind_3 ?? null},
+            ${input.source_kind_4 ?? null},
+            ${input.source_kind_5 ?? null},
+            ${input.force_proxy ?? true},
+            ${input.force_proxy_2 ?? true},
+            ${input.force_proxy_3 ?? true},
+            ${input.force_proxy_4 ?? true},
+            ${input.force_proxy_5 ?? true},
+            ${input.source_referer ?? null},
+            ${input.source_referer_2 ?? null},
+            ${input.source_referer_3 ?? null},
+            ${input.source_referer_4 ?? null},
+            ${input.source_referer_5 ?? null},
+            ${input.audio_url ?? null},
+            ${input.audio_url_2 ?? null},
+            ${input.audio_url_3 ?? null},
+            ${input.audio_url_4 ?? null},
+            ${input.audio_url_5 ?? null}
+          )
+          RETURNING id, opening_start_seconds, opening_end_seconds,
+                    title, poster_url,
+                    video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                    source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                    COALESCE(force_proxy, true) AS force_proxy,
+                    COALESCE(force_proxy_2, true) AS force_proxy_2,
+                    COALESCE(force_proxy_3, true) AS force_proxy_3,
+                    COALESCE(force_proxy_4, true) AS force_proxy_4,
+                    COALESCE(force_proxy_5, true) AS force_proxy_5,
+                    source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                    created_at, updated_at
+        `;
+        return finalizeCreated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrA: unknown) {
+        handleAudioFallbackError(audioErrA);
+      }
+
+      // Audio Fallback B: migrations 0004 e 0008 pendentes, mas 0002/0003/0005/0014 presentes
+      try {
+        const rows = await sql`
+          INSERT INTO public.player_episodes (
+            id, opening_start_seconds, opening_end_seconds,
+            title, poster_url,
+            video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+            source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+            force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
+            audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
+          ) VALUES (
+            ${id},
+            ${input.opening_start_seconds ?? null},
+            ${input.opening_end_seconds ?? null},
+            ${input.title},
+            ${input.poster_url},
+            ${input.video_url},
+            ${input.video_url_2 ?? null},
+            ${input.video_url_3 ?? null},
+            ${input.video_url_4 ?? null},
+            ${input.video_url_5 ?? null},
+            ${input.source_kind ?? null},
+            ${input.source_kind_2 ?? null},
+            ${input.source_kind_3 ?? null},
+            ${input.source_kind_4 ?? null},
+            ${input.source_kind_5 ?? null},
+            ${input.force_proxy ?? true},
+            ${input.force_proxy_2 ?? true},
+            ${input.force_proxy_3 ?? true},
+            ${input.force_proxy_4 ?? true},
+            ${input.force_proxy_5 ?? true},
+            ${input.audio_url ?? null},
+            ${input.audio_url_2 ?? null},
+            ${input.audio_url_3 ?? null},
+            ${input.audio_url_4 ?? null},
+            ${input.audio_url_5 ?? null}
+          )
+          RETURNING id, opening_start_seconds, opening_end_seconds,
+                    title, poster_url,
+                    video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                    source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                    COALESCE(force_proxy, true) AS force_proxy,
+                    COALESCE(force_proxy_2, true) AS force_proxy_2,
+                    COALESCE(force_proxy_3, true) AS force_proxy_3,
+                    COALESCE(force_proxy_4, true) AS force_proxy_4,
+                    COALESCE(force_proxy_5, true) AS force_proxy_5,
+                    created_at, updated_at
+        `;
+        return finalizeCreated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrB: unknown) {
+        handleAudioFallbackError(audioErrB);
+      }
+
+      // Audio Fallback C: migration 0008 (source_referer) pendente, mas 0002/0003/0004/0005/0014 presentes
+      try {
+        const rows = await sql`
+          INSERT INTO public.player_episodes (
+            id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+            title, poster_url,
+            video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+            source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+            force_proxy, force_proxy_2, force_proxy_3, force_proxy_4, force_proxy_5,
+            audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5
+          ) VALUES (
+            ${id},
+            ${input.anime_name ?? null},
+            ${input.episode_number ?? null},
+            ${input.opening_start_seconds ?? null},
+            ${input.opening_end_seconds ?? null},
+            ${input.title},
+            ${input.poster_url},
+            ${input.video_url},
+            ${input.video_url_2 ?? null},
+            ${input.video_url_3 ?? null},
+            ${input.video_url_4 ?? null},
+            ${input.video_url_5 ?? null},
+            ${input.source_kind ?? null},
+            ${input.source_kind_2 ?? null},
+            ${input.source_kind_3 ?? null},
+            ${input.source_kind_4 ?? null},
+            ${input.source_kind_5 ?? null},
+            ${input.force_proxy ?? true},
+            ${input.force_proxy_2 ?? true},
+            ${input.force_proxy_3 ?? true},
+            ${input.force_proxy_4 ?? true},
+            ${input.force_proxy_5 ?? true},
+            ${input.audio_url ?? null},
+            ${input.audio_url_2 ?? null},
+            ${input.audio_url_3 ?? null},
+            ${input.audio_url_4 ?? null},
+            ${input.audio_url_5 ?? null}
+          )
+          RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                    title, poster_url,
+                    video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                    audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                    source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                    COALESCE(force_proxy, true) AS force_proxy,
+                    COALESCE(force_proxy_2, true) AS force_proxy_2,
+                    COALESCE(force_proxy_3, true) AS force_proxy_3,
+                    COALESCE(force_proxy_4, true) AS force_proxy_4,
+                    COALESCE(force_proxy_5, true) AS force_proxy_5,
+                    created_at, updated_at
+        `;
+        return finalizeCreated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrC: unknown) {
+        handleAudioFallbackError(audioErrC);
+      }
+
       throw new Error(
-        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${errMessage || '42703'}). Execute as migrações.`
+        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${lastAudioErrMessage || '42703'}). Execute as migrações.`
       );
     }
 
@@ -1384,15 +1571,275 @@ export async function updateEpisode(
         input.audio_url_4 ||
         input.audio_url_5
     );
-    if (hasAudioUrls) {
-      const errMessage = String((err as { message?: unknown } | null)?.message ?? '');
-      if (errMessage.includes('audio_url')) {
+    const isExplicitlyCleared = (value: string | null | undefined): boolean =>
+      value === null || (typeof value === 'string' && !value.trim());
+    const hasExplicitAudioClear =
+      isExplicitlyCleared(rawInput.audio_url) ||
+      (!preserveAdditionalSources &&
+        (isExplicitlyCleared(rawInput.audio_url_2) ||
+          isExplicitlyCleared(rawInput.audio_url_3) ||
+          isExplicitlyCleared(rawInput.audio_url_4) ||
+          isExplicitlyCleared(rawInput.audio_url_5)));
+
+    if (hasAudioUrls || hasExplicitAudioClear) {
+      let lastAudioErrMessage = String((err as { message?: unknown } | null)?.message ?? '');
+      const handleAudioFallbackError = (fallbackErr: unknown): void => {
+        if (!isUndefinedColumnError(fallbackErr)) {
+          throw fallbackErr;
+        }
+        const msg = String((fallbackErr as { message?: unknown } | null)?.message ?? '');
+        if (/audio_url/i.test(msg)) {
+          throw new Error(
+            'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+          );
+        }
+        if (msg) {
+          lastAudioErrMessage = msg;
+        }
+      };
+
+      if (/audio_url/i.test(lastAudioErrMessage)) {
         throw new Error(
           'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
         );
       }
+
+      // Audio Fallback A: migration 0004 (anime_name/episode_number) pendente, mas 0002/0003/0005/0008/0014 presentes
+      try {
+        const rows = preserveAdditionalSources
+          ? await sql`
+              UPDATE public.player_episodes
+              SET
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                source_kind = ${input.source_kind ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                source_referer = ${input.source_referer ?? null},
+                audio_url = ${input.audio_url ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                        created_at, updated_at
+            `
+          : await sql`
+              UPDATE public.player_episodes
+              SET
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                video_url_2 = ${input.video_url_2 ?? null},
+                video_url_3 = ${input.video_url_3 ?? null},
+                video_url_4 = ${input.video_url_4 ?? null},
+                video_url_5 = ${input.video_url_5 ?? null},
+                source_kind = ${input.source_kind ?? null},
+                source_kind_2 = ${input.source_kind_2 ?? null},
+                source_kind_3 = ${input.source_kind_3 ?? null},
+                source_kind_4 = ${input.source_kind_4 ?? null},
+                source_kind_5 = ${input.source_kind_5 ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                force_proxy_2 = ${input.force_proxy_2 ?? true},
+                force_proxy_3 = ${input.force_proxy_3 ?? true},
+                force_proxy_4 = ${input.force_proxy_4 ?? true},
+                force_proxy_5 = ${input.force_proxy_5 ?? true},
+                source_referer = ${input.source_referer ?? null},
+                source_referer_2 = ${input.source_referer_2 ?? null},
+                source_referer_3 = ${input.source_referer_3 ?? null},
+                source_referer_4 = ${input.source_referer_4 ?? null},
+                source_referer_5 = ${input.source_referer_5 ?? null},
+                audio_url = ${input.audio_url ?? null},
+                audio_url_2 = ${input.audio_url_2 ?? null},
+                audio_url_3 = ${input.audio_url_3 ?? null},
+                audio_url_4 = ${input.audio_url_4 ?? null},
+                audio_url_5 = ${input.audio_url_5 ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        source_referer, source_referer_2, source_referer_3, source_referer_4, source_referer_5,
+                        created_at, updated_at
+            `;
+        return finalizeUpdated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrA: unknown) {
+        handleAudioFallbackError(audioErrA);
+      }
+
+      // Audio Fallback B: migrations 0004 e 0008 pendentes, mas 0002/0003/0005/0014 presentes
+      try {
+        const rows = preserveAdditionalSources
+          ? await sql`
+              UPDATE public.player_episodes
+              SET
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                source_kind = ${input.source_kind ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                audio_url = ${input.audio_url ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        created_at, updated_at
+            `
+          : await sql`
+              UPDATE public.player_episodes
+              SET
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                video_url_2 = ${input.video_url_2 ?? null},
+                video_url_3 = ${input.video_url_3 ?? null},
+                video_url_4 = ${input.video_url_4 ?? null},
+                video_url_5 = ${input.video_url_5 ?? null},
+                source_kind = ${input.source_kind ?? null},
+                source_kind_2 = ${input.source_kind_2 ?? null},
+                source_kind_3 = ${input.source_kind_3 ?? null},
+                source_kind_4 = ${input.source_kind_4 ?? null},
+                source_kind_5 = ${input.source_kind_5 ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                force_proxy_2 = ${input.force_proxy_2 ?? true},
+                force_proxy_3 = ${input.force_proxy_3 ?? true},
+                force_proxy_4 = ${input.force_proxy_4 ?? true},
+                force_proxy_5 = ${input.force_proxy_5 ?? true},
+                audio_url = ${input.audio_url ?? null},
+                audio_url_2 = ${input.audio_url_2 ?? null},
+                audio_url_3 = ${input.audio_url_3 ?? null},
+                audio_url_4 = ${input.audio_url_4 ?? null},
+                audio_url_5 = ${input.audio_url_5 ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        created_at, updated_at
+            `;
+        return finalizeUpdated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrB: unknown) {
+        handleAudioFallbackError(audioErrB);
+      }
+
+      // Audio Fallback C: migration 0008 (source_referer) pendente, mas 0002/0003/0004/0005/0014 presentes
+      try {
+        const rows = preserveAdditionalSources
+          ? await sql`
+              UPDATE public.player_episodes
+              SET
+                anime_name = ${input.anime_name ?? null},
+                episode_number = ${input.episode_number ?? null},
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                source_kind = ${input.source_kind ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                audio_url = ${input.audio_url ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        created_at, updated_at
+            `
+          : await sql`
+              UPDATE public.player_episodes
+              SET
+                anime_name = ${input.anime_name ?? null},
+                episode_number = ${input.episode_number ?? null},
+                opening_start_seconds = ${input.opening_start_seconds ?? null},
+                opening_end_seconds = ${input.opening_end_seconds ?? null},
+                title = ${input.title},
+                poster_url = ${input.poster_url},
+                video_url = ${input.video_url},
+                video_url_2 = ${input.video_url_2 ?? null},
+                video_url_3 = ${input.video_url_3 ?? null},
+                video_url_4 = ${input.video_url_4 ?? null},
+                video_url_5 = ${input.video_url_5 ?? null},
+                source_kind = ${input.source_kind ?? null},
+                source_kind_2 = ${input.source_kind_2 ?? null},
+                source_kind_3 = ${input.source_kind_3 ?? null},
+                source_kind_4 = ${input.source_kind_4 ?? null},
+                source_kind_5 = ${input.source_kind_5 ?? null},
+                force_proxy = ${input.force_proxy ?? true},
+                force_proxy_2 = ${input.force_proxy_2 ?? true},
+                force_proxy_3 = ${input.force_proxy_3 ?? true},
+                force_proxy_4 = ${input.force_proxy_4 ?? true},
+                force_proxy_5 = ${input.force_proxy_5 ?? true},
+                audio_url = ${input.audio_url ?? null},
+                audio_url_2 = ${input.audio_url_2 ?? null},
+                audio_url_3 = ${input.audio_url_3 ?? null},
+                audio_url_4 = ${input.audio_url_4 ?? null},
+                audio_url_5 = ${input.audio_url_5 ?? null},
+                updated_at = NOW()
+              WHERE id = ${cleanId}
+              RETURNING id, anime_name, episode_number, opening_start_seconds, opening_end_seconds,
+                        title, poster_url,
+                        video_url, video_url_2, video_url_3, video_url_4, video_url_5,
+                        audio_url, audio_url_2, audio_url_3, audio_url_4, audio_url_5,
+                        source_kind, source_kind_2, source_kind_3, source_kind_4, source_kind_5,
+                        COALESCE(force_proxy, true) AS force_proxy,
+                        COALESCE(force_proxy_2, true) AS force_proxy_2,
+                        COALESCE(force_proxy_3, true) AS force_proxy_3,
+                        COALESCE(force_proxy_4, true) AS force_proxy_4,
+                        COALESCE(force_proxy_5, true) AS force_proxy_5,
+                        created_at, updated_at
+            `;
+        return finalizeUpdated((rows as Array<Record<string, unknown>>)[0]);
+      } catch (audioErrC: unknown) {
+        handleAudioFallbackError(audioErrC);
+      }
+
       throw new Error(
-        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${errMessage || '42703'}). Execute as migrações.`
+        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${lastAudioErrMessage || '42703'}). Execute as migrações.`
       );
     }
 
