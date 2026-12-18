@@ -1376,7 +1376,7 @@ export function EpisodePlayer({
                 `[Hikari Player] Reprodução direta HLS falhou (${diagnostic.category}, HTTP ${diagnostic.httpCode ?? 'N/A'}); tentando rota proxy alternativa (tentativa única).`
               );
               cleanupHls();
-              setStatusNotice('Tentando reprodução via proxy do servidor...');
+              setStatusNotice(null);
               setResolvedRuntime({
                 slot: resolvedRuntime.slot,
                 mode: 'hls',
@@ -2937,7 +2937,7 @@ export function EpisodePlayer({
                     `[Hikari Player] Reprodução HLS direta falhou no elemento de vídeo (slot=${activeSource.slot}); tentando rota proxy alternativa.`
                   );
                   cleanupHls();
-                  setStatusNotice('Tentando reprodução via proxy do servidor...');
+                  setStatusNotice(null);
                   setResolvedRuntime({
                     slot: activeSource.slot,
                     mode: 'hls',

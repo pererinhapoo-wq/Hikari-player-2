@@ -949,8 +949,10 @@ export function decideHlsErrorAction(params: {
     alreadyAttemptedProxy
   );
 
-  // Erros de autorização (403/401/451) no proxy Maximaimg ou no acesso direto Latencywriter
-  // não devem repetir startLoad(): avançam imediatamente para a alternativa configurada ou failover.
+  const isBCdnSource = source?.provider === 'bcdn';
+
+  // Erros de autorização (403/401/451) não devem repetir startLoad():
+  // Maximaimg/Latencywriter avançam para a alternativa configurada; B-CDN faz failover direto sem proxy inútil.
   if (diagnostic.category === 'auth_forbidden') {
     if (eligibleForDirectFallback) {
       return {
@@ -958,7 +960,7 @@ export function decideHlsErrorAction(params: {
         reason: diagnostic.userMessage,
       };
     }
-    if (eligibleForProxyFallback) {
+    if (eligibleForProxyFallback && !isBCdnSource) {
       return {
         action: 'fallback_proxy',
         reason: diagnostic.userMessage,
@@ -984,6 +986,7 @@ export function decideHlsErrorAction(params: {
 
   if (
     eligibleForProxyFallback &&
+    !isBCdnSource &&
     shouldFallbackToDirectOnCategory(diagnostic.category) &&
     (diagnostic.details.toLowerCase().includes('manifest') ||
       diagnostic.details.toLowerCase().includes('level'))
