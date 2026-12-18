@@ -59,10 +59,19 @@ export function sanitizeUrlForConsole(rawUrl: string | undefined | null): string
   if (!rawUrl) return null;
   try {
     const parsed = new URL(rawUrl, 'http://localhost');
+    if (parsed.protocol === 'blob:') {
+      return `blob:${parsed.pathname}`;
+    }
+    if (parsed.protocol === 'data:') {
+      return 'data:[omitted]';
+    }
     if (parsed.pathname === '/api/proxy/stream') {
       const target = parsed.searchParams.get('url');
       if (target) {
         const targetParsed = new URL(target);
+        if (targetParsed.protocol === 'blob:') {
+          return `/api/proxy/stream -> blob:${targetParsed.pathname}`;
+        }
         return `/api/proxy/stream -> ${targetParsed.origin}${targetParsed.pathname}`;
       }
       return '/api/proxy/stream';
@@ -269,9 +278,13 @@ export function resolvePlaylistUriForBlobMaster(
 ): string {
   const trimmed = playlistUrl.trim();
   if (!trimmed || !baseOrigin) return trimmed;
+  if (/^(?:https?:|blob:|data:)/i.test(trimmed)) {
+    return trimmed;
+  }
   if (trimmed.startsWith('/')) {
     try {
-      return new URL(trimmed, baseOrigin).toString();
+      const origin = new URL(baseOrigin).origin;
+      return new URL(trimmed, origin).toString();
     } catch {
       return trimmed;
     }

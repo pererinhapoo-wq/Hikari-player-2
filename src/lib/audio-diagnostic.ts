@@ -19,7 +19,17 @@ export interface AudioDiagnosticState {
 export function sanitizeUrlForDiag(url: string | undefined | null): string {
   if (!url) return '';
   try {
-    const parsed = new URL(url, window.location.origin);
+    const base =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://localhost';
+    const parsed = new URL(url, base);
+    if (parsed.protocol === 'blob:') {
+      return `blob:${parsed.pathname}`;
+    }
+    if (parsed.protocol === 'data:') {
+      return 'data:[omitted]';
+    }
     // Remove query params or sensitive tokens
     const cleanParams = new URLSearchParams();
     parsed.searchParams.forEach((val, key) => {

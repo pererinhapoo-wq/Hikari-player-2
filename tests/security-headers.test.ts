@@ -293,7 +293,7 @@ describe('ALTO-01 — HTTP Security Headers e CSP', () => {
     expect(csp).toContain("font-src 'self' https://fonts.gstatic.com");
     expect(csp).toContain("worker-src 'self' blob:");
     expect(csp).toContain("media-src 'self' blob: https://proxy-worker.hikariplayer.cc.cd https:");
-    expect(csp).toContain("connect-src 'self' https://proxy-worker.hikariplayer.cc.cd https:");
+    expect(csp).toContain("connect-src 'self' blob: https://proxy-worker.hikariplayer.cc.cd https:");
     expect(csp).toContain("img-src 'self' https: blob:");
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("base-uri 'self'");

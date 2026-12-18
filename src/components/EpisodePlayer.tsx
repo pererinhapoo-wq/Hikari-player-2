@@ -1262,6 +1262,12 @@ export function EpisodePlayer({
             if (!raw) return '';
             try {
               const u = new URL(raw, 'http://localhost');
+              if (u.protocol === 'blob:') {
+                return `blob:${u.pathname}`;
+              }
+              if (u.protocol === 'data:') {
+                return 'data:[omitted]';
+              }
               return `${u.origin}${u.pathname}? [sanitized]`;
             } catch {
               return raw.replace(/[?#].*$/, '? [sanitized]');

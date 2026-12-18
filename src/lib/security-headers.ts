@@ -71,7 +71,7 @@ export function buildDocumentCsp(options: { nonce?: string; workerBase?: string 
     scriptSrcParts.push(`'nonce-${options.nonce}'`);
   }
 
-  const connectSrcParts = ["'self'"];
+  const connectSrcParts = ["'self'", 'blob:'];
   const mediaSrcParts = ["'self'", 'blob:'];
   const workerOrigin = getWorkerOrigin(options.workerBase);
   if (workerOrigin) {
