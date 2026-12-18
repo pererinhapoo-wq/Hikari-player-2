@@ -364,7 +364,9 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
     expect(manifest).toContain(
       `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="${LW_AUDIO_URL}"`
     );
-    expect(manifest).toContain('#EXT-X-STREAM-INF:BANDWIDTH=1400000,AUDIO="audio"');
+    const mediaLine = manifest.split('\n').find((line) => line.startsWith('#EXT-X-MEDIA')) ?? '';
+    expect(mediaLine).not.toContain('CODECS=');
+    expect(manifest).toContain('#EXT-X-STREAM-INF:BANDWIDTH=1400000,CODECS="avc1.4d401f",AUDIO="audio"');
     expect(manifest).toContain(LW_VIDEO_URL);
 
     // Segmentos de vídeo herdam tokens do vídeo (VideoTok_1, f=987654)
