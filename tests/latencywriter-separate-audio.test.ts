@@ -587,4 +587,347 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
     expect(playerSource).toContain('matchesName');
     expect(playerSource).toContain('(!audioPlaylistUrl) return');
   });
+
+  it('10. updateEpisode preserva audio_url quando omitido em atualizações parciais e admin.tsx repassa audio_url em Quick Opening e Pasta', async () => {
+    const store = createAudioTestSqlStore();
+    const created = await createEpisode(
+      {
+        anime_name: 'Frieren',
+        episode_number: '01',
+        title: 'Episódio 01',
+        poster_url: 'https://cdn.example.com/poster.jpg',
+        video_url: LW_VIDEO_URL,
+        audio_url: LW_AUDIO_URL,
+        source_kind: 'hls',
+        force_proxy: false,
+      },
+      store.sqlTag
+    );
+
+    const partialUpdated = await updateEpisode(
+      created.id,
+      {
+        anime_name: created.anime_name,
+        episode_number: created.episode_number,
+        title: created.title,
+        poster_url: created.poster_url,
+        video_url: created.video_url,
+        source_kind: created.source_kind,
+        opening_start_seconds: 90,
+        opening_end_seconds: 180,
+      },
+      store.sqlTag
+    );
+    expect(partialUpdated?.opening_start_seconds).toBe(90);
+    expect(partialUpdated?.opening_end_seconds).toBe(180);
+    expect(partialUpdated?.audio_url).toBe(LW_AUDIO_URL);
+
+    const adminSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/routes/admin.tsx'),
+      'utf8'
+    );
+    const quickOpeningIdx = adminSource.indexOf('const handleSaveQuickOpening');
+    const folderAssignIdx = adminSource.indexOf('const handleSaveFolderAssign');
+    const quickOpeningSlice = adminSource.slice(quickOpeningIdx, folderAssignIdx);
+    const folderAssignSlice = adminSource.slice(folderAssignIdx, folderAssignIdx + 1400);
+    expect(quickOpeningSlice).toContain('audio_url: targetEp.audio_url');
+    expect(folderAssignSlice).toContain('audio_url: targetEp.audio_url');
+  });
+
+  it('11. hls.js real carrega manifesto Blob mestre, detecta faixa externa em MANIFEST_PARSED e carrega playlist/segmentos de áudio /engine/hls2-c/', async () => {
+    const HlsModule = await import('hls.js');
+    const Hls = HlsModule.default;
+    const { createHlsMasterPlaylistBlobUrl } = await import('@/lib/hls-playback');
+
+    const realVideoUrl =
+      'https://usercontent-media-cdn-v01.latencywriter-uplink.com/engine/hls2/01/19007/fq4p0eowfarx_,l,.urlset/index-v1.m3u8?t=VideoTokenReal&s=1797573347&e=14400&f=95037263&node=VideoNode%2B1%2F2%3D&i=0.1&sp=2500&asn=266028&q=l&rq=v1';
+    const realAudioUrl =
+      'https://usercontent-media-cdn-a02.latencywriter-uplink.com/engine/hls2-c/01/19007/fq4p0eowfarx_,l,.urlset/index-a1.m3u8?t=wzEamBOnve_96svKjt9P3a6p5XKq3xjVka6dsT-syUo&s=1797573347&e=14400&f=95037264&node=M+/G8zkI/s4sBmaO25/aJEbGtRL1ff3RelpKj1NDAjs=&i=0.1&sp=2500&asn=266028&q=l&rq=vK7KoeY77SlpGTZ20Qv1AUpbjVJR5GAwSW06MnUV';
+
+    const blobStore = new Map<string, Blob>();
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+
+    class FakeMediaSource {
+      sourceBuffers: unknown[] = [];
+      activeSourceBuffers: unknown[] = [];
+      readyState = 'closed';
+      private listeners: Record<string, Array<(e: unknown) => void>> = {};
+      constructor() {
+        queueMicrotask(() => {
+          this.readyState = 'open';
+          for (const fn of this.listeners.sourceopen ?? []) {
+            fn({ type: 'sourceopen' });
+          }
+        });
+      }
+      static isTypeSupported() {
+        return true;
+      }
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        (this.listeners[type] ||= []).push(fn);
+      }
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+      }
+      addSourceBuffer() {
+        const sb = {
+          mode: 'segments',
+          updating: false,
+          buffered: { length: 0, start: () => 0, end: () => 0 },
+          addEventListener() {},
+          removeEventListener() {},
+          appendBuffer() {},
+          abort() {},
+        };
+        this.sourceBuffers.push(sb);
+        return sb;
+      }
+    }
+
+    vi.stubGlobal('window', globalThis);
+    vi.stubGlobal('self', globalThis);
+    vi.stubGlobal('location', { href: 'https://hikari.test/e/ep1', origin: 'https://hikari.test' });
+    vi.stubGlobal('MediaSource', FakeMediaSource);
+
+    URL.createObjectURL = ((obj: Blob | MediaSource) => {
+      if (obj instanceof Blob) {
+        const id = `blob:https://hikari.test/master-${blobStore.size + 1}`;
+        blobStore.set(id, obj);
+        return id;
+      }
+      return 'blob:https://hikari.test/ms-1';
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+
+    const requestedUrls: Array<{ type: string; url: string }> = [];
+    const capturedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+
+    class MockHlsLoader {
+      stats = {
+        aborted: false,
+        loaded: 128,
+        retry: 0,
+        total: 128,
+        chunkCount: 1,
+        bwEstimate: 1000,
+        loading: { start: 0, first: 1, end: 2 },
+        parsing: { start: 0, end: 0 },
+        buffering: { start: 0, first: 0, end: 0 },
+      };
+      destroy() {}
+      abort() {}
+      load(
+        context: { type: string; url: string; frag?: { baseurl?: string; type?: string } },
+        _config: unknown,
+        callbacks: {
+          onSuccess: (
+            response: { url: string; data: string | ArrayBuffer },
+            stats: unknown,
+            ctx: unknown,
+            networkDetails: unknown
+          ) => void;
+        }
+      ) {
+        const baseForAudio = context.frag?.type === 'audio' ? realAudioUrl : realVideoUrl;
+        const effectiveUrl = context.url.startsWith('blob:')
+          ? context.url
+          : resolveLatencywriterDirectRequestUrl(context.url, baseForAudio, context.frag?.baseurl);
+        requestedUrls.push({ type: context.type, url: effectiveUrl });
+
+        if (effectiveUrl.startsWith('blob:')) {
+          const blobObj = blobStore.get(effectiveUrl);
+          void (blobObj ? blobObj.text() : Promise.resolve('')).then((data) => {
+            callbacks.onSuccess({ url: effectiveUrl, data }, this.stats, context, {
+              status: 200,
+              responseURL: effectiveUrl,
+            });
+          });
+          return;
+        }
+        if (effectiveUrl.includes('index-v1.m3u8')) {
+          const data = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:6',
+            '#EXTINF:6.0,',
+            'seg-v-001.ts',
+            '#EXT-X-ENDLIST',
+          ].join('\n');
+          queueMicrotask(() =>
+            callbacks.onSuccess({ url: effectiveUrl, data }, this.stats, context, {
+              status: 200,
+              responseURL: effectiveUrl,
+            })
+          );
+          return;
+        }
+        if (effectiveUrl.includes('index-a1.m3u8')) {
+          const data = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:6',
+            '#EXTINF:6.0,',
+            'seg-a-001.ts',
+            '#EXT-X-ENDLIST',
+          ].join('\n');
+          queueMicrotask(() =>
+            callbacks.onSuccess({ url: effectiveUrl, data }, this.stats, context, {
+              status: 200,
+              responseURL: effectiveUrl,
+            })
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          callbacks.onSuccess({ url: effectiveUrl, data: new ArrayBuffer(188) }, this.stats, context, {
+            status: 200,
+            responseURL: effectiveUrl,
+          })
+        );
+      }
+    }
+
+    const fakeVideo = {
+      addEventListener() {},
+      removeEventListener() {},
+      hasAttribute: () => false,
+      removeAttribute() {},
+      setAttribute() {},
+      buffered: { length: 0 },
+      currentTime: 0,
+      paused: true,
+      readyState: 0,
+      textTracks: [],
+      audioTracks: [],
+    } as unknown as HTMLMediaElement;
+
+    const masterBlobUrl = createHlsMasterPlaylistBlobUrl(
+      realVideoUrl,
+      realAudioUrl,
+      'https://hikari.test'
+    );
+    expect(masterBlobUrl.startsWith('blob:')).toBe(true);
+    const blobContent = await (blobStore.get(masterBlobUrl)?.text() ?? Promise.resolve(''));
+    expect(blobContent.startsWith('#EXTM3U')).toBe(true);
+    expect(blobContent).toContain('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio"');
+
+    const hls = new Hls({ loader: MockHlsLoader as never, enableWorker: false });
+    try {
+      hls.on(Hls.Events.MANIFEST_LOADING, (_e, d) => {
+        capturedEvents.push({ event: 'MANIFEST_LOADING', data: { url: d.url } });
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, (_e, d) => {
+        capturedEvents.push({
+          event: 'MANIFEST_PARSED',
+          data: {
+            levels: d.levels.length,
+            audioTracks: d.audioTracks.length,
+          },
+        });
+      });
+      hls.on(Hls.Events.AUDIO_TRACK_LOADING, (_e, d) => {
+        capturedEvents.push({ event: 'AUDIO_TRACK_LOADING', data: { url: d.url } });
+      });
+      hls.on(Hls.Events.AUDIO_TRACK_LOADED, (_e, d) => {
+        capturedEvents.push({
+          event: 'AUDIO_TRACK_LOADED',
+          data: { id: d.id, audioTracksCount: hls.audioTracks.length },
+        });
+      });
+      hls.on(Hls.Events.FRAG_LOADING, (_e, d) => {
+        capturedEvents.push({
+          event: 'FRAG_LOADING',
+          data: { type: d.frag?.type, url: d.frag?.url },
+        });
+      });
+      hls.on(Hls.Events.FRAG_LOADED, (_e, d) => {
+        capturedEvents.push({
+          event: 'FRAG_LOADED',
+          data: { type: d.frag?.type, url: d.frag?.url },
+        });
+      });
+
+      hls.loadSource(masterBlobUrl);
+      hls.attachMedia(fakeVideo);
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(capturedEvents.find((e) => e.event === 'MANIFEST_LOADING')?.data.url).toBe(masterBlobUrl);
+      expect(capturedEvents.find((e) => e.event === 'MANIFEST_PARSED')?.data).toEqual({
+        levels: 1,
+        audioTracks: 1,
+      });
+
+      const audioPlaylistLoad = capturedEvents.find((e) => e.event === 'AUDIO_TRACK_LOADING');
+      expect(audioPlaylistLoad?.data.url).toBe(realAudioUrl);
+
+      const audioPlaylistLoaded = capturedEvents.find((e) => e.event === 'AUDIO_TRACK_LOADED');
+      expect(audioPlaylistLoaded?.data.audioTracksCount).toBe(1);
+
+      const audioFragLoading = capturedEvents.find(
+        (e) => e.event === 'FRAG_LOADING' && e.data.type === 'audio'
+      );
+      expect(String(audioFragLoading?.data.url)).toContain(
+        'usercontent-media-cdn-a02.latencywriter-uplink.com/engine/hls2-c/'
+      );
+      expect(String(audioFragLoading?.data.url)).toContain('seg-a-001.ts');
+
+      const audioFragLoaded = capturedEvents.find(
+        (e) => e.event === 'FRAG_LOADED' && e.data.type === 'audio'
+      );
+      expect(audioFragLoaded).toBeDefined();
+
+      // Verifica também que rotas relativas /api/proxy/stream?... são convertidas para URL absoluta com baseOrigin no manifesto Blob
+      const proxiedManifest = buildHlsMasterPlaylistContent(
+        '/api/proxy/stream?url=https%3A%2F%2Fcdn.example.com%2Fv.m3u8',
+        '/api/proxy/stream?url=https%3A%2F%2Fcdn.example.com%2Fa.m3u8',
+        'https://hikari.test'
+      );
+      expect(proxiedManifest).toContain('URI="https://hikari.test/api/proxy/stream?url=');
+      expect(proxiedManifest).toContain('\nhttps://hikari.test/api/proxy/stream?url=');
+    } finally {
+      try {
+        hls.detachMedia();
+        hls.destroy();
+      } catch {}
+      vi.unstubAllGlobals();
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
+  });
+
+  it('12. reconhece /engine/hls2-c/, limpa pipe headers no audio_url, não sobrescreve host cruzado nem descarta audioUrl em fallbacks', () => {
+    const hls2cAudioOnly =
+      'https://usercontent-media-cdn-a02.latencywriter-uplink.com/engine/hls2-c/01/19007/fq4p0eowfarx_,l,.urlset/index-a1.m3u8?t=AudioTok';
+    const audioAsVideo = normalizeVideoSource(hls2cAudioOnly, 1);
+    expect(audioAsVideo?.kind).toBe('hls');
+    expect(audioAsVideo?.provider).toBe('latencywriter');
+    expect(audioAsVideo?.needsProxy).toBe(false);
+    expect(audioAsVideo?.audioUrl).toBeNull();
+
+    const pipedAudio = normalizeVideoSource(
+      LW_VIDEO_URL,
+      1,
+      null,
+      `${LW_AUDIO_URL}|Referer=https://origin.example.com`
+    );
+    expect(pipedAudio?.audioUrl).toBe(LW_AUDIO_URL);
+    expect(pipedAudio?.audioUrl).not.toContain('|Referer=');
+
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).not.toContain('repairLatencywriterHost(');
+    // Verifica que todas as transições HLS em EpisodePlayer preservam audioUrl
+    const fallbackMatches = [...playerSource.matchAll(/setResolvedRuntime\(\{[\s\S]*?\}\)/g)]
+      .map((m) => m[0])
+      .filter((block) => block.includes("mode: 'hls'") && !block.includes('payload.hlsUrl'));
+    expect(fallbackMatches.length).toBeGreaterThanOrEqual(4);
+    for (const block of fallbackMatches) {
+      expect(block).toContain('audioUrl:');
+    }
+  });
 });
+

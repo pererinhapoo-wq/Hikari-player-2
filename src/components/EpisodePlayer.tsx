@@ -48,7 +48,6 @@ import {
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
-  repairLatencywriterHost,
 } from '@/lib/video-sources';
 import { AudioDiagnosticPanel } from '@/components/AudioDiagnosticPanel';
 
@@ -752,17 +751,11 @@ export function EpisodePlayer({
 
       if (source.kind === 'hls') {
         if (!cancelled) {
-          let vUrl = source.playUrl;
-          let aUrl = source.audioUrl ?? null;
-          if (vUrl && aUrl) {
-            vUrl = repairLatencywriterHost(vUrl, aUrl);
-            aUrl = repairLatencywriterHost(aUrl, vUrl);
-          }
           setResolvedRuntime({
             slot: source.slot,
             mode: 'hls',
-            url: vUrl,
-            audioUrl: aUrl,
+            url: source.playUrl,
+            audioUrl: source.audioUrl ?? null,
             strategy: source.needsProxy ? 'proxy' : 'direct',
           });
         }
@@ -877,13 +870,21 @@ export function EpisodePlayer({
 
         const videoPlaylistUrl = resolvedRuntime.url;
         const audioPlaylistUrl = resolvedRuntime.audioUrl?.trim() || null;
+        const blobBaseOrigin =
+          typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : undefined;
         let finalMasterUrl = videoPlaylistUrl;
         let masterContent = '';
         const sourceAudioPresent = Boolean(activeSourceRef.current?.audioUrl);
         const resolvedAudioPresent = Boolean(audioPlaylistUrl);
 
         if (audioPlaylistUrl) {
-          masterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
+          masterContent = buildHlsMasterPlaylistContent(
+            videoPlaylistUrl,
+            audioPlaylistUrl,
+            blobBaseOrigin
+          );
           const startsWithExt = masterContent.startsWith('#EXTM3U');
           const containsAudioMedia = masterContent.includes('#EXT-X-MEDIA:TYPE=AUDIO');
           const containsGroupAudio = masterContent.includes('AUDIO="audio"') || masterContent.includes('GROUP-ID="audio"');
@@ -897,8 +898,11 @@ export function EpisodePlayer({
             throw new Error('Falha ao gerar manifesto mestre HLS válido com áudio separado.');
           }
 
-          const blob = new Blob([masterContent], { type: 'application/vnd.apple.mpegurl' });
-          finalMasterUrl = URL.createObjectURL(blob);
+          finalMasterUrl = createHlsMasterPlaylistBlobUrl(
+            videoPlaylistUrl,
+            audioPlaylistUrl,
+            blobBaseOrigin
+          );
           activeMasterBlobUrlRef.current = finalMasterUrl;
         }
 
@@ -923,7 +927,8 @@ export function EpisodePlayer({
           const isLatencywriterDirect =
             resolvedRuntime.strategy === 'direct' &&
             (activeSourceRef.current?.provider === 'latencywriter' ||
-              isLatencywriterUplinkUrl(videoPlaylistUrl));
+              isLatencywriterUplinkUrl(videoPlaylistUrl) ||
+              Boolean(audioPlaylistUrl && isLatencywriterUplinkUrl(audioPlaylistUrl)));
           let latencywriterMasterBaseUrl = videoPlaylistUrl;
           let latencywriterAudioBaseUrl =
             audioPlaylistUrl && isLatencywriterUplinkUrl(audioPlaylistUrl)
@@ -1060,12 +1065,14 @@ export function EpisodePlayer({
 
           // Phase 0: Mandatory Manifest & Audio Audit Instrumentation
           const rawMasterContent = audioPlaylistUrl
-            ? buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl)
+            ? masterContent ||
+              buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl, blobBaseOrigin)
             : videoPlaylistUrl;
           const sanitizedMasterContent = rawMasterContent.replace(/([?&](token|sig|key|auth|secure)=)[^&]+/gi, '$1[scrubbed]');
-          
+
           if (typeof window !== 'undefined') {
             (window as any).__hikariPhase0Audit = {
+              ...(window as any).__hikariPhase0Audit,
               audioUrlPresent: Boolean(audioPlaylistUrl),
               masterManifestGenerated: Boolean(audioPlaylistUrl && finalMasterUrl.startsWith('blob:')),
               masterManifestHasAudioGroup: Boolean(sanitizedMasterContent.includes('#EXT-X-MEDIA') && sanitizedMasterContent.includes('AUDIO="audio"')),
@@ -1119,8 +1126,9 @@ export function EpisodePlayer({
           hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
             const firstLevel = d?.levels?.[0];
             const firstLevelAttrs = firstLevel?.attrs;
-            const audioCodec = firstLevel?.audioCodec;
             const audioTracks = hls.audioTracks;
+            const effectiveAudioTracksCount =
+              d?.audioTracks?.length || audioTracks?.length || 0;
             const parsedInfo = {
               levelsCount: d?.levels?.length,
               eventAudioTracksCount: d?.audioTracks?.length ?? 0,
@@ -1130,15 +1138,24 @@ export function EpisodePlayer({
               parsedCount: ((window as any).__parsedCount = ((window as any).__parsedCount || 0) + 1),
               manifestLoadingCount: ((window as any).__mlCount = ((window as any).__mlCount || 0) + 1),
               audioGroupId: firstLevelAttrs?.AUDIO,
-              audioTracksCount: audioTracks?.length ?? 0,
+              audioTracksCount: effectiveAudioTracksCount,
               audioTrackIndex: hls.audioTrack,
             };
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioTracksCount = effectiveAudioTracksCount;
+              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
+            }
             console.info('[HIKARI-PHASE0] MANIFEST_PARSED', parsedInfo);
-            pushAuditEvt('manifest', `MANIFEST_PARSED: Levels=${d?.levels?.length}, AudioTracks=${audioTracks?.length ?? 0}, ActiveTrack=${hls.audioTrack}`, parsedInfo);
+            pushAuditEvt('manifest', `MANIFEST_PARSED: Levels=${d?.levels?.length}, AudioTracks=${effectiveAudioTracksCount}, ActiveTrack=${hls.audioTrack}`, parsedInfo);
           });
 
           hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
-            const tracks = hls.audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId }));
+            const sourceTracks = hls.audioTracks?.length ? hls.audioTracks : (d?.audioTracks ?? []);
+            const tracks = sourceTracks.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId }));
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.audioTracksCount = tracks.length;
+              (window as any).__hikariPhase0Audit.audioTrackIndex = hls.audioTrack;
+            }
             console.info('[HIKARI-PHASE0] AUDIO_TRACKS_UPDATED', { tracks });
             pushAuditEvt('event', `AUDIO_TRACKS_UPDATED: Total=${tracks?.length}`, { tracks });
           });
@@ -1532,6 +1549,7 @@ export function EpisodePlayer({
                 slot: resolvedRuntime.slot,
                 mode: 'hls',
                 url: source.resolvedUrl,
+                audioUrl: source.audioUrl ?? null,
                 strategy: 'direct',
               });
             },
@@ -2806,6 +2824,7 @@ export function EpisodePlayer({
                     slot: activeSource.slot,
                     mode: 'hls',
                     url: activeSource.resolvedUrl,
+                    audioUrl: activeSource.audioUrl ?? null,
                     strategy: 'direct',
                   });
                   return;
@@ -2839,6 +2858,11 @@ export function EpisodePlayer({
                     slot: activeSource.slot,
                     mode: 'hls',
                     url: activeSource.proxyPlayUrl,
+                    audioUrl:
+                      activeSource.audioProxyPlayUrl ??
+                      (activeSource.audioUrl?.startsWith('/api/proxy/stream?')
+                        ? activeSource.audioUrl
+                        : null),
                     strategy: 'proxy',
                   });
                   return;

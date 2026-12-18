@@ -1199,9 +1199,10 @@ export async function updateEpisode(
     rawInput.source_referer_5 === undefined;
 
   let hasPersistedFallbackSources = false;
+  let existingEpisode: PlayerEpisode | null = null;
   const primaryTrimmed = typeof resolvedRaw.video_url === 'string' ? resolvedRaw.video_url.trim() : '';
   if (!primaryTrimmed && preserveAdditionalSources) {
-    const existingEpisode = await getEpisodeById(cleanId, sql);
+    existingEpisode = await getEpisodeById(cleanId, sql);
     if (!existingEpisode) {
       return null;
     }
@@ -1211,9 +1212,33 @@ export async function updateEpisode(
         existingEpisode.video_url_4?.trim() ||
         existingEpisode.video_url_5?.trim()
     );
+  } else if (
+    resolvedRaw.audio_url === undefined ||
+    (!preserveAdditionalSources &&
+      (resolvedRaw.audio_url_2 === undefined ||
+        resolvedRaw.audio_url_3 === undefined ||
+        resolvedRaw.audio_url_4 === undefined ||
+        resolvedRaw.audio_url_5 === undefined))
+  ) {
+    try {
+      existingEpisode = await getEpisodeById(cleanId, sql);
+    } catch {
+      existingEpisode = null;
+    }
   }
 
   const input = sanitizeEpisodeInput(resolvedRaw, { hasPersistedFallbackSources });
+  if (existingEpisode) {
+    if (input.audio_url === undefined) {
+      input.audio_url = existingEpisode.audio_url ?? null;
+    }
+    if (!preserveAdditionalSources) {
+      if (input.audio_url_2 === undefined) input.audio_url_2 = existingEpisode.audio_url_2 ?? null;
+      if (input.audio_url_3 === undefined) input.audio_url_3 = existingEpisode.audio_url_3 ?? null;
+      if (input.audio_url_4 === undefined) input.audio_url_4 = existingEpisode.audio_url_4 ?? null;
+      if (input.audio_url_5 === undefined) input.audio_url_5 = existingEpisode.audio_url_5 ?? null;
+    }
+  }
   const hasOpeningTimes =
     input.opening_start_seconds !== null &&
     input.opening_start_seconds !== undefined &&

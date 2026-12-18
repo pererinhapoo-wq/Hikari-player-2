@@ -263,25 +263,45 @@ export function resolveLatencywriterDirectRequestUrl(
   return nextUrl;
 }
 
+export function resolvePlaylistUriForBlobMaster(
+  playlistUrl: string,
+  baseOrigin?: string
+): string {
+  const trimmed = playlistUrl.trim();
+  if (!trimmed || !baseOrigin) return trimmed;
+  if (trimmed.startsWith('/')) {
+    try {
+      return new URL(trimmed, baseOrigin).toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 export function buildHlsMasterPlaylistContent(
   videoPlaylistUrl: string,
-  audioPlaylistUrl: string
+  audioPlaylistUrl: string,
+  baseOrigin?: string
 ): string {
-  const safeAudioUri = audioPlaylistUrl.replace(/"/g, '%22');
+  const resolvedVideoUrl = resolvePlaylistUriForBlobMaster(videoPlaylistUrl, baseOrigin);
+  const resolvedAudioUrl = resolvePlaylistUriForBlobMaster(audioPlaylistUrl, baseOrigin);
+  const safeAudioUri = resolvedAudioUrl.replace(/"/g, '%22');
   return [
     '#EXTM3U',
     '#EXT-X-VERSION:6',
     `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="${safeAudioUri}"`,
     '#EXT-X-STREAM-INF:BANDWIDTH=1400000,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="audio"',
-    videoPlaylistUrl,
+    resolvedVideoUrl,
   ].join('\n');
 }
 
 export function createHlsMasterPlaylistBlobUrl(
   videoPlaylistUrl: string,
-  audioPlaylistUrl: string
+  audioPlaylistUrl: string,
+  baseOrigin?: string
 ): string {
-  const masterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl);
+  const masterContent = buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl, baseOrigin);
   const blob = new Blob([masterContent], { type: 'application/vnd.apple.mpegurl' });
   return URL.createObjectURL(blob);
 }

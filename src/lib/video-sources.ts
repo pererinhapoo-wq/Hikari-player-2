@@ -630,7 +630,12 @@ export function detectSourceKind(
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
-    if (isLatencywriterUplinkHost(host) && (path.includes('/engine/hls2/') || path.includes('.m3u8'))) return 'hls';
+    if (
+      isLatencywriterUplinkHost(host) &&
+      (path.includes('/engine/hls2/') || path.includes('/engine/hls2-c/') || path.includes('.m3u8'))
+    ) {
+      return 'hls';
+    }
     if (path.endsWith('.m3u8') || path.endsWith('.m3u') || path.includes('/index.m3u8') || path.includes('/m3u8')) return 'hls';
     if (path.endsWith('.mp4') || path.endsWith('.m4v') || path.includes('.mp4?')) return 'mp4';
     if (path.endsWith('.webm') || path.includes('.webm?')) return 'webm';
@@ -780,8 +785,9 @@ export function normalizeVideoSource(
   if (trimmedAudio) {
     const audioCheck = validateVideoSourceUrl(trimmedAudio, MAX_VIDEO_SOURCE_URL_LENGTH);
     if (audioCheck.valid && audioCheck.normalizedUrl) {
-      audioUrl = audioCheck.normalizedUrl;
-      resolvedAudioUrl = audioCheck.normalizedUrl;
+      const parsedAudioInput = parseSourceUrlWithPipes(audioCheck.normalizedUrl);
+      audioUrl = parsedAudioInput.cleanUrl;
+      resolvedAudioUrl = parsedAudioInput.cleanUrl;
     }
   }
 
