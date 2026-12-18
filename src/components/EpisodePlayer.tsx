@@ -83,6 +83,7 @@ export function EpisodePlayer({
   const scrubberRef = useRef<HTMLDivElement>(null);
   const hlsInstanceRef = useRef<any>(null);
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
+  const diagPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
     null
@@ -199,6 +200,13 @@ export function EpisodePlayer({
   const activeScrubPointerIdRef = useRef<number | null>(null);
 
   const cleanupHls = useCallback(() => {
+    if (diagPollTimerRef.current !== null) {
+      clearInterval(diagPollTimerRef.current);
+      diagPollTimerRef.current = null;
+    }
+    if (typeof window !== 'undefined' && (window as any).__hls === hlsInstanceRef.current) {
+      (window as any).__hls = null;
+    }
     if (activeMasterBlobUrlRef.current) {
       try {
         URL.revokeObjectURL(activeMasterBlobUrlRef.current);
@@ -1021,15 +1029,192 @@ export function EpisodePlayer({
             console.info(`[Hikari Player] Faixa de áudio HLS alternada com sucesso (id=${(data as any)?.id ?? (data as any)?.index}).`);
           });
 
-          // Instrumentação temporária de diagnóstico HLS.js
-          hls.on(Hls.Events.MEDIA_ATTACHED, () => console.info('[HlsDiag] MEDIA_ATTACHED'));
-          hls.on(Hls.Events.BUFFER_CREATED, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_CREATED', d));
-          hls.on(Hls.Events.BUFFER_APPENDING, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_APPENDING', { type: d?.type }));
-          hls.on(Hls.Events.BUFFER_APPENDED, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_APPENDED', { type: d?.type }));
-          hls.on(Hls.Events.FRAG_LOADING, (_e: any, d: any) => console.info('[HlsDiag] FRAG_LOADING', { type: d?.frag?.type, sn: d?.frag?.sn }));
-          hls.on(Hls.Events.FRAG_LOADED, (_e: any, d: any) => console.info('[HlsDiag] FRAG_LOADED', { type: d?.frag?.type }));
-          hls.on(Hls.Events.FRAG_PARSING_INIT_SEGMENT, (_e: any, d: any) => console.info('[HlsDiag] FRAG_PARSING_INIT_SEGMENT', { tracks: d?.tracks }));
-          hls.on(Hls.Events.FRAG_PARSED, (_e: any, d: any) => console.info('[HlsDiag] FRAG_PARSED', { frag: d?.frag?.type }));
+          // Expose hls instance on window.__hls for development debugging
+          if (typeof window !== 'undefined') {
+            (window as any).__hls = hls;
+          }
+
+          const sanitizeDiagUrl = (raw: string | undefined | null) => {
+            if (!raw) return '';
+            try {
+              const u = new URL(raw, 'http://localhost');
+              return `${u.origin}${u.pathname}? [sanitized]`;
+            } catch {
+              return raw.replace(/[?#].*$/, '? [sanitized]');
+            }
+          };
+
+          const probePayload = (payload: any, fType: string) => {
+            if (!payload) return 'No payload';
+            try {
+              const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+              const total = bytes.byteLength || bytes.length;
+              const sample = bytes.subarray(0, Math.min(32, total));
+              const hex = Array.from(sample).map(b => b.toString(16).padStart(2, '0')).join(' ');
+              let cls = 'Unknown';
+              if (bytes[0] === 0x47) cls = 'MPEG-TS';
+              else if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) cls = 'ID3';
+              else if (bytes[0] === 0xFF && (bytes[1] & 0xF0) === 0xF0) cls = 'AAC ADTS';
+              else {
+                const txt = Array.from(bytes.subarray(0, Math.min(128, total))).map(b => String.fromCharCode(b)).join('');
+                const boxes = [];
+                if (txt.includes('ftyp')) boxes.push('ftyp');
+                if (txt.includes('styp')) boxes.push('styp');
+                if (txt.includes('moof')) boxes.push('moof');
+                if (txt.includes('moov')) boxes.push('moov');
+                if (txt.includes('mdat')) boxes.push('mdat');
+                if (boxes.length > 0) cls = `fMP4 (${boxes.join(', ')})`;
+              }
+              return `Type: ${fType}, Size: ${total} bytes, Class: ${cls}, Hex(32): [${hex}]`;
+            } catch (err) {
+              return `Probe error: ${err}`;
+            }
+          };
+
+          hls.on(Hls.Events.MANIFEST_PARSED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] MANIFEST_PARSED', {
+              levels: d?.levels?.length,
+              audioTracks: hls.audioTracks?.map((t: any, idx: number) => ({ index: idx, name: t.name, url: sanitizeDiagUrl(t.url), default: t.default })),
+              selectedAudioTrack: hls.audioTrack,
+              masterUrl: sanitizeDiagUrl(masterPlaylistUrl),
+              audioPlaylistUrl: sanitizeDiagUrl(audioPlaylistUrl),
+            });
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] AUDIO_TRACKS_UPDATED', {
+              tracks: hls.audioTracks?.map((t: any, idx: number) => ({ index: idx, name: t.name, url: sanitizeDiagUrl(t.url) })),
+            });
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] AUDIO_TRACK_SWITCHED', {
+              id: d?.id,
+              index: d?.index,
+              selectedAudioTrack: hls.audioTrack,
+            });
+          });
+
+          hls.on(Hls.Events.LEVEL_LOADED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] LEVEL_LOADED', {
+              level: d?.level,
+              details: {
+                url: sanitizeDiagUrl(d?.details?.url),
+                totalduration: d?.details?.totalduration,
+                fragments: d?.details?.fragments?.length,
+                audioCodec: d?.details?.audioCodec,
+                videoCodec: d?.details?.videoCodec,
+              },
+            });
+          });
+
+          hls.on(Hls.Events.FRAG_LOADING, (_e: any, d: any) => {
+            if (cancelled) return;
+            const u = d?.frag?.url;
+            let hostPath = '';
+            try {
+              const parsed = new URL(u);
+              hostPath = `${parsed.host}${parsed.pathname}`;
+            } catch {
+              hostPath = u;
+            }
+            console.info('[HIKARI-AUDIO-DIAG] FRAG_LOADING', {
+              type: d?.frag?.type,
+              sn: d?.frag?.sn,
+              url: sanitizeDiagUrl(u),
+              hostPath,
+            });
+          });
+
+          hls.on(Hls.Events.FRAG_LOADED, (_e: any, d: any) => {
+            if (cancelled) return;
+            const payload = d?.payload;
+            const probeStr = probePayload(payload, d?.frag?.type ?? 'unknown');
+            console.info('[HIKARI-AUDIO-DIAG] FRAG_LOADED', {
+              type: d?.frag?.type,
+              sn: d?.frag?.sn,
+              stats: d?.stats,
+              probe: probeStr,
+            });
+          });
+
+          hls.on(Hls.Events.FRAG_PARSING_INIT_SEGMENT, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] FRAG_PARSING_INIT_SEGMENT', {
+              tracks: d?.tracks,
+            });
+          });
+
+          hls.on(Hls.Events.FRAG_PARSING_USERDATA, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] FRAG_PARSING_USERDATA', {
+              samples: d?.samples?.length,
+            });
+          });
+
+          hls.on(Hls.Events.BUFFER_CREATED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] BUFFER_CREATED', {
+              tracks: d?.tracks,
+            });
+          });
+
+          hls.on(Hls.Events.BUFFER_APPENDING, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] BUFFER_APPENDING', {
+              type: d?.type,
+              byteLength: d?.data?.byteLength || d?.data?.length,
+            });
+          });
+
+          hls.on(Hls.Events.BUFFER_APPENDED, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.info('[HIKARI-AUDIO-DIAG] BUFFER_APPENDED', {
+              type: d?.type,
+            });
+          });
+
+          hls.on(Hls.Events.ERROR, (_e: any, d: any) => {
+            if (cancelled) return;
+            console.warn('[HIKARI-AUDIO-DIAG] ERROR', {
+              type: d?.type,
+              details: d?.details,
+              fatal: d?.fatal,
+              url: sanitizeDiagUrl(d?.url || d?.frag?.url),
+              reason: d?.reason,
+              error: d?.error?.message,
+            });
+          });
+
+          // State polling timer for 15s
+          let diagPollCount = 0;
+          diagPollTimerRef.current = setInterval(() => {
+            diagPollCount++;
+            if (diagPollCount > 15 || !videoRef.current) {
+              if (diagPollTimerRef.current) {
+                clearInterval(diagPollTimerRef.current);
+                diagPollTimerRef.current = null;
+              }
+              return;
+            }
+            const v = videoRef.current;
+            const decodedBytes = 'webkitAudioDecodedByteCount' in v ? (v as any).webkitAudioDecodedByteCount : 'not available';
+            console.info('[HIKARI-AUDIO-DIAG] [POLL]', {
+              elapsedSeconds: diagPollCount,
+              webkitAudioDecodedByteCount: decodedBytes,
+              muted: v.muted,
+              volume: v.volume,
+              defaultMuted: v.defaultMuted,
+              readyState: v.readyState,
+              currentTime: v.currentTime,
+              paused: v.paused,
+              error: v.error ? { code: v.error.code, message: v.error.message } : null,
+            });
+          }, 1000);
 
           if (isLatencywriterDirect) {
             hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
