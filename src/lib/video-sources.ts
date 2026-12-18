@@ -969,9 +969,11 @@ export function collectEpisodeSources(episode: EpisodeUrlsInput): NormalizedVide
 
   const sources: NormalizedVideoSource[] = [];
   for (const item of candidates) {
-    if (!item.url || !item.url.trim()) continue;
-    if (isBlockedBlobUrl(item.url)) continue;
-    const normalized = normalizeVideoSource(item.url, item.slot, item.kind, item.audio);
+    const rawUrl = item.url?.trim() || item.audio?.trim();
+    if (!rawUrl) continue;
+    if (isBlockedBlobUrl(rawUrl)) continue;
+    const effectiveAudio = item.url?.trim() ? item.audio : null;
+    const normalized = normalizeVideoSource(rawUrl, item.slot, item.kind, effectiveAudio);
     if (normalized) sources.push(normalized);
   }
   return sources.sort((a, b) => getSourcePriorityRank(a) - getSourcePriorityRank(b));

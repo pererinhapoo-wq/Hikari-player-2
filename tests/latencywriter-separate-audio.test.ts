@@ -929,5 +929,17 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
       expect(block).toContain('audioUrl:');
     }
   });
+
+  it('13. coleta fontes corretamente quando video_url está vazio e a URL é informada exclusivamente no campo audio_url', () => {
+    const sources = collectEpisodeSources({
+      video_url: '',
+      audio_url: LW_AUDIO_URL,
+      source_kind: 'hls',
+    });
+    expect(sources.length).toBe(1);
+    expect(sources[0].resolvedUrl).toBe(LW_AUDIO_URL);
+    expect(sources[0].kind).toBe('hls');
+    expect(sources[0].audioUrl).toBeNull();
+  });
 });
 

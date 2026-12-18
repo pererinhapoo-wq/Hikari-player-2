@@ -1117,10 +1117,11 @@ function AdminPage() {
   }, [form.poster_url]);
 
   const primarySourceInfo = useMemo(() => {
-    const trimmed = form.video_url.trim();
+    const trimmed = form.video_url.trim() || form.audio_url.trim();
     if (!trimmed) return null;
+    const effectiveAudio = form.video_url.trim() ? form.audio_url : null;
     const check = validateVideoSourceUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
-    const normalized = normalizeVideoSource(trimmed, 1, form.source_kind || null);
+    const normalized = normalizeVideoSource(trimmed, 1, form.source_kind || null, effectiveAudio);
     const detectedKind = detectSourceKind(trimmed, form.source_kind || null);
     const candidateUrl = normalized?.resolvedUrl ?? parseSourceUrlWithPipes(trimmed).cleanUrl;
     const embedHostMode = classifyEmbedHost(candidateUrl);
@@ -1154,7 +1155,7 @@ function AdminPage() {
       googleVideoInspection,
       isUnconfirmed,
     };
-  }, [form.video_url, form.source_kind]);
+  }, [form.video_url, form.audio_url, form.source_kind]);
 
   const copyLink = async (id: string, url: string) => {
     try {
@@ -1989,14 +1990,14 @@ function AdminPage() {
     e.preventDefault();
     setFormError(null);
 
-    const trimmedPrimaryUrl = form.video_url.trim();
+    const trimmedPrimaryUrl = form.video_url.trim() || form.audio_url.trim();
     if (!trimmedPrimaryUrl) {
       if (!(editingId && editingHasFallbackSources)) {
-        setFormError('Informe a URL da fonte de vídeo.');
+        setFormError('Informe a URL da fonte de vídeo ou áudio.');
         return;
       }
     } else if (primarySourceInfo && !primarySourceInfo.check.valid) {
-      setFormError(primarySourceInfo.check.error ?? 'URL da fonte de vídeo inválida.');
+      setFormError(primarySourceInfo.check.error ?? 'URL da fonte inválida.');
       return;
     }
 
