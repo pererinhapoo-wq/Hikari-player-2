@@ -191,6 +191,13 @@ export function EpisodePlayer({
   const activeSource = sources[safeActiveIndex] ?? null;
   const activeSourceRef = useRef(activeSource);
   activeSourceRef.current = activeSource;
+  const runtimeSource = resolvedRuntime
+    ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)
+    : activeSource;
+  const videoReferrerPolicyProps = {
+    referrerPolicy:
+      runtimeSource?.provider === 'remote_control' ? 'no-referrer' : undefined,
+  } as Record<'referrerPolicy', 'no-referrer' | undefined>;
 
   const playbackRateRef = useRef(playbackRate);
   playbackRateRef.current = playbackRate;
@@ -2428,6 +2435,7 @@ export function EpisodePlayer({
               poster={posterError ? undefined : posterUrl}
               playsInline
               preload={resolvedRuntime.mode === 'video' ? 'auto' : 'metadata'}
+              {...videoReferrerPolicyProps}
               onLoadStart={() => setIsLoadingSource(true)}
               onLoadedData={() => syncBufferedSegments()}
               onProgress={() => syncBufferedSegments()}

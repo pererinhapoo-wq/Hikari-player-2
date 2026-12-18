@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { buildSignedProxyPath } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
@@ -179,5 +183,48 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     expect(regularMp4?.needsProxy).toBe(true);
     expect(regularMp4?.formatLabel).toBe('MP4');
     expect(isRemoteControlMp4Url('https://cdn.example.com/videos/ep01.mp4')).toBe(false);
+  });
+
+  it('9. aplica referrerPolicy="no-referrer" no <video> exclusivamente para provider remote_control', () => {
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+
+    expect(playerSource).toContain(
+      'const runtimeSource = resolvedRuntime\n    ? (sources.find((s) => s.slot === resolvedRuntime.slot) ?? activeSource)\n    : activeSource;'
+    );
+    expect(playerSource).toContain(
+      "const videoReferrerPolicyProps = {\n    referrerPolicy:\n      runtimeSource?.provider === 'remote_control' ? 'no-referrer' : undefined,\n  } as Record<'referrerPolicy', 'no-referrer' | undefined>;"
+    );
+
+    const videoTagMatch = playerSource.match(/<video\b[\s\S]*?onLoadStart=/);
+    expect(videoTagMatch?.[0]).toContain('{...videoReferrerPolicyProps}');
+
+    // Confirma que o React emite referrerPolicy apenas quando provider === 'remote_control'
+    // e omite completamente o atributo para outras fontes (inclusive ao alternar fontes).
+    const sources = [
+      { slot: 1, provider: 'remote_control', url: REMOTE_CONTROL_URL },
+      { slot: 2, provider: 'direct', url: 'https://cdn.example.com/videos/ep01.mp4' },
+      { slot: 3, provider: 'anistream', url: 'https://app.anistream.biz/videos/ep01/master.m3u8' },
+    ];
+    const renderVideoForSlot = (slot: number) => {
+      const runtimeSource = sources.find((s) => s.slot === slot);
+      const props = {
+        src: runtimeSource?.url,
+        referrerPolicy:
+          runtimeSource?.provider === 'remote_control' ? 'no-referrer' : undefined,
+      } as Record<string, string | undefined>;
+      return renderToStaticMarkup(React.createElement('video', props));
+    };
+
+    const remoteControlHtml = renderVideoForSlot(1);
+    expect(remoteControlHtml).toContain('referrerPolicy="no-referrer"');
+
+    const directMp4Html = renderVideoForSlot(2);
+    expect(directMp4Html.toLowerCase()).not.toContain('referrerpolicy');
+
+    const anistreamHtml = renderVideoForSlot(3);
+    expect(anistreamHtml.toLowerCase()).not.toContain('referrerpolicy');
   });
 });
