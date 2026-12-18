@@ -2,6 +2,8 @@ import videojs from 'video.js';
 import 'video.js/dist/video-js.css';
 import {
   AlertCircle,
+  ChevronLeft,
+  ChevronRight,
   Film,
   Maximize,
   Minimize,
@@ -185,6 +187,7 @@ export function EpisodePlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [settingsSubmenu, setSettingsSubmenu] = useState<'main' | 'quality' | 'speed'>('main');
 
   const selectableQualities = useMemo(
     () => getSelectableQualities(qualities),
@@ -687,6 +690,7 @@ export function EpisodePlayer({
       const target = e.target as HTMLElement | null;
       if (!target?.closest('[data-settings-control]')) {
         setSettingsMenuOpen(false);
+        setSettingsSubmenu('main');
       }
     };
     document.addEventListener('pointerdown', handleClickOutside);
@@ -2059,6 +2063,7 @@ export function EpisodePlayer({
 
       if (settingsMenuOpenRef.current) {
         setSettingsMenuOpen(false);
+        setSettingsSubmenu('main');
       }
 
       const container = containerRef.current;
@@ -2206,6 +2211,7 @@ export function EpisodePlayer({
       if (e.key === 'Escape' && settingsMenuOpenRef.current) {
         e.preventDefault();
         setSettingsMenuOpen(false);
+        setSettingsSubmenu('main');
         reportActivity();
         return;
       }
@@ -2290,6 +2296,7 @@ export function EpisodePlayer({
     pendingQualityRestoreRef.current = null;
     setSelectedQuality(null);
     setSettingsMenuOpen(false);
+    setSettingsSubmenu('main');
     setIframeLoaded(false);
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(index);
@@ -3116,7 +3123,13 @@ export function EpisodePlayer({
                   <div className="relative" data-settings-control>
                     <button
                       type="button"
-                      onClick={() => setSettingsMenuOpen((prev) => !prev)}
+                      onClick={() => {
+                        setSettingsMenuOpen((prev) => {
+                          const next = !prev;
+                          if (next) setSettingsSubmenu('main');
+                          return next;
+                        });
+                      }}
                       aria-label="Configurações de reprodução"
                       aria-expanded={settingsMenuOpen}
                       className={`w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg sm:rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7] cursor-pointer shrink-0 ${
@@ -3132,44 +3145,85 @@ export function EpisodePlayer({
                       <div
                         role="menu"
                         aria-label="Configurações"
-                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-2.5 shadow-2xl min-w-[140px] sm:min-w-[160px] max-h-[240px] overflow-y-auto z-40 space-y-3 text-xs"
+                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-2xl min-w-[150px] sm:min-w-[170px] z-40 space-y-0.5 text-xs"
                       >
-                        {showQualitySelector && (
-                          <div className="space-y-1">
-                            <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider px-1">
-                              Qualidade
-                            </div>
-                            <div className="space-y-0.5">
-                              {selectableQualities.map((entry) => {
-                                const isSelected = selectedQuality === entry.quality;
-                                return (
-                                  <button
-                                    key={entry.quality}
-                                    type="button"
-                                    role="menuitem"
-                                    onClick={() => selectQuality(entry.quality)}
-                                    className={`w-full text-left px-2 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
-                                      isSelected
-                                        ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
-                                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                                    }`}
-                                  >
-                                    <span>{entry.label}</span>
-                                    {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                                  </button>
-                                );
-                              })}
-                            </div>
+                        {settingsSubmenu === 'main' && (
+                          <div className="space-y-0.5">
+                            {showQualitySelector && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => setSettingsSubmenu('quality')}
+                                className="w-full text-left px-2.5 py-2 rounded-lg text-slate-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer flex items-center justify-between group"
+                              >
+                                <span className="font-medium">Qualidade</span>
+                                <div className="flex items-center gap-1.5 text-slate-400 group-hover:text-white font-mono text-[11px]">
+                                  <span>{selectedQualityEntry?.label ?? ''}</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </div>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => setSettingsSubmenu('speed')}
+                              className="w-full text-left px-2.5 py-2 rounded-lg text-slate-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer flex items-center justify-between group"
+                            >
+                              <span className="font-medium">Velocidade</span>
+                              <div className="flex items-center gap-1.5 text-slate-400 group-hover:text-white font-mono text-[11px]">
+                                <span>{playbackRate}x</span>
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </div>
+                            </button>
                           </div>
                         )}
 
-                        {showQualitySelector && <div className="border-t border-white/10 my-1" />}
-
-                        <div className="space-y-1">
-                          <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider px-1">
-                            Velocidade
-                          </div>
+                        {settingsSubmenu === 'quality' && (
                           <div className="space-y-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setSettingsSubmenu('main')}
+                              className="w-full text-left px-2 py-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1.5"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Qualidade</span>
+                            </button>
+                            {selectableQualities.map((entry) => {
+                              const isSelected = selectedQuality === entry.quality;
+                              return (
+                                <button
+                                  key={entry.quality}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    selectQuality(entry.quality);
+                                    setSettingsSubmenu('main');
+                                  }}
+                                  className={`w-full text-left px-2.5 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                    isSelected
+                                      ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{entry.label}</span>
+                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {settingsSubmenu === 'speed' && (
+                          <div className="space-y-0.5 max-h-[220px] overflow-y-auto">
+                            <button
+                              type="button"
+                              onClick={() => setSettingsSubmenu('main')}
+                              className="w-full text-left px-2 py-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1.5 sticky top-0 bg-[#11151E] z-10"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Velocidade</span>
+                            </button>
                             {SPEED_OPTIONS.map((rate) => {
                               const isSelected = playbackRate === rate;
                               return (
@@ -3177,8 +3231,11 @@ export function EpisodePlayer({
                                   key={rate}
                                   type="button"
                                   role="menuitem"
-                                  onClick={() => changePlaybackRate(rate)}
-                                  className={`w-full text-left px-2 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                  onClick={() => {
+                                    changePlaybackRate(rate);
+                                    setSettingsSubmenu('main');
+                                  }}
+                                  className={`w-full text-left px-2.5 py-1.5 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
                                     isSelected
                                       ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
                                       : 'text-slate-300 hover:bg-white/10 hover:text-white'
@@ -3190,7 +3247,7 @@ export function EpisodePlayer({
                               );
                             })}
                           </div>
-                        </div>
+                        )}
                       </div>
                     )}
                   </div>
