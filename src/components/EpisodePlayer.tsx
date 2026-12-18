@@ -3145,7 +3145,11 @@ export function EpisodePlayer({
                       <div
                         role="menu"
                         aria-label="Configurações"
-                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-2xl min-w-[150px] sm:min-w-[170px] max-h-[220px] sm:max-h-[250px] overflow-y-auto z-40 space-y-0.5 text-xs"
+                        className={`absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl shadow-2xl overflow-y-auto z-40 ${
+                          settingsSubmenu === 'speed'
+                            ? 'p-1 min-w-[98px] sm:min-w-[108px] max-h-[120px] sm:max-h-[188px] space-y-0 text-[11px] leading-tight'
+                            : 'p-1.5 min-w-[150px] sm:min-w-[170px] max-h-[220px] sm:max-h-[250px] space-y-0.5 text-xs'
+                        }`}
                       >
                         {settingsSubmenu === 'main' && (
                           <div className="space-y-0.5">
@@ -3215,13 +3219,13 @@ export function EpisodePlayer({
                         )}
 
                         {settingsSubmenu === 'speed' && (
-                          <div className="space-y-0.5">
+                          <div className="space-y-px">
                             <button
                               type="button"
                               onClick={() => setSettingsSubmenu('main')}
-                              className="w-full text-left px-2 py-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1 sticky top-0 bg-[#11151E] z-10"
+                              className="w-full text-left px-1.5 py-0.5 rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1 text-[10px] leading-none font-medium border-b border-white/10 mb-0.5 pb-1 sticky top-0 bg-[#11151E] z-10 whitespace-nowrap"
                             >
-                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <ChevronLeft className="w-3 h-3 shrink-0" />
                               <span>Velocidade</span>
                             </button>
                             {SPEED_OPTIONS.map((rate) => {
@@ -3235,14 +3239,14 @@ export function EpisodePlayer({
                                     changePlaybackRate(rate);
                                     setSettingsSubmenu('main');
                                   }}
-                                  className={`w-full text-left px-2.5 py-1 rounded-md font-mono tabular-nums transition-colors cursor-pointer flex items-center justify-between ${
+                                  className={`w-full text-left px-2 py-0.5 rounded-md font-mono tabular-nums text-[11px] leading-[14px] transition-colors cursor-pointer flex items-center justify-between ${
                                     isSelected
                                       ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
                                       : 'text-slate-300 hover:bg-white/10 hover:text-white'
                                   }`}
                                 >
                                   <span>{rate}x</span>
-                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0" />}
                                 </button>
                               );
                             })}
