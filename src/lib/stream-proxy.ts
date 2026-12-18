@@ -1815,6 +1815,29 @@ export async function handleProxyStreamRequest(
     }
 
     if (!upstream.ok && upstream.status !== 206) {
+      if (isRemoteControlTarget) {
+        console.info('[Hikari Player Proxy MP4][remote_control]', {
+          phase: 'stream_end',
+          streamId: remoteControlAbortBridgeRef.streamId,
+          outcome: 'upstream_http_error',
+          range: rcRequestedRange,
+          status: upstream.status,
+          contentRange: sanitizeContentRangeHeaderForLog(upstream.headers.get('content-range')),
+          contentLength: (() => {
+            const rawCl = upstream.headers.get('content-length');
+            return rawCl && /^\d+$/.test(rawCl.trim()) ? Number(rawCl.trim()) : null;
+          })(),
+          headersTtfbMs: rcHeadersTtfbMs,
+          firstByteMs: null,
+          bytesSent: 0,
+          durationMs: rcHeadersTtfbMs,
+          activeAfter: Math.max(
+            0,
+            activeRemoteControlProxyStreams.size -
+              (remoteControlAbortBridgeRef.streamId !== null ? 1 : 0)
+          ),
+        });
+      }
       if (upstream.status === 403) {
         const bodyText = await readResponseTextUpToLimit(upstream, 65_536);
         if (isWafBlockedBody(bodyText)) {
@@ -1943,6 +1966,16 @@ export async function handleProxyStreamRequest(
       headers: outHeaders,
     });
   } catch (err) {
+    if (remoteControlAbortBridgeRef.streamId !== null) {
+      console.info('[Hikari Player Proxy MP4][remote_control]', {
+        phase: 'stream_end',
+        streamId: remoteControlAbortBridgeRef.streamId,
+        outcome: remoteControlAbortBridgeRef.current?.controller.signal.aborted
+          ? 'client_abort'
+          : 'upstream_error',
+        activeAfter: Math.max(0, activeRemoteControlProxyStreams.size - 1),
+      });
+    }
     const message =
       err instanceof Error ? err.message : 'Falha ao processar stream via proxy.';
     return buildProxyErrorResponse(message, 502);

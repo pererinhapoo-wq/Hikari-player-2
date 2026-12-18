@@ -2,8 +2,11 @@ import videojs from 'video.js';
 import 'video.js/dist/video-js.css';
 import {
   AlertCircle,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Copy,
   Film,
   Maximize,
   Minimize,
@@ -13,6 +16,7 @@ import {
   RotateCw,
   Settings,
   SkipForward,
+  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -54,6 +58,15 @@ import {
   type PlaybackDiagnosticEvent,
   type VideoMediaLifecycleEvent,
 } from '@/lib/playback-diagnostics';
+import {
+  REMOTE_CONTROL_DIAG_MAX_DURATION_MS,
+  REMOTE_CONTROL_DIAG_SAMPLE_INTERVAL_MS,
+  createRemoteControlDiagCollector,
+  detectRemoteControlDeliveryPath,
+  formatRemoteControlDiagnosticReport,
+  type RemoteControlDeliveryPath,
+  type RemoteControlDiagSnapshot,
+} from '@/lib/remote-control-diagnostics';
 import { isOpeningSkipVisible } from '@/lib/opening-skip';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import type { PlayableSource } from '@/lib/types';
@@ -140,6 +153,14 @@ export function EpisodePlayer({
     stallCountAfterSeek: number;
   } | null>(null);
   const remoteControlSeekSeqRef = useRef(0);
+  const rcDiagCollectorRef = useRef(
+    createRemoteControlDiagCollector({ deliveryMode: 'unknown' })
+  );
+  const [rcDiagOpen, setRcDiagOpen] = useState(false);
+  const [rcDiagSnapshot, setRcDiagSnapshot] = useState<RemoteControlDiagSnapshot>(() =>
+    rcDiagCollectorRef.current.getSnapshot()
+  );
+  const [rcDiagCopyStatus, setRcDiagCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
   const bcdnFragLoadedCountRef = useRef(0);
   const activeMasterBlobUrlRef = useRef<string | null>(null);
   const diagnosticsCollectorRef = useRef<ReturnType<typeof createPlaybackDiagnosticsCollector> | null>(
@@ -523,6 +544,8 @@ export function EpisodePlayer({
           : {}),
       });
 
+      rcDiagCollectorRef.current.recordEvent(mediaEvent, v);
+
       emitDiagnostic({
         type: 'video_lifecycle',
         slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
@@ -539,6 +562,116 @@ export function EpisodePlayer({
     },
     [emitDiagnostic, resolvedRuntime, runtimeSource]
   );
+
+  const isRemoteControlVideoActive =
+    resolvedRuntime?.mode === 'video' && runtimeSource?.provider === 'remote_control';
+
+  const remoteControlDeliveryPath: RemoteControlDeliveryPath = useMemo(() => {
+    if (!isRemoteControlVideoActive || !resolvedRuntime) return 'unknown';
+    return detectRemoteControlDeliveryPath({
+      runtimeStrategy: resolvedRuntime.strategy,
+      runtimeUrl: resolvedRuntime.url,
+      pageOrigin: typeof window !== 'undefined' ? window.location.origin : null,
+    });
+  }, [isRemoteControlVideoActive, resolvedRuntime]);
+
+  useEffect(() => {
+    rcDiagCollectorRef.current.setDeliveryMode(remoteControlDeliveryPath);
+    if (!isRemoteControlVideoActive) {
+      if (rcDiagCollectorRef.current.isCollecting()) {
+        rcDiagCollectorRef.current.stop('source_changed');
+        setRcDiagSnapshot(rcDiagCollectorRef.current.getSnapshot());
+      }
+      return;
+    }
+    setRcDiagSnapshot(rcDiagCollectorRef.current.getSnapshot());
+  }, [isRemoteControlVideoActive, remoteControlDeliveryPath]);
+
+  useEffect(() => {
+    if (!isRemoteControlVideoActive) return;
+    if (!rcDiagSnapshot.isCollecting) return;
+
+    const timer = window.setInterval(() => {
+      const collector = rcDiagCollectorRef.current;
+      if (collector.checkTimeLimit()) {
+        setRcDiagSnapshot(collector.getSnapshot());
+        return;
+      }
+      const v = videoRef.current;
+      if (v && !v.paused && !v.ended) {
+        collector.recordSample(v, { onlyWhenPlaying: true });
+      }
+      setRcDiagSnapshot(collector.getSnapshot());
+    }, REMOTE_CONTROL_DIAG_SAMPLE_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isRemoteControlVideoActive, rcDiagSnapshot.isCollecting]);
+
+  useEffect(() => {
+    return () => {
+      if (rcDiagCollectorRef.current.isCollecting()) {
+        rcDiagCollectorRef.current.stop('unmount');
+      }
+    };
+  }, []);
+
+  const handleStartRcDiag = useCallback(() => {
+    const collector = rcDiagCollectorRef.current;
+    collector.start(remoteControlDeliveryPath);
+    const v = videoRef.current;
+    if (v && !v.paused && !v.ended) {
+      collector.recordSample(v, { onlyWhenPlaying: true });
+    }
+    setRcDiagCopyStatus('idle');
+    setRcDiagSnapshot(collector.getSnapshot());
+  }, [remoteControlDeliveryPath]);
+
+  const handleStopRcDiag = useCallback(() => {
+    const collector = rcDiagCollectorRef.current;
+    collector.stop('manual');
+    setRcDiagSnapshot(collector.getSnapshot());
+  }, []);
+
+  const handleClearRcDiag = useCallback(() => {
+    const collector = rcDiagCollectorRef.current;
+    collector.clear();
+    collector.setDeliveryMode(remoteControlDeliveryPath);
+    setRcDiagCopyStatus('idle');
+    setRcDiagSnapshot(collector.getSnapshot());
+  }, [remoteControlDeliveryPath]);
+
+  const handleCopyRcDiagReport = useCallback(async () => {
+    const snap = rcDiagCollectorRef.current.getSnapshot();
+    setRcDiagSnapshot(snap);
+    const reportText = formatRemoteControlDiagnosticReport(snap);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(reportText);
+      } else if (typeof document !== 'undefined') {
+        const textarea = document.createElement('textarea');
+        textarea.value = reportText;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (!ok) {
+          throw new Error('copy_failed');
+        }
+      } else {
+        throw new Error('clipboard_unavailable');
+      }
+      setRcDiagCopyStatus('copied');
+      window.setTimeout(() => setRcDiagCopyStatus('idle'), 2500);
+    } catch {
+      setRcDiagCopyStatus('error');
+      window.setTimeout(() => setRcDiagCopyStatus('idle'), 3000);
+    }
+  }, []);
 
   const syncBufferedSegments = useCallback((videoEl?: HTMLVideoElement | null) => {
     const v = videoEl ?? videoRef.current;
@@ -1936,6 +2069,7 @@ export function EpisodePlayer({
             getForwardBufferSeconds(video.buffered, video.currentTime).toFixed(2)
           ),
         });
+        rcDiagCollectorRef.current.recordSeekStart(fromTimeSec, clamped, video);
       }
       segmentTelemetryRef.current?.onSeek();
 
@@ -2844,30 +2978,32 @@ export function EpisodePlayer({
                 syncBufferedSegments(e.currentTarget);
                 if (
                   resolvedRuntime.mode === 'video' &&
-                  runtimeSource?.provider === 'remote_control' &&
-                  remoteControlSeekTrackerRef.current
+                  runtimeSource?.provider === 'remote_control'
                 ) {
-                  const v = e.currentTarget;
-                  const tracker = remoteControlSeekTrackerRef.current;
-                  const nowPerf = performance.now();
-                  const isFirstProgress = tracker.firstProgressAtMs === null;
-                  if (isFirstProgress) {
-                    tracker.firstProgressAtMs = nowPerf;
-                  }
-                  if (isFirstProgress || nowPerf - tracker.startedAtMs <= 30_000) {
-                    console.info('[Hikari Player MP4 Diagnostic]', {
-                      provider: 'remote_control',
-                      deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
-                      event: 'progress',
-                      seekId: tracker.seekId,
-                      seekElapsedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
-                      readyState: v.readyState,
-                      networkState: v.networkState,
-                      currentTimeSec: Number(v.currentTime.toFixed(2)),
-                      forwardBufferSec: Number(
-                        getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
-                      ),
-                    });
+                  rcDiagCollectorRef.current.recordEvent('progress', e.currentTarget);
+                  if (remoteControlSeekTrackerRef.current) {
+                    const v = e.currentTarget;
+                    const tracker = remoteControlSeekTrackerRef.current;
+                    const nowPerf = performance.now();
+                    const isFirstProgress = tracker.firstProgressAtMs === null;
+                    if (isFirstProgress) {
+                      tracker.firstProgressAtMs = nowPerf;
+                    }
+                    if (isFirstProgress || nowPerf - tracker.startedAtMs <= 30_000) {
+                      console.info('[Hikari Player MP4 Diagnostic]', {
+                        provider: 'remote_control',
+                        deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+                        event: 'progress',
+                        seekId: tracker.seekId,
+                        seekElapsedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
+                        readyState: v.readyState,
+                        networkState: v.networkState,
+                        currentTimeSec: Number(v.currentTime.toFixed(2)),
+                        forwardBufferSec: Number(
+                          getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                        ),
+                      });
+                    }
                   }
                 }
               }}
@@ -2890,9 +3026,15 @@ export function EpisodePlayer({
                   });
                 }
               }}
-              onPlay={() => {
+              onPlay={(e) => {
                 setIsPlaying(true);
                 setIsLoadingSource(false);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control'
+                ) {
+                  rcDiagCollectorRef.current.recordEvent('play', e.currentTarget);
+                }
                 if (
                   hasCompletedRunRef.current &&
                   videoRef.current &&
@@ -2969,13 +3111,25 @@ export function EpisodePlayer({
                   });
                 }
               }}
-              onPause={() => {
+              onPause={(e) => {
                 setIsPlaying(false);
                 setControlsVisible(true);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control'
+                ) {
+                  rcDiagCollectorRef.current.recordEvent('pause', e.currentTarget);
+                }
               }}
-              onEnded={() => {
+              onEnded={(e) => {
                 setIsPlaying(false);
                 setControlsVisible(true);
+                if (
+                  resolvedRuntime.mode === 'video' &&
+                  runtimeSource?.provider === 'remote_control'
+                ) {
+                  rcDiagCollectorRef.current.recordEvent('ended', e.currentTarget);
+                }
                 if (!hasCompletedRunRef.current) {
                   hasCompletedRunRef.current = true;
                   emitDiagnostic({
@@ -3067,6 +3221,7 @@ export function EpisodePlayer({
                   runtimeSource?.provider === 'remote_control'
                 ) {
                   const v = e.currentTarget;
+                  rcDiagCollectorRef.current.recordEvent('seeking', v);
                   const nowPerf = performance.now();
                   if (
                     !remoteControlSeekTrackerRef.current ||
@@ -3100,25 +3255,27 @@ export function EpisodePlayer({
                 syncBufferedSegments(v);
                 if (
                   resolvedRuntime.mode === 'video' &&
-                  runtimeSource?.provider === 'remote_control' &&
-                  remoteControlSeekTrackerRef.current
+                  runtimeSource?.provider === 'remote_control'
                 ) {
-                  const tracker = remoteControlSeekTrackerRef.current;
-                  const nowPerf = performance.now();
-                  tracker.seekedAtMs = nowPerf;
-                  console.info('[Hikari Player MP4 Diagnostic]', {
-                    provider: 'remote_control',
-                    deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
-                    event: 'seeked',
-                    seekId: tracker.seekId,
-                    seekToSeekedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
-                    currentTimeSec: Number(v.currentTime.toFixed(2)),
-                    readyState: v.readyState,
-                    networkState: v.networkState,
-                    forwardBufferSec: Number(
-                      getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
-                    ),
-                  });
+                  rcDiagCollectorRef.current.recordEvent('seeked', v);
+                  if (remoteControlSeekTrackerRef.current) {
+                    const tracker = remoteControlSeekTrackerRef.current;
+                    const nowPerf = performance.now();
+                    tracker.seekedAtMs = nowPerf;
+                    console.info('[Hikari Player MP4 Diagnostic]', {
+                      provider: 'remote_control',
+                      deliveryMode: resolvedRuntime.strategy === 'proxy' ? 'proxy' : 'direct',
+                      event: 'seeked',
+                      seekId: tracker.seekId,
+                      seekToSeekedMs: Math.max(0, Math.round(nowPerf - tracker.startedAtMs)),
+                      currentTimeSec: Number(v.currentTime.toFixed(2)),
+                      readyState: v.readyState,
+                      networkState: v.networkState,
+                      forwardBufferSec: Number(
+                        getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
+                      ),
+                    });
+                  }
                 }
               }}
               onStalled={(e) => {
@@ -3698,6 +3855,123 @@ export function EpisodePlayer({
         <p className="text-xs text-amber-300/90" role="status">
           {statusNotice}
         </p>
+      )}
+
+      {/* Discrete in-memory diagnostic section exclusively for remote_control.php */}
+      {isRemoteControlVideoActive && (
+        <div className="mt-2 rounded-lg border border-white/10 bg-[#0B0E14]/70 text-slate-300">
+          <button
+            type="button"
+            onClick={() => setRcDiagOpen((prev) => !prev)}
+            className="w-full flex items-center justify-between px-3 py-1.5 text-[11px] text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <span>Diagnóstico da fonte</span>
+              {rcDiagSnapshot.isCollecting && (
+                <span className="inline-flex items-center gap-1 text-[#c084fc]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#a855f7] animate-pulse" />
+                  Coletando
+                </span>
+              )}
+            </span>
+            {rcDiagOpen ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {rcDiagOpen && (
+            <div className="px-3 pb-3 pt-1 border-t border-white/10 space-y-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+                <span>
+                  Fonte: <strong className="text-slate-200 font-mono">remote_control.php</strong>
+                </span>
+                <span>
+                  Caminho:{' '}
+                  <strong className="text-slate-200 font-mono">{remoteControlDeliveryPath}</strong>
+                </span>
+                <span>
+                  Tempo:{' '}
+                  <strong className="text-slate-200 font-mono tabular-nums">
+                    {formatTime(rcDiagSnapshot.elapsedMs / 1000)} /{' '}
+                    {formatTime(REMOTE_CONTROL_DIAG_MAX_DURATION_MS / 1000)}
+                  </strong>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-slate-400 font-mono tabular-nums">
+                <div>
+                  Eventos: <span className="text-slate-200">{rcDiagSnapshot.events.length}</span>
+                </div>
+                <div>
+                  Amostras: <span className="text-slate-200">{rcDiagSnapshot.samples.length}</span>
+                </div>
+                <div>
+                  Seeks: <span className="text-slate-200">{rcDiagSnapshot.seeks.length}</span>
+                </div>
+                <div>
+                  Erros: <span className="text-slate-200">{rcDiagSnapshot.errors.length}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleStartRcDiag}
+                  disabled={rcDiagSnapshot.isCollecting}
+                  className="px-2.5 py-1 rounded-md bg-[#a855f7] hover:bg-[#9333ea] disabled:opacity-40 disabled:cursor-not-allowed text-white font-medium transition-colors cursor-pointer"
+                >
+                  Iniciar coleta
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStopRcDiag}
+                  disabled={!rcDiagSnapshot.isCollecting}
+                  className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 transition-colors cursor-pointer"
+                >
+                  Parar coleta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyRcDiagReport()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/15 text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  {rcDiagCopyStatus === 'copied'
+                    ? 'Copiado!'
+                    : rcDiagCopyStatus === 'error'
+                      ? 'Erro ao copiar'
+                      : 'Copiar relatório'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearRcDiag}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Limpar
+                </button>
+              </div>
+
+              {rcDiagSnapshot.serverCorrelationLogTag && (
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  Para métricas de servidor (streamId, Range, TTFB, bytesSent, outcome, activeAfter),
+                  correlacione o horário UTC do relatório com os logs{' '}
+                  <span className="font-mono text-slate-300">
+                    {rcDiagSnapshot.serverCorrelationLogTag}
+                  </span>
+                  .
+                </p>
+              )}
+
+              <p className="text-[10px] text-slate-500">
+                Coleta local em memória (máx. 10 min). Nenhuma URL, token ou cabeçalho é incluído ou
+                enviado externamente.
+              </p>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

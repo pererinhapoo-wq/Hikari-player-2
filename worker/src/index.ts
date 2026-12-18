@@ -2596,6 +2596,13 @@ export async function handleWorkerProxyRequest(
       remoteControlAbortBridgeRef.current = bridge;
       remoteControlAbortBridgeRef.streamId = streamId;
       activeWorkerRemoteControlStreams.add(streamId);
+      console.info('[Hikari Worker Proxy MP4][remote_control]', {
+        phase: 'request_start',
+        streamId,
+        method: request.method,
+        range: rcRequestedRange,
+        activeCount: activeWorkerRemoteControlStreams.size,
+      });
     }
 
     const {
@@ -2633,6 +2640,14 @@ export async function handleWorkerProxyRequest(
       if (remoteControlAbortBridgeRef.streamId !== null) {
         activeWorkerRemoteControlStreams.delete(remoteControlAbortBridgeRef.streamId);
       }
+      console.info('[Hikari Worker Proxy MP4][remote_control]', {
+        phase: 'canceled_before_stream',
+        streamId: remoteControlAbortBridgeRef.streamId,
+        range: rcRequestedRange,
+        status: upstream.status,
+        headersTtfbMs: rcHeadersTtfbMs,
+        activeAfter: activeWorkerRemoteControlStreams.size,
+      });
       return new Response('Requisição MP4 remote_control cancelada pelo cliente.', {
         status: 499,
         headers: {
@@ -2644,6 +2659,27 @@ export async function handleWorkerProxyRequest(
     }
 
     if (!upstream.ok && upstream.status !== 206) {
+      if (targetIsRemoteControl) {
+        const rawCl = upstream.headers.get('content-length');
+        console.info('[Hikari Worker Proxy MP4][remote_control]', {
+          phase: 'stream_end',
+          streamId: remoteControlAbortBridgeRef.streamId,
+          outcome: 'upstream_http_error',
+          range: rcRequestedRange,
+          status: upstream.status,
+          contentRange: sanitizeWorkerContentRangeForLog(upstream.headers.get('content-range')),
+          contentLength: rawCl && /^\d+$/.test(rawCl.trim()) ? Number(rawCl.trim()) : null,
+          headersTtfbMs: rcHeadersTtfbMs,
+          firstByteMs: null,
+          bytesSent: 0,
+          durationMs: rcHeadersTtfbMs,
+          activeAfter: Math.max(
+            0,
+            activeWorkerRemoteControlStreams.size -
+              (remoteControlAbortBridgeRef.streamId !== null ? 1 : 0)
+          ),
+        });
+      }
       if (upstream.status === 403) {
         const bodyText = await readWorkerResponseTextUpToLimit(upstream, 65_536);
         if (isWafBlockedBody(bodyText)) {
@@ -3037,6 +3073,16 @@ export async function handleWorkerProxyRequest(
       binaryExpirable || targetIsRemoteControl
     );
   } catch (err) {
+    if (remoteControlAbortBridgeRef.streamId !== null) {
+      console.info('[Hikari Worker Proxy MP4][remote_control]', {
+        phase: 'stream_end',
+        streamId: remoteControlAbortBridgeRef.streamId,
+        outcome: remoteControlAbortBridgeRef.current?.controller.signal.aborted
+          ? 'client_abort'
+          : 'upstream_error',
+        activeAfter: Math.max(0, activeWorkerRemoteControlStreams.size - 1),
+      });
+    }
     const message =
       err instanceof Error ? err.message : 'Falha ao processar stream via Worker.';
     return new Response(message, {
