@@ -11,8 +11,9 @@ export interface BufferedSegmentPercent {
   widthPct: number;
 }
 
-const SEGMENT_MERGE_GAP_SECONDS = 0.05;
+const SEGMENT_MERGE_GAP_SECONDS = 0.35;
 const EQUALITY_EPSILON_SECONDS = 0.05;
+const PCT_EQUALITY_EPSILON = 0.05;
 
 export function extractBufferedSegments(
   buffered: TimeRangesLike | null | undefined,
@@ -56,12 +57,16 @@ export function extractBufferedSegments(
     }
   }
 
-  return merged.map(({ start, end }) => ({
-    startSeconds: start,
-    endSeconds: end,
-    leftPct: Math.min(100, Math.max(0, (start / duration) * 100)),
-    widthPct: Math.min(100, Math.max(0, ((end - start) / duration) * 100)),
-  }));
+  return merged.map(({ start, end }) => {
+    const leftPct = Math.min(100, Math.max(0, (start / duration) * 100));
+    const widthPct = Math.min(100 - leftPct, Math.max(0, ((end - start) / duration) * 100));
+    return {
+      startSeconds: start,
+      endSeconds: end,
+      leftPct,
+      widthPct,
+    };
+  });
 }
 
 export function areBufferedSegmentsEqual(
@@ -72,7 +77,9 @@ export function areBufferedSegmentsEqual(
   for (let i = 0; i < a.length; i++) {
     if (
       Math.abs(a[i].startSeconds - b[i].startSeconds) > EQUALITY_EPSILON_SECONDS ||
-      Math.abs(a[i].endSeconds - b[i].endSeconds) > EQUALITY_EPSILON_SECONDS
+      Math.abs(a[i].endSeconds - b[i].endSeconds) > EQUALITY_EPSILON_SECONDS ||
+      Math.abs(a[i].leftPct - b[i].leftPct) > PCT_EQUALITY_EPSILON ||
+      Math.abs(a[i].widthPct - b[i].widthPct) > PCT_EQUALITY_EPSILON
     ) {
       return false;
     }
