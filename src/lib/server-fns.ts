@@ -357,7 +357,9 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         ? Boolean(hasCustomProxyHeaders)
         : src.provider === 'anistream'
           ? Boolean(hasCustomProxyHeaders)
-          : forceProxyBySlot[src.slot] !== false && src.needsProxy);
+          : src.provider === 'remote_control'
+            ? Boolean(hasCustomProxyHeaders)
+            : forceProxyBySlot[src.slot] !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'
         ? buildIframePlayUrl(src.resolvedUrl)

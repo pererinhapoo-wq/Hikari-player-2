@@ -20,6 +20,7 @@ import {
   isLatencywriterUplinkHost,
   isLatencywriterUplinkUrl,
   isMaximaimgHost,
+  isRemoteControlMp4Url,
   isR2StorageHost,
   isR2StorageUrl,
   validateHttpUrl,
@@ -593,6 +594,9 @@ function buildBinaryResponseHeaders(
   const isLatencywriterTarget =
     isLatencywriterProxyUrl(sourceTargetUrl) ||
     Boolean(targetUrl && isLatencywriterUplinkHost(targetUrl.hostname));
+  const isRemoteControlMp4Target =
+    Boolean(sourceTargetUrl && isRemoteControlMp4Url(sourceTargetUrl)) ||
+    Boolean(targetUrl && isRemoteControlMp4Url(targetUrl));
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
@@ -605,7 +609,7 @@ function buildBinaryResponseHeaders(
   let cacheControl: string;
   let cdnCacheControl: string;
 
-  if (isGoogleVideoTarget || isAniStreamTarget || isLatencywriterTarget) {
+  if (isGoogleVideoTarget || isAniStreamTarget || isLatencywriterTarget || isRemoteControlMp4Target) {
     cacheControl = 'no-store';
     cdnCacheControl = 'no-store';
   } else if (isExpirable) {

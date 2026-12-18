@@ -459,6 +459,25 @@ export function isGoogleVideoPlaybackUrl(rawUrl: string): boolean {
   return isGoogleVideoUrl(rawUrl);
 }
 
+export function isRemoteControlMp4Url(rawUrl: string | URL): boolean {
+  try {
+    const parsed =
+      typeof rawUrl === 'string'
+        ? new URL(parseSourceUrlWithPipes(rawUrl).cleanUrl)
+        : rawUrl;
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'http:' && protocol !== 'https:') return false;
+    if (!parsed.pathname.toLowerCase().endsWith('/remote_control.php')) {
+      return false;
+    }
+    const fileParam = parsed.searchParams.get('file')?.trim().toLowerCase() ?? '';
+    if (!fileParam) return false;
+    return fileParam.includes('.mp4') || fileParam.includes('.m4v');
+  } catch {
+    return false;
+  }
+}
+
 export function hasExpirableHlsTokens(rawUrl: string): boolean {
   try {
     const parsedInput = parseSourceUrlWithPipes(rawUrl);
@@ -629,6 +648,7 @@ export function detectSourceKind(
     const path = parsed.pathname.toLowerCase();
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
+    if (isRemoteControlMp4Url(parsed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
     if (
       isLatencywriterUplinkHost(host) &&
@@ -878,6 +898,15 @@ export function normalizeVideoSource(
       provider = 'hls';
       formatLabel = 'Stream · HLS';
       needsProxy = true;
+    } else if (isRemoteControlMp4Url(parsed) && kind !== 'iframe') {
+      const hasCustomPipeHeaders = Boolean(
+        parsedInput.customReferer || parsedInput.customOrigin || parsedInput.customUserAgent
+      );
+      provider = 'remote_control';
+      formatLabel = 'MP4 · Direto';
+      kind = normalizedExplicit ?? 'mp4';
+      needsProxy = hasCustomPipeHeaders;
+      requiresServerResolve = false;
     } else if (kind === 'mp4' || kind === 'webm') {
       provider = 'direct';
       formatLabel = kind.toUpperCase();

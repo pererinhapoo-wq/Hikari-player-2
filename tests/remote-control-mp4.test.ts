@@ -1,0 +1,183 @@
+import { describe, expect, it, vi } from 'vitest';
+import { buildSignedProxyPath } from '@/lib/proxy-signing';
+import { buildPublicEpisodeResult } from '@/lib/server-fns';
+import { isAllowedProxyMediaUrl } from '@/lib/ssrf';
+import { handleProxyStreamRequest } from '@/lib/stream-proxy';
+import type { PlayerEpisode } from '@/lib/types';
+import {
+  detectSourceKind,
+  isRemoteControlMp4Url,
+  normalizeVideoSource,
+} from '@/lib/video-sources';
+
+const REMOTE_CONTROL_URL =
+  'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2Fanime%2Fep01.mp4&cv3=ghi789&cv4=jkl012';
+
+const REMOTE_CONTROL_ENCODED_DOT_URL =
+  'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2Fanime%2Fep01%2Emp4&cv3=ghi789&cv4=jkl012';
+
+function makeBaseEpisode(overrides: Partial<PlayerEpisode> = {}): PlayerEpisode {
+  return {
+    id: 'ep_remote_01',
+    anime_name: 'Anime Teste',
+    episode_number: '01',
+    opening_start_seconds: null,
+    opening_end_seconds: null,
+    title: 'Episódio 01',
+    poster_url: 'https://images.example.test/poster.jpg',
+    video_url: REMOTE_CONTROL_URL,
+    video_url_2: null,
+    video_url_3: null,
+    video_url_4: null,
+    video_url_5: null,
+    source_kind: null,
+    source_kind_2: null,
+    source_kind_3: null,
+    source_kind_4: null,
+    source_kind_5: null,
+    force_proxy: true,
+    force_proxy_2: null,
+    force_proxy_3: null,
+    force_proxy_4: null,
+    force_proxy_5: null,
+    is_mirror: false,
+    is_mirror_2: false,
+    is_mirror_3: false,
+    is_mirror_4: false,
+    is_mirror_5: false,
+    source_referer: null,
+    source_referer_2: null,
+    source_referer_3: null,
+    source_referer_4: null,
+    source_referer_5: null,
+    created_at: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('Compatibilidade MP4 remote_control.php', () => {
+  it('1 e 7. reconhece remote_control.php como fonte MP4 progressiva (nunca HLS ou iframe)', () => {
+    expect(isRemoteControlMp4Url(REMOTE_CONTROL_URL)).toBe(true);
+    expect(isRemoteControlMp4Url(REMOTE_CONTROL_ENCODED_DOT_URL)).toBe(true);
+    expect(detectSourceKind(REMOTE_CONTROL_URL)).toBe('mp4');
+    expect(detectSourceKind(REMOTE_CONTROL_ENCODED_DOT_URL)).toBe('mp4');
+
+    const normalized = normalizeVideoSource(REMOTE_CONTROL_URL, 1);
+    expect(normalized).not.toBeNull();
+    expect(normalized?.kind).toBe('mp4');
+    expect(normalized?.provider).toBe('remote_control');
+    expect(normalized?.needsProxy).toBe(false);
+    expect(normalized?.requiresServerResolve).toBe(false);
+    expect(normalized?.formatLabel).toBe('MP4 · Direto');
+  });
+
+  it('2. preserva integralmente time, cv, lr, cv2, file, cv3 e cv4 sem reconstruir a URL', () => {
+    const normalized = normalizeVideoSource(REMOTE_CONTROL_URL, 1);
+    expect(normalized?.rawUrl).toBe(REMOTE_CONTROL_URL);
+    expect(normalized?.resolvedUrl).toBe(REMOTE_CONTROL_URL);
+
+    const parsed = new URL(normalized!.resolvedUrl);
+    expect(parsed.searchParams.get('time')).toBe('1766000000');
+    expect(parsed.searchParams.get('cv')).toBe('abc123');
+    expect(parsed.searchParams.get('lr')).toBe('0');
+    expect(parsed.searchParams.get('cv2')).toBe('def456');
+    expect(parsed.searchParams.get('file')).toBe('/videos/anime/ep01.mp4');
+    expect(parsed.searchParams.get('cv3')).toBe('ghi789');
+    expect(parsed.searchParams.get('cv4')).toBe('jkl012');
+
+    // Sem headers customizados, buildPublicEpisodeResult mantém reprodução direta mesmo com force_proxy=true
+    const directRes = buildPublicEpisodeResult(makeBaseEpisode());
+    expect(directRes.status).toBe('ok');
+    if (directRes.status !== 'ok') return;
+    expect(directRes.episode.sources[0].kind).toBe('mp4');
+    expect(directRes.episode.sources[0].needsProxy).toBe(false);
+    expect(directRes.episode.sources[0].playUrl).toBe(REMOTE_CONTROL_URL);
+
+    // Com source_referer customizado, usa proxy assinado preservando o destino integral
+    const proxiedRes = buildPublicEpisodeResult(
+      makeBaseEpisode({ source_referer: 'https://player-origin.example.com/' })
+    );
+    expect(proxiedRes.status).toBe('ok');
+    if (proxiedRes.status !== 'ok') return;
+    expect(proxiedRes.episode.sources[0].kind).toBe('mp4');
+    expect(proxiedRes.episode.sources[0].needsProxy).toBe(true);
+    expect(proxiedRes.episode.sources[0].playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+  });
+
+  it('3, 4, 5 e 6. no proxy: permite remote_control.php, segue redirect, encaminha Range e preserva 206/Content-Range/Content-Type sem cache público', async () => {
+    expect(isAllowedProxyMediaUrl(new URL(REMOTE_CONTROL_URL))).toBe(true);
+    // Outros endpoints .php continuam bloqueados
+    expect(isAllowedProxyMediaUrl(new URL('https://example.com/player.php'))).toBe(false);
+    expect(
+      isAllowedProxyMediaUrl(
+        new URL('https://www.anitube22.vip/playerricas.php?id=123&time=1700000000')
+      )
+    ).toBe(false);
+    expect(
+      isAllowedProxyMediaUrl(new URL('https://a72.filevideo1.com/remote_control.php?id=123'))
+    ).toBe(false);
+
+    const prevSecret = process.env.SESSION_SECRET;
+    process.env.SESSION_SECRET = 'test-remote-control-secret-1234567890';
+    try {
+      const signedPath = buildSignedProxyPath(REMOTE_CONTROL_URL);
+      const fakeMp4Chunk = new Uint8Array([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+      ]);
+      const fetchWithRedirects = vi.fn(async (_url: string, _init?: unknown) => ({
+        finalUrl:
+          'https://cdn-edge.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2Fanime%2Fep01.mp4&cv3=ghi789&cv4=jkl012',
+        response: new Response(fakeMp4Chunk, {
+          status: 206,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Range': 'bytes 0-11/1048576',
+            'Content-Length': '12',
+            'Accept-Ranges': 'bytes',
+          },
+        }),
+      }));
+
+      const res = await handleProxyStreamRequest(
+        new Request(`https://hikari.example${signedPath}`, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-11' },
+        }),
+        { fetchWithRedirects }
+      );
+
+      expect(fetchWithRedirects).toHaveBeenCalledTimes(1);
+      expect(fetchWithRedirects.mock.calls[0][0]).toBe(REMOTE_CONTROL_URL);
+      const forwardedHeaders = (
+        fetchWithRedirects.mock.calls[0][1] as { headers?: Record<string, string> }
+      ).headers;
+      expect(forwardedHeaders?.['Range']).toBe('bytes=0-11');
+
+      expect(res.status).toBe(206);
+      expect(res.headers.get('content-type')).toBe('video/mp4');
+      expect(res.headers.get('content-range')).toBe('bytes 0-11/1048576');
+      expect(res.headers.get('content-length')).toBe('12');
+      expect(res.headers.get('accept-ranges')).toBe('bytes');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('cdn-cache-control')).toBe('no-store');
+      const body = new Uint8Array(await res.arrayBuffer());
+      expect(body).toEqual(fakeMp4Chunk);
+    } finally {
+      if (prevSecret === undefined) {
+        delete process.env.SESSION_SECRET;
+      } else {
+        process.env.SESSION_SECRET = prevSecret;
+      }
+    }
+  });
+
+  it('8. não causa regressão nas fontes MP4 convencionais', () => {
+    const regularMp4 = normalizeVideoSource('https://cdn.example.com/videos/ep01.mp4', 1);
+    expect(regularMp4?.kind).toBe('mp4');
+    expect(regularMp4?.provider).toBe('direct');
+    expect(regularMp4?.needsProxy).toBe(true);
+    expect(regularMp4?.formatLabel).toBe('MP4');
+    expect(isRemoteControlMp4Url('https://cdn.example.com/videos/ep01.mp4')).toBe(false);
+  });
+});
