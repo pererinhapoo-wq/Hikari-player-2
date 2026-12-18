@@ -115,6 +115,7 @@ import {
   hasExpirableHlsTokens,
   isDirectMediaUrl,
   isGoogleVideoUrl,
+  isLatencywriterUplinkUrl,
   isR2StorageUrl,
   sanitizePlayableSourceForPublic,
 } from '@/lib/video-sources';
@@ -136,6 +137,7 @@ export function resolveProxyPlayUrl(
     Boolean(expirable) ||
     isR2StorageUrl(targetUrl) ||
     isGoogleVideoUrl(targetUrl) ||
+    isLatencywriterUplinkUrl(targetUrl) ||
     hasExpirableHlsTokens(targetUrl);
   const rawBase = workerBaseEnv?.trim();
   if (rawBase) {

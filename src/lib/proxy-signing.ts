@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import { hasExpirableHlsTokens, isGoogleVideoUrl, isR2StorageUrl } from '@/lib/video-sources';
+import {
+  hasExpirableHlsTokens,
+  isGoogleVideoUrl,
+  isLatencywriterUplinkHost,
+  isLatencywriterUplinkUrl,
+  isR2StorageUrl,
+} from '@/lib/video-sources';
 
 let ephemeralDevSecret: string | null = null;
 
@@ -141,6 +147,7 @@ export function buildSignedProxyPath(
     Boolean(expirable) ||
     isR2StorageUrl(targetUrl) ||
     isGoogleVideoUrl(targetUrl) ||
+    isLatencywriterUplinkUrl(targetUrl) ||
     hasExpirableHlsTokens(targetUrl);
   if (effectiveExpirable) {
     params.set('ex', '1');
@@ -396,6 +403,62 @@ function isAniStreamAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
   );
 }
 
+function isLatencywriterAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
+  return (
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    !resolved.username &&
+    !resolved.password &&
+    isLatencywriterUplinkHost(baseObj.hostname) &&
+    isLatencywriterUplinkHost(resolved.hostname)
+  );
+}
+
+function decodeRawQueryKey(rawKey: string): string {
+  const plusAsSpace = rawKey.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plusAsSpace);
+  } catch {
+    return rawKey;
+  }
+}
+
+function propagateMissingQueryParamsExact(baseObj: URL, resolved: URL): string {
+  if (!baseObj.search || baseObj.search === '?') {
+    return resolved.toString();
+  }
+
+  if (!resolved.search || resolved.search === '?') {
+    resolved.search = baseObj.search;
+    return resolved.toString();
+  }
+
+  const existingLowerKeys = new Set<string>();
+  for (const existingKey of resolved.searchParams.keys()) {
+    existingLowerKeys.add(existingKey.toLowerCase());
+  }
+
+  const missingPairs: string[] = [];
+  for (const rawPair of baseObj.search.slice(1).split('&')) {
+    if (!rawPair) continue;
+    const eqIdx = rawPair.indexOf('=');
+    const rawKey = eqIdx === -1 ? rawPair : rawPair.slice(0, eqIdx);
+    const decodedKey = decodeRawQueryKey(rawKey);
+    if (!existingLowerKeys.has(decodedKey.toLowerCase())) {
+      missingPairs.push(rawPair);
+    }
+  }
+
+  if (missingPairs.length > 0) {
+    const cleanedExisting = resolved.search.slice(1).replace(/&+$/, '');
+    resolved.search = cleanedExisting
+      ? `?${cleanedExisting}&${missingPairs.join('&')}`
+      : `?${missingPairs.join('&')}`;
+  }
+
+  return resolved.toString();
+}
+
 function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
   const trimmed = rawUri.trim();
   if (!trimmed || isPassthroughUriScheme(trimmed)) {
@@ -423,6 +486,13 @@ function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
     }
 
     return resolved.toString();
+  }
+
+  if (isLatencywriterUplinkHost(baseObj.hostname)) {
+    if (!isLatencywriterAuthorizedTarget(baseObj, resolved)) {
+      return resolved.toString();
+    }
+    return propagateMissingQueryParamsExact(baseObj, resolved);
   }
 
   for (const [key, value] of baseObj.searchParams.entries()) {

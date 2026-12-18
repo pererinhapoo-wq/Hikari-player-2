@@ -17,6 +17,7 @@ const TRUSTED_MEDIA_HOSTS = [
   'githubusercontent.com',
   'anidrive.click',
   'static.anidrive.click',
+  'latencywriter-uplink.com',
 ];
 
 const ALLOWED_MEDIA_EXTENSIONS = new Set([

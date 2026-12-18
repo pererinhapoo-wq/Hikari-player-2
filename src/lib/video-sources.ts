@@ -332,6 +332,24 @@ export function isMaximaimgHost(hostname: string): boolean {
   return lower === 'maximaimg.online' || lower.endsWith('.maximaimg.online');
 }
 
+export function isLatencywriterUplinkHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!lower) return false;
+  return lower === 'latencywriter-uplink.com' || lower.endsWith('.latencywriter-uplink.com');
+}
+
+export function isLatencywriterUplinkUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return isLatencywriterUplinkHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function isGoogleVideoHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
   return lower === 'googlevideo.com' || lower.endsWith('.googlevideo.com');
@@ -368,7 +386,12 @@ export function hasExpirableHlsTokens(rawUrl: string): boolean {
         hasLsig = true;
       }
     }
-    return (hasExpire && hasLsig) || isGoogleVideoUrl(parsedInput.cleanUrl) || isR2StorageUrl(parsedInput.cleanUrl);
+    return (
+      (hasExpire && hasLsig) ||
+      isGoogleVideoUrl(parsedInput.cleanUrl) ||
+      isR2StorageUrl(parsedInput.cleanUrl) ||
+      isLatencywriterUplinkUrl(parsedInput.cleanUrl)
+    );
   } catch {
     return false;
   }
@@ -519,6 +542,7 @@ export function detectSourceKind(
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
+    if (isLatencywriterUplinkHost(host) && (path.includes('/engine/hls2/') || path.includes('.m3u8'))) return 'hls';
     if (path.endsWith('.m3u8') || path.endsWith('.m3u') || path.includes('/index.m3u8') || path.includes('/m3u8')) return 'hls';
     if (path.endsWith('.mp4') || path.endsWith('.m4v') || path.includes('.mp4?')) return 'mp4';
     if (path.endsWith('.webm') || path.includes('.webm?')) return 'webm';

@@ -248,6 +248,23 @@ function isAnidriveHost(hostname: string): boolean {
   return lower === 'anidrive.click' || lower === 'static.anidrive.click';
 }
 
+function isWorkerLatencywriterHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!lower) return false;
+  return lower === 'latencywriter-uplink.com' || lower.endsWith('.latencywriter-uplink.com');
+}
+
+function isWorkerLatencywriterUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return isWorkerLatencywriterHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function isWafBlockedBody(bodyText: string): boolean {
   return WAF_BLOCKED_PATTERN.test(bodyText);
 }
@@ -922,6 +939,7 @@ function resolveUpstreamRefererMatch(
     ['hinatasoul.com', DEFAULT_COEMPREGOS_REFERER],
     ['anidrive.click', ANIDRIVE_REFERER],
     ['static.anidrive.click', targetUrl.toString()],
+    ['latencywriter-uplink.com', ''],
   ]);
 
   const rawMap = env.PLAYER_REFERER_MAP?.trim();
@@ -1019,6 +1037,12 @@ export function resolveUpstreamRefererCandidates(
     pushUnique(DEFAULT_MAXIMAIMG_REFERER);
     pushUnique(LEGACY_MAXIMAIMG_REFERER);
     pushUnique(DEFAULT_COEMPREGOS_REFERER);
+    pushUnique('');
+    pushUnique(hostOrigin);
+    return candidates;
+  }
+
+  if (isWorkerLatencywriterHost(hostname)) {
     pushUnique('');
     pushUnique(hostOrigin);
     return candidates;
@@ -1208,6 +1232,62 @@ function isWorkerAniStreamUrl(rawUrl: string | undefined): boolean {
   }
 }
 
+function isWorkerLatencywriterAuthorizedTarget(baseObj: URL, resolved: URL): boolean {
+  return (
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    !resolved.username &&
+    !resolved.password &&
+    isWorkerLatencywriterHost(baseObj.hostname) &&
+    isWorkerLatencywriterHost(resolved.hostname)
+  );
+}
+
+function decodeWorkerRawQueryKey(rawKey: string): string {
+  const plusAsSpace = rawKey.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plusAsSpace);
+  } catch {
+    return rawKey;
+  }
+}
+
+function propagateWorkerMissingQueryParamsExact(baseObj: URL, resolved: URL): string {
+  if (!baseObj.search || baseObj.search === '?') {
+    return resolved.toString();
+  }
+
+  if (!resolved.search || resolved.search === '?') {
+    resolved.search = baseObj.search;
+    return resolved.toString();
+  }
+
+  const existingLowerKeys = new Set<string>();
+  for (const existingKey of resolved.searchParams.keys()) {
+    existingLowerKeys.add(existingKey.toLowerCase());
+  }
+
+  const missingPairs: string[] = [];
+  for (const rawPair of baseObj.search.slice(1).split('&')) {
+    if (!rawPair) continue;
+    const eqIdx = rawPair.indexOf('=');
+    const rawKey = eqIdx === -1 ? rawPair : rawPair.slice(0, eqIdx);
+    const decodedKey = decodeWorkerRawQueryKey(rawKey);
+    if (!existingLowerKeys.has(decodedKey.toLowerCase())) {
+      missingPairs.push(rawPair);
+    }
+  }
+
+  if (missingPairs.length > 0) {
+    const cleanedExisting = resolved.search.slice(1).replace(/&+$/, '');
+    resolved.search = cleanedExisting
+      ? `?${cleanedExisting}&${missingPairs.join('&')}`
+      : `?${missingPairs.join('&')}`;
+  }
+
+  return resolved.toString();
+}
+
 function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): string {
   const baseObj = new URL(baseUrl);
   const resolved = new URL(trimmedUri, baseObj);
@@ -1228,6 +1308,15 @@ function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): strin
         resolved.searchParams.append(key, value);
       }
     }
+
+    return resolved.toString();
+  }
+
+  if (isWorkerLatencywriterHost(baseObj.hostname)) {
+    if (!isWorkerLatencywriterAuthorizedTarget(baseObj, resolved)) {
+      return resolved.toString();
+    }
+    return propagateWorkerMissingQueryParamsExact(baseObj, resolved);
   }
 
   return resolved.toString();
@@ -1404,10 +1493,14 @@ function buildBinaryResponseHeaders(
   const isAniStreamTarget =
     isWorkerAniStreamUrl(sourceTargetUrl) ||
     Boolean(targetUrl && normalizeWorkerAniStreamHostname(targetUrl.hostname) === WORKER_ANISTREAM_HOST);
+  const isLatencywriterTarget =
+    isWorkerLatencywriterUrl(sourceTargetUrl) ||
+    Boolean(targetUrl && isWorkerLatencywriterHost(targetUrl.hostname));
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
     isGoogleVideoTarget ||
+    isLatencywriterTarget ||
     Boolean(sourceTargetUrl && safeDetectExpirableWorker(sourceTargetUrl, detectExpirable)) ||
     Boolean(targetUrl && safeDetectExpirableWorker(targetUrl.toString(), detectExpirable));
   const origin = parseOriginCacheDirectivesWorker(upstream);
@@ -1416,6 +1509,10 @@ function buildBinaryResponseHeaders(
   let cdnCacheHeader: string;
 
   if (isGoogleVideoTarget) {
+    cacheHeader = 'no-store';
+    cdnCacheHeader = 'no-store';
+    outHeaders.set('X-Hikari-Source-Expirable', '1');
+  } else if (isLatencywriterTarget) {
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
     outHeaders.set('X-Hikari-Source-Expirable', '1');
@@ -1494,7 +1591,8 @@ function buildBinaryResponseHeaders(
 function buildManifestResponseHeaders(
   upstream: Response,
   isExpirable = false,
-  isAniStreamTarget = false
+  isAniStreamTarget = false,
+  isLatencywriterTarget = false
 ): Headers {
   const outHeaders = new Headers(getCorsHeaders());
   outHeaders.set('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1507,7 +1605,7 @@ function buildManifestResponseHeaders(
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
     outHeaders.set('X-Hikari-Source-Expirable', '1');
-  } else if (isAniStreamTarget) {
+  } else if (isAniStreamTarget || isLatencywriterTarget) {
     cacheHeader = 'no-store';
     cdnCacheHeader = 'no-store';
   } else if (origin.hasNoStore) {
@@ -2187,10 +2285,12 @@ export async function handleWorkerProxyRequest(
 
   const normalizedTargetUrl = urlCheck.normalizedUrl;
   const targetIsAniStream = isWorkerAniStreamUrl(normalizedTargetUrl);
+  const targetIsLatencywriter = isWorkerLatencywriterUrl(normalizedTargetUrl);
   const targetIsExpirable =
     expirableCheck.expirable ||
     isR2StorageUrl(normalizedTargetUrl) ||
     isGoogleVideoUrl(normalizedTargetUrl) ||
+    targetIsLatencywriter ||
     safeDetectExpirableWorker(normalizedTargetUrl, detectExpirable);
   const rangeHeader = request.headers.get('range');
   const edgeCache = deps.edgeCache !== undefined ? deps.edgeCache : getDefaultEdgeCache();
@@ -2205,6 +2305,7 @@ export async function handleWorkerProxyRequest(
     request.method === 'GET' &&
     !targetIsExpirable &&
     !targetIsAniStream &&
+    !targetIsLatencywriter &&
     !refCheck.referer &&
     !origCheck.origin &&
     !uaCheck.userAgent
@@ -2237,7 +2338,7 @@ export async function handleWorkerProxyRequest(
     const targetUrl = new URL(normalizedTargetUrl);
     const isLikelyManifest = shouldInspectForHlsManifest('', targetUrl);
     const cfProps: CloudflareCfProperties =
-      targetIsExpirable || targetIsAniStream
+      targetIsExpirable || targetIsAniStream || targetIsLatencywriter
         ? { cacheEverything: false, cacheTtl: 0 }
         : {
             cacheEverything: true,
@@ -2395,12 +2496,18 @@ export async function handleWorkerProxyRequest(
       );
       const isExpirable = baseExpirable || childTokenDetected;
       const responseIsAniStream = targetIsAniStream || isWorkerAniStreamUrl(finalUrl);
+      const responseIsLatencywriter = targetIsLatencywriter || isWorkerLatencywriterUrl(finalUrl);
       return cacheIfEligible(
         new Response(rewritten, {
           status: 200,
-          headers: buildManifestResponseHeaders(upstream, isExpirable, responseIsAniStream),
+          headers: buildManifestResponseHeaders(
+            upstream,
+            isExpirable,
+            responseIsAniStream,
+            responseIsLatencywriter
+          ),
         }),
-        isExpirable || responseIsAniStream
+        isExpirable || responseIsAniStream || responseIsLatencywriter
       );
     };
 
@@ -2408,6 +2515,7 @@ export async function handleWorkerProxyRequest(
       targetIsExpirable ||
       isR2StorageUrl(finalUrl) ||
       isGoogleVideoUrl(finalUrl) ||
+      isWorkerLatencywriterUrl(finalUrl) ||
       safeDetectExpirableWorker(finalUrl, detectExpirable);
 
     if (

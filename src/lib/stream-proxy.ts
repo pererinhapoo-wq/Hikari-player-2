@@ -17,6 +17,8 @@ import {
   isDirectMediaHost,
   isGoogleVideoPlaybackUrl,
   isGoogleVideoUrl,
+  isLatencywriterUplinkHost,
+  isLatencywriterUplinkUrl,
   isMaximaimgHost,
   isR2StorageHost,
   isR2StorageUrl,
@@ -178,6 +180,7 @@ function resolveUpstreamRefererMatch(
     ['hinatasoul.com', DEFAULT_COEMPREGOS_REFERER],
     ['anidrive.click', ANIDRIVE_REFERER],
     ['static.anidrive.click', targetUrl.toString()],
+    ['latencywriter-uplink.com', ''],
   ]);
 
   const rawMap = refererMapJson?.trim();
@@ -284,6 +287,12 @@ export function resolveUpstreamRefererCandidates(
     pushUnique(DEFAULT_ANITUBE_BIZ_REFERER);
     pushUnique(LEGACY_MAXIMAIMG_REFERER);
     pushUnique(DEFAULT_COEMPREGOS_REFERER);
+    pushUnique('');
+    pushUnique(hostOrigin);
+    return candidates;
+  }
+
+  if (isLatencywriterUplinkHost(hostname)) {
     pushUnique('');
     pushUnique(hostOrigin);
     return candidates;
@@ -557,6 +566,11 @@ function isAniStreamProxyUrl(rawUrl: string | undefined): boolean {
   }
 }
 
+function isLatencywriterProxyUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  return isLatencywriterUplinkUrl(rawUrl);
+}
+
 function buildBinaryResponseHeaders(
   upstream: Response,
   contentType: string,
@@ -576,10 +590,14 @@ function buildBinaryResponseHeaders(
     Boolean(targetUrl && isGoogleVideoPlaybackUrl(targetUrl.toString()));
   const isAniStreamTarget =
     isAniStreamProxyUrl(sourceTargetUrl) || isAniStreamProxyHost(targetUrl?.hostname);
+  const isLatencywriterTarget =
+    isLatencywriterProxyUrl(sourceTargetUrl) ||
+    Boolean(targetUrl && isLatencywriterUplinkHost(targetUrl.hostname));
   const isExpirable =
     inheritedExpirable ||
     isR2Target ||
     isGoogleVideoTarget ||
+    isLatencywriterTarget ||
     Boolean(sourceTargetUrl && safeDetectExpirable(sourceTargetUrl, detectExpirable)) ||
     Boolean(targetUrl && safeDetectExpirable(targetUrl.toString(), detectExpirable));
   const origin = parseOriginCacheDirectives(upstream);
@@ -587,7 +605,7 @@ function buildBinaryResponseHeaders(
   let cacheControl: string;
   let cdnCacheControl: string;
 
-  if (isGoogleVideoTarget || isAniStreamTarget) {
+  if (isGoogleVideoTarget || isAniStreamTarget || isLatencywriterTarget) {
     cacheControl = 'no-store';
     cdnCacheControl = 'no-store';
   } else if (isExpirable) {
@@ -664,7 +682,8 @@ function buildBinaryResponseHeaders(
 function buildManifestResponseHeaders(
   upstream: Response,
   isExpirable = false,
-  isAniStreamTarget = false
+  isAniStreamTarget = false,
+  isLatencywriterTarget = false
 ): Headers {
   const outHeaders = new Headers();
   outHeaders.set('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -673,7 +692,7 @@ function buildManifestResponseHeaders(
   let cacheControl = 'public, max-age=5, stale-while-revalidate=30';
   let cdnCacheControl = 'public, max-age=5, stale-while-revalidate=30';
 
-  if (isExpirable || isAniStreamTarget) {
+  if (isExpirable || isAniStreamTarget || isLatencywriterTarget) {
     cacheControl = 'no-store';
     cdnCacheControl = 'no-store';
   } else if (origin.hasNoStore) {
@@ -932,9 +951,16 @@ async function handleInspectedUpstreamResponse(
     const isExpirable = baseExpirable || childTokenDetected;
     const isAniStreamTarget =
       isAniStreamProxyUrl(sourceTargetUrl) || isAniStreamProxyHost(finalParsed.hostname);
+    const isLatencywriterTarget =
+      isLatencywriterProxyUrl(sourceTargetUrl) || isLatencywriterUplinkHost(finalParsed.hostname);
     return new Response(rewritten, {
       status: 200,
-      headers: buildManifestResponseHeaders(upstream, isExpirable, isAniStreamTarget),
+      headers: buildManifestResponseHeaders(
+        upstream,
+        isExpirable,
+        isAniStreamTarget,
+        isLatencywriterTarget
+      ),
     });
   };
 
