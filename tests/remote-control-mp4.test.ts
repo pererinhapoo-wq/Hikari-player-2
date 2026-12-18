@@ -20,6 +20,11 @@ import { buildSignedProxyPath } from '@/lib/proxy-signing';
 import { applySecurityHeaders } from '@/lib/security-headers';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import { isAllowedProxyMediaUrl, safeFetchWithRedirects } from '@/lib/ssrf';
+import {
+  classifyKvsRemoteControlResponse,
+  diagnoseVideoSource,
+  redactDiagnosticUrl,
+} from '@/lib/source-diagnostics';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import type { PlayerEpisode } from '@/lib/types';
 import { sanitizeEpisodeInput } from '@/lib/db';
@@ -990,5 +995,290 @@ describe('Compatibilidade MP4 remote_control.php', () => {
     const gateBlock = playerSource.slice(gateIdx, firstSetRuntimeIdx);
     expect(gateBlock).toContain('setResolvedRuntime(null);');
     expect(gateBlock).toContain('triggerFailover(');
+  });
+
+  it('18. classifica respostas KVS remote_control.php por corpo e headers sem inventar errno nem tratar todo 403 como anti-hotlink', () => {
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 200,
+        bodySnippet: 'connected.',
+        kvsErrno: null,
+        location: null,
+        contentType: 'application/octet-stream',
+        contentLength: '10',
+      }).code
+    ).toBe('url_sem_file');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Access denied (errno 3)',
+        kvsErrno: null,
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '23',
+      }).code
+    ).toBe('expirado');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Forbidden',
+        kvsErrno: '4',
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '9',
+      }).code
+    ).toBe('assinatura_cv2');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Access denied (errno 5)',
+        kvsErrno: '5',
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '23',
+      }).code
+    ).toBe('referer');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Access denied (errno 6)',
+        kvsErrno: null,
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '23',
+      }).code
+    ).toBe('assinatura_cv4');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: '',
+        kvsErrno: null,
+        location: 'https://cdn.example.com/anti-hotlink.jpg',
+        contentType: 'text/html',
+        contentLength: '0',
+      }).code
+    ).toBe('anti_hotlink');
+
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 404,
+        bodySnippet: 'Not Found',
+        kvsErrno: null,
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '9',
+      }).code
+    ).toBe('no_errado_ou_arquivo_ausente');
+
+    // HTTP 200 sem CORS continua "ok" para video/mp4 e application/octet-stream
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 200,
+        bodySnippet: '(binário: video/mp4, 120B capturados)',
+        kvsErrno: null,
+        location: null,
+        contentType: 'video/mp4',
+        contentLength: '1048576',
+      }).code
+    ).toBe('ok');
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 200,
+        bodySnippet: '(binário: application/octet-stream, 120B capturados)',
+        kvsErrno: null,
+        location: null,
+        contentType: 'application/octet-stream',
+        contentLength: '1048576',
+      }).code
+    ).toBe('ok');
+
+    // 403 genérico sem KVS-Errno, errno no corpo ou stub anti-hotlink -> inconclusivo
+    expect(
+      classifyKvsRemoteControlResponse({
+        status: 403,
+        bodySnippet: 'Forbidden',
+        kvsErrno: null,
+        location: null,
+        contentType: 'text/plain',
+        contentLength: '9',
+      }).code
+    ).toBe('inconclusivo');
+  });
+
+  it('19. executa action=version, action=time (relógio do CDN), mascara hashes e respeita regra de Referer com cv3 ausente/presente', async () => {
+    const rawNoCv3 =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=hash1&lr=0&cv2=hash2&file=%2Fvideos%2F1086&cv4=hash4';
+    const long403Body = `Access denied (errno 6) ${'x'.repeat(200)}`;
+    const calls: Array<{ url: string; referer: string | null }> = [];
+    const embedFetchImpl = vi.fn(async () => {
+      throw new Error('não deve chamar /api/embed para remote_control.php');
+    });
+
+    const report = await diagnoseVideoSource(
+      { slot: 1, url: rawNoCv3, sourceReferer: 'https://origin.example.com/' },
+      {
+        embedFetchImpl,
+        fetchWithRedirects: async (url, init) => {
+          const ref = (init?.headers as Record<string, string> | undefined)?.['Referer'] ?? null;
+          calls.push({ url, referer: ref });
+          if (url.endsWith('?action=version')) {
+            return {
+              finalUrl: url,
+              response: new Response('5.3.0', {
+                status: 200,
+                headers: { 'Content-Type': 'text/plain', 'Content-Length': '5' },
+              }),
+            };
+          }
+          if (url.endsWith('?action=time')) {
+            return {
+              finalUrl: url,
+              response: new Response('1766016000', {
+                status: 200,
+                headers: { 'Content-Type': 'text/plain', 'Content-Length': '10' },
+              }),
+            };
+          }
+          return {
+            finalUrl: url,
+            response: new Response(long403Body, {
+              status: 403,
+              headers: {
+                'Content-Type': 'text/plain',
+                'Content-Length': String(long403Body.length),
+                'KVS-Errno': '6',
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    expect(embedFetchImpl).not.toHaveBeenCalled();
+    // URL enviada mantém hashes e %2F exatamente iguais
+    expect(calls[0].url).toBe(rawNoCv3);
+    expect(calls[1].url).toBe(rawNoCv3);
+    // cv3 ausente: não envia nem varia Referer
+    expect(calls.every((c) => c.referer === null)).toBe(true);
+
+    // Relatório oculta hashes e assinaturas
+    expect(report.url).toBe(redactDiagnosticUrl(rawNoCv3));
+    expect(report.url).not.toContain('hash1');
+    expect(report.url).not.toContain('hash2');
+    expect(report.url).not.toContain('hash4');
+    expect(report.url).toContain('cv2=[REDACTED]');
+    expect(report.url).toContain('cv4=[REDACTED]');
+    expect(report.url).toContain('file=%2Fvideos%2F1086');
+
+    expect(report.remoteControlDiagnostic).toBeDefined();
+    const rc = report.remoteControlDiagnostic!;
+    expect(rc.classification).toBe('assinatura_cv4');
+    expect(rc.hasCv3).toBe(false);
+    expect(rc.refererStrategy).toBe('absent_no_variation');
+    expect(rc.versionCheck.matchesExpected).toBe(true);
+    expect(rc.clock).toMatchObject({
+      status: 'ok',
+      cdnEpochSeconds: 1766016000,
+      urlTimeSeconds: 1766000000,
+      diffSeconds: 16000,
+    });
+    expect(rc.requests).toHaveLength(4);
+    expect(rc.requests[0].bodySnippet?.length).toBe(120);
+    expect(rc.requests[0].kvsErrno).toBe('6');
+    expect(rc.requests[0].contentType).toBe('text/plain');
+    expect(rc.requests[0].contentLength).toBe(String(long403Body.length));
+    expect(report.verdictReason).toContain('[assinatura_cv4]');
+
+    // Com cv3 presente: usa host de origem do mapa, nunca o próprio CDN
+    const rawWithCv3 = `${rawNoCv3}&cv3=hash3`;
+    const cv3Refs: Array<string | null> = [];
+    const cv3Report = await diagnoseVideoSource(
+      { slot: 1, url: rawWithCv3, sourceReferer: 'https://a72.filevideo1.com/' },
+      {
+        fetchWithRedirects: async (url, init) => {
+          const ref = (init?.headers as Record<string, string> | undefined)?.['Referer'] ?? null;
+          cv3Refs.push(ref);
+          if (url.endsWith('?action=time')) {
+            return {
+              finalUrl: url,
+              response: new Response('not-an-epoch', { status: 200 }),
+            };
+          }
+          if (url.endsWith('?action=version')) {
+            return {
+              finalUrl: url,
+              response: new Response('5.3.0', { status: 200 }),
+            };
+          }
+          return {
+            finalUrl: url,
+            response: new Response('Forbidden', {
+              status: 403,
+              headers: { 'Content-Type': 'text/plain', 'Content-Length': '9' },
+            }),
+          };
+        },
+      }
+    );
+    // Nunca usa o próprio domínio CDN como Referer
+    expect(cv3Refs.every((r) => r === null)).toBe(true);
+    expect(cv3Report.verdict).toBe('inconclusivo');
+    expect(cv3Report.verdictLabel).toBe('inconclusivo');
+    expect(cv3Report.remoteControlDiagnostic?.refererStrategy).toBe('cv3_no_origin_configured');
+    expect(cv3Report.remoteControlDiagnostic?.clock.status).toBe('inconclusivo');
+  });
+
+  it('20. aprova HTTP 200 sem ACAO para remote_control.php e usa Referer de origem quando cv3 está presente', async () => {
+    const rawWithCv3 =
+      'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=h1&lr=0&cv2=h2&file=%2Fvideos%2F1086&cv3=h3&cv4=h4';
+    const mediaRefs: Array<string | null> = [];
+    const report = await diagnoseVideoSource(
+      { slot: 1, url: rawWithCv3, sourceReferer: 'https://player-origin.example.com/' },
+      {
+        fetchWithRedirects: async (url, init) => {
+          const ref = (init?.headers as Record<string, string> | undefined)?.['Referer'] ?? null;
+          if (!url.includes('action=')) {
+            mediaRefs.push(ref);
+          }
+          if (url.endsWith('?action=version')) {
+            return { finalUrl: url, response: new Response('5.3.0', { status: 200 }) };
+          }
+          if (url.endsWith('?action=time')) {
+            return { finalUrl: url, response: new Response('1766000100', { status: 200 }) };
+          }
+          if (!ref) {
+            return {
+              finalUrl: url,
+              response: new Response('Access denied (errno 5)', {
+                status: 403,
+                headers: { 'Content-Type': 'text/plain', 'KVS-Errno': '5' },
+              }),
+            };
+          }
+          return {
+            finalUrl: url,
+            response: new Response(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]), {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': '5000000',
+              },
+            }),
+          };
+        },
+      }
+    );
+
+    expect(mediaRefs).toEqual([null, 'https://player-origin.example.com/']);
+    expect(report.verdict).toBe('direto_ok');
+    expect(report.verdictLabel).toBe('direto ok');
+    expect(report.remoteControlDiagnostic?.classification).toBe('ok');
+    expect(report.remoteControlDiagnostic?.refererStrategy).toBe('cv3_origin_from_map');
+    expect(report.remoteControlDiagnostic?.clock.diffSeconds).toBe(100);
   });
 });

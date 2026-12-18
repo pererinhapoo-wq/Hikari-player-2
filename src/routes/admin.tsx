@@ -6611,10 +6611,14 @@ function SourceDiagnosticTable({ reports }: { reports: SourceTestReport[] }) {
                           ? 'text-emerald-400'
                           : report.verdict === 'proxy_necessario'
                             ? 'text-amber-300'
-                            : 'text-rose-400'
+                            : report.verdict === 'inconclusivo'
+                              ? 'text-sky-300'
+                              : 'text-rose-400'
                       }`}
                     >
-                      {report.verdictLabel}
+                      {report.remoteControlDiagnostic
+                        ? report.remoteControlDiagnostic.classification
+                        : report.verdictLabel}
                     </span>
                     {report.isExpirable && (
                       <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-semibold text-amber-300 whitespace-nowrap">
@@ -6625,6 +6629,45 @@ function SourceDiagnosticTable({ reports }: { reports: SourceTestReport[] }) {
                   {report.verdictReason && (
                     <div className="text-[10px] font-sans text-slate-300 mt-0.5 max-w-[260px] leading-snug">
                       {report.verdictReason}
+                    </div>
+                  )}
+                  {report.remoteControlDiagnostic && (
+                    <div className="text-[10px] text-slate-300 mt-1.5 space-y-1 max-w-[340px]">
+                      <div className="text-slate-400 font-sans leading-snug">
+                        {report.remoteControlDiagnostic.versionCheck.note}
+                      </div>
+                      <div className="text-slate-400 font-sans leading-snug">
+                        {report.remoteControlDiagnostic.clock.note}
+                      </div>
+                      <div className="text-slate-500">
+                        cv3: {report.remoteControlDiagnostic.hasCv3 ? 'presente' : 'ausente'} ·{' '}
+                        {report.remoteControlDiagnostic.refererStrategy}
+                      </div>
+                      <div className="space-y-1 pt-0.5">
+                        {report.remoteControlDiagnostic.requests.map((req, idx) => (
+                          <div
+                            key={`${req.role}-${idx}`}
+                            className="rounded border border-white/10 bg-white/[0.02] p-1.5 space-y-0.5"
+                          >
+                            <div className="text-slate-200 font-semibold">
+                              {req.role} · HTTP {req.status ?? 'erro'} · {req.classification}
+                            </div>
+                            <div className="text-slate-400 break-all">{req.redactedUrl}</div>
+                            <div className="text-slate-300 break-all">
+                              Corpo: {req.bodySnippet ?? 'vazio'}
+                            </div>
+                            <div className="text-slate-400">
+                              KVS-Errno: {req.kvsErrno ?? 'ausente'} · Location:{' '}
+                              {req.location ?? 'ausente'}
+                            </div>
+                            <div className="text-slate-400">
+                              Content-Type: {req.contentType ?? 'ausente'} · Content-Length:{' '}
+                              {req.contentLength ?? 'ausente'}
+                            </div>
+                            <div className="text-slate-500 font-sans">{req.evidence}</div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                   {report.isExpirable && report.expirableReason && (

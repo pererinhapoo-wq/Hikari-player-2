@@ -237,7 +237,54 @@ export interface DatabaseDiagnosticResult {
   correctionSql: string | null;
 }
 
-export type SourceTestVerdict = 'direto_ok' | 'proxy_necessario' | 'bloqueado';
+export type SourceTestVerdict = 'direto_ok' | 'proxy_necessario' | 'bloqueado' | 'inconclusivo';
+
+export type KvsDiagnosticCode =
+  | 'url_sem_file'
+  | 'expirado'
+  | 'assinatura_cv2'
+  | 'referer'
+  | 'assinatura_cv4'
+  | 'anti_hotlink'
+  | 'no_errado_ou_arquivo_ausente'
+  | 'ok'
+  | 'inconclusivo';
+
+export interface RemoteControlRequestReport {
+  role: 'media_no_headers' | 'media_with_headers' | 'version' | 'time';
+  redactedUrl: string;
+  status: number | null;
+  bodySnippet: string | null;
+  kvsErrno: string | null;
+  location: string | null;
+  contentType: string | null;
+  contentLength: string | null;
+  sentReferer: string | null;
+  classification: KvsDiagnosticCode;
+  evidence: string;
+  error: string | null;
+}
+
+export interface RemoteControlClockReport {
+  status: 'ok' | 'inconclusivo';
+  cdnEpochSeconds: number | null;
+  urlTimeSeconds: number | null;
+  diffSeconds: number | null;
+  note: string;
+}
+
+export interface RemoteControlDiagnosticReport {
+  classification: KvsDiagnosticCode;
+  evidence: string;
+  hasCv3: boolean;
+  refererStrategy: 'absent_no_variation' | 'cv3_origin_from_map' | 'cv3_no_origin_configured';
+  versionCheck: {
+    matchesExpected: boolean;
+    note: string;
+  };
+  clock: RemoteControlClockReport;
+  requests: RemoteControlRequestReport[];
+}
 
 export interface SourceAttemptDiagnostic {
   status: number | null;
@@ -245,10 +292,17 @@ export interface SourceAttemptDiagnostic {
   accessControlAllowOrigin: string | null;
   hasAcao: boolean;
   firstLine: string | null;
+  bodySnippet?: string | null;
+  kvsErrno?: string | null;
+  location?: string | null;
   contentType: string | null;
   contentLength?: number | null;
+  contentLengthHeader?: string | null;
   sentReferer: string | null;
   error: string | null;
+  redactedUrl?: string | null;
+  kvsClassification?: KvsDiagnosticCode | null;
+  kvsEvidence?: string | null;
 }
 
 export type EmbedAuthStrategy = 'chrome_ua_with_referer' | 'chrome_ua_no_referer';
@@ -284,10 +338,11 @@ export interface SourceTestReport {
   noHeaders: SourceAttemptDiagnostic;
   withHeaders: SourceAttemptDiagnostic;
   verdict: SourceTestVerdict;
-  verdictLabel: 'direto ok' | 'proxy necessário' | 'bloqueado';
+  verdictLabel: 'direto ok' | 'proxy necessário' | 'bloqueado' | 'inconclusivo';
   verdictReason: string;
   isExpirable?: boolean;
   expirableReason?: string | null;
   embedDiagnostic?: EmbedHostDiagnostic;
+  remoteControlDiagnostic?: RemoteControlDiagnosticReport;
 }
 

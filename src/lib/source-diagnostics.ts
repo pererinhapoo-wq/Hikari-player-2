@@ -14,6 +14,10 @@ import type {
   EmbedAuthStrategy,
   EmbedHostDiagnostic,
   EmbedRedirectHopDiagnostic,
+  KvsDiagnosticCode,
+  RemoteControlClockReport,
+  RemoteControlDiagnosticReport,
+  RemoteControlRequestReport,
   SourceAttemptDiagnostic,
   SourceTestReport,
   SourceTestVerdict,
@@ -24,12 +28,14 @@ import {
   describeExpirableHlsTokens,
   detectSourceKind,
   type ExplicitSourceKind,
+  extractRawQueryParam,
   hasExpirableHlsTokens,
   inspectGoogleVideoSourceUrl,
   inspectR2SourceUrl,
   isGoogleVideoUrl,
   isLatencywriterUplinkHost,
   isR2StorageUrl,
+  isRemoteControlEndpointUrl,
   isVercelBlobUrl,
   MAX_VIDEO_SOURCE_URL_LENGTH,
   parseSourceUrlWithPipes,
@@ -242,12 +248,284 @@ function parseHeaderContentLength(response: Response): number | null {
   return null;
 }
 
+const DIAGNOSTIC_BODY_SNIPPET_BYTES = 120;
+
+const SENSITIVE_QUERY_KEY_REGEX =
+  /^(?:cv\d*|sig|signature|token|lsig|h|x-amz-signature|x-amz-security-token|x-amz-credential)$/i;
+
+export function redactDiagnosticUrl(rawUrl: string): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return '';
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const queryIdx = beforeHash.indexOf('?');
+  if (queryIdx < 0) return beforeHash;
+  const base = beforeHash.slice(0, queryIdx);
+  const rawQuery = beforeHash.slice(queryIdx + 1);
+  if (!rawQuery) return `${base}?`;
+
+  const redactedPairs = rawQuery.split('&').map((pair) => {
+    if (!pair) return pair;
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx === -1) return pair;
+    const rawKey = pair.slice(0, eqIdx);
+    if (SENSITIVE_QUERY_KEY_REGEX.test(rawKey)) {
+      return `${rawKey}=[REDACTED]`;
+    }
+    return pair;
+  });
+
+  return `${base}?${redactedPairs.join('&')}`;
+}
+
+async function readFirstBytesSafely(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  try {
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const remaining = maxBytes - total;
+          const slice =
+            value.byteLength > remaining ? value.slice(0, remaining) : value;
+          chunks.push(slice);
+          total += slice.byteLength;
+        }
+      }
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignora erro de cancelamento
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
+    }
+    const buf = new Uint8Array(await response.arrayBuffer());
+    return buf.slice(0, maxBytes);
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+function decodeBodySnippet120(
+  bytes: Uint8Array,
+  contentType: string | null
+): string | null {
+  if (bytes.byteLength === 0) return null;
+  const slice = bytes.slice(0, DIAGNOSTIC_BODY_SNIPPET_BYTES);
+  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(slice);
+  if (decoded.trimStart().toLowerCase().startsWith('connected')) {
+    return decoded;
+  }
+  const hasBinaryNul = slice.some((b) => b === 0x00);
+  const lowerCt = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  const isLikelyBinary =
+    lowerCt.startsWith('video/') ||
+    lowerCt.startsWith('audio/') ||
+    lowerCt.startsWith('image/') ||
+    lowerCt === 'application/octet-stream';
+  if (hasBinaryNul && isLikelyBinary) {
+    return `(binário: ${contentType || 'application/octet-stream'}, ${slice.byteLength}B capturados)`;
+  }
+  if (hasBinaryNul) {
+    return `(binário: ${slice.byteLength}B capturados)`;
+  }
+  return decoded;
+}
+
+function isAntiHotlinkLocationStub(location: string | null): boolean {
+  if (!location || !location.trim()) return false;
+  const trimmed = location.trim();
+  if (/hotlink|denied|block|forbidden|stub|nohotlink|anti[-_]?hotlink/i.test(trimmed)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://stub.invalid');
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (/\.(jpg|jpeg|png|gif|webp|html|htm|txt)$/i.test(lowerPath)) {
+      return true;
+    }
+    if (lowerPath && !lowerPath.endsWith('/remote_control.php')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function classifyKvsRemoteControlResponse(attempt: {
+  status: number | null;
+  bodySnippet: string | null;
+  kvsErrno: string | null;
+  location: string | null;
+  contentType: string | null;
+  contentLength: string | null;
+  error?: string | null;
+}): { code: KvsDiagnosticCode; evidence: string } {
+  const { status, bodySnippet, kvsErrno, location, contentType, contentLength, error } = attempt;
+
+  if (status === null) {
+    return {
+      code: 'inconclusivo',
+      evidence: error
+        ? `Falha de rede/requisição sem status HTTP (${error}).`
+        : 'Sem status HTTP na resposta.',
+    };
+  }
+
+  const trimmedBody = (bodySnippet ?? '').replace(/^\uFEFF/, '').trimStart();
+  if (trimmedBody.toLowerCase().startsWith('connected')) {
+    return {
+      code: 'url_sem_file',
+      evidence: `Corpo começa com "connected" (HTTP ${status}): endpoint sem parâmetro file válido.`,
+    };
+  }
+
+  const mapErrno = (
+    errno: string,
+    sourceLabel: string
+  ): { code: KvsDiagnosticCode; evidence: string } | null => {
+    if (errno === '3') {
+      return {
+        code: 'expirado',
+        evidence: `${sourceLabel} errno 3 (janela de tempo expirada no CDN).`,
+      };
+    }
+    if (errno === '4') {
+      return {
+        code: 'assinatura_cv2',
+        evidence: `${sourceLabel} errno 4 (assinatura cv2 inválida).`,
+      };
+    }
+    if (errno === '5') {
+      return {
+        code: 'referer',
+        evidence: `${sourceLabel} errno 5 (Referer não autorizado com cv3 presente).`,
+      };
+    }
+    if (errno === '6') {
+      return {
+        code: 'assinatura_cv4',
+        evidence: `${sourceLabel} errno 6 (assinatura cv4 ausente ou inválida).`,
+      };
+    }
+    return null;
+  };
+
+  const normalizedErrnoHeader = kvsErrno?.trim() ?? '';
+  if (normalizedErrnoHeader) {
+    const headerMatch = mapErrno(normalizedErrnoHeader, 'Header KVS-Errno:');
+    if (headerMatch) return headerMatch;
+  }
+
+  const bodyErrnoMatch = /\berrno\s*[:=]?\s*([3456])\b/i.exec(trimmedBody);
+  if (bodyErrnoMatch?.[1]) {
+    const bodyMatch = mapErrno(bodyErrnoMatch[1], 'Corpo da resposta indica');
+    if (bodyMatch) return bodyMatch;
+  }
+
+  if (status === 403 && isAntiHotlinkLocationStub(location)) {
+    return {
+      code: 'anti_hotlink',
+      evidence: `HTTP 403 com Location de stub anti-hotlink (${location}).`,
+    };
+  }
+
+  if (status === 404) {
+    return {
+      code: 'no_errado_ou_arquivo_ausente',
+      evidence: 'HTTP 404 (nó errado ou arquivo ausente na origem).',
+    };
+  }
+
+  const mime = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  if (status === 200 && (mime === 'video/mp4' || mime === 'application/octet-stream')) {
+    return {
+      code: 'ok',
+      evidence: `HTTP 200 com Content-Type ${mime} (ausência de CORS não impede <video src>).`,
+    };
+  }
+
+  return {
+    code: 'inconclusivo',
+    evidence: `HTTP ${status} sem evidência conclusiva (KVS-Errno: ${kvsErrno ?? 'ausente'}, Location: ${location ?? 'ausente'}, Content-Type: ${contentType ?? 'ausente'}, Content-Length: ${contentLength ?? 'ausente'}).`,
+  };
+}
+
+function normalizeRemoteControlHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.+$/, '');
+}
+
+function pickKvsRequestReport(
+  role: RemoteControlRequestReport['role'],
+  attempt: InternalAttemptResult
+): RemoteControlRequestReport {
+  const { diagnostic } = attempt;
+  const classified = classifyKvsRemoteControlResponse({
+    status: diagnostic.status,
+    bodySnippet: diagnostic.bodySnippet ?? null,
+    kvsErrno: diagnostic.kvsErrno ?? null,
+    location: diagnostic.location ?? null,
+    contentType: diagnostic.contentType,
+    contentLength: diagnostic.contentLengthHeader ?? null,
+    error: diagnostic.error,
+  });
+
+  return {
+    role,
+    redactedUrl: diagnostic.redactedUrl ?? '',
+    status: diagnostic.status,
+    bodySnippet: diagnostic.bodySnippet ?? null,
+    kvsErrno: diagnostic.kvsErrno ?? null,
+    location: diagnostic.location ?? null,
+    contentType: diagnostic.contentType,
+    contentLength: diagnostic.contentLengthHeader ?? null,
+    sentReferer: diagnostic.sentReferer,
+    classification: classified.code,
+    evidence: classified.evidence,
+    error: diagnostic.error,
+  };
+}
+
+function pickPrimaryKvsClassification(
+  noHeadersReq: RemoteControlRequestReport,
+  withHeadersReq: RemoteControlRequestReport | null
+): { code: KvsDiagnosticCode; evidence: string } {
+  const candidates = withHeadersReq ? [withHeadersReq, noHeadersReq] : [noHeadersReq];
+  const okHit = candidates.find((c) => c.classification === 'ok');
+  if (okHit) return { code: okHit.classification, evidence: okHit.evidence };
+
+  const concreteHit = candidates.find((c) => c.classification !== 'inconclusivo');
+  if (concreteHit) {
+    return { code: concreteHit.classification, evidence: concreteHit.evidence };
+  }
+
+  return {
+    code: 'inconclusivo',
+    evidence: noHeadersReq.evidence,
+  };
+}
+
 async function runSingleAttempt(
   url: string,
   headers: Record<string, string>,
   sentReferer: string | null,
-  fetchWithRedirects: typeof safeFetchWithRedirects
+  fetchWithRedirects: typeof safeFetchWithRedirects,
+  options: { captureRaw120?: boolean } = {}
 ): Promise<InternalAttemptResult> {
+  const redactedUrl = redactDiagnosticUrl(url);
   try {
     const { response, finalUrl } = await fetchWithRedirects(url, {
       headers,
@@ -255,23 +533,59 @@ async function runSingleAttempt(
     });
     const acao = response.headers.get('access-control-allow-origin');
     const contentType = response.headers.get('content-type');
+    const contentLengthHeader = response.headers.get('content-length');
     const contentLength = parseHeaderContentLength(response);
+    const kvsErrno = response.headers.get('kvs-errno');
+    const location = response.headers.get('location');
     const cspHeader = response.headers.get('content-security-policy');
     const xFrameOptions = response.headers.get('x-frame-options');
     let firstLine: string | null = null;
+    let bodySnippet: string | null = null;
     let manifestText: string | null = null;
     let cloudflareBlocked = false;
 
-    if (response.status === 200) {
+    if (options.captureRaw120) {
+      const bytes = await readFirstBytesSafely(response, DIAGNOSTIC_BODY_SNIPPET_BYTES);
+      bodySnippet = decodeBodySnippet120(bytes, contentType);
+      if (bodySnippet) {
+        const line = bodySnippet
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\uFEFF/, '').trim())
+          .find((l) => l.length > 0);
+        firstLine = line ?? null;
+      }
+      if (response.status !== 200 && bodySnippet && isCloudflareBlockedBody(bodySnippet)) {
+        cloudflareBlocked = true;
+      }
+    } else if (response.status === 200) {
       const inspected = await read200InspectionSafely(response, contentType);
       firstLine = inspected.firstLine;
+      bodySnippet = inspected.firstLine
+        ? inspected.firstLine.slice(0, DIAGNOSTIC_BODY_SNIPPET_BYTES)
+        : null;
       manifestText = inspected.manifestText;
     } else {
       const errSnippet = await readTextSnippetSafely(response, contentType);
-      if (errSnippet && isCloudflareBlockedBody(errSnippet)) {
-        cloudflareBlocked = true;
+      if (errSnippet) {
+        bodySnippet = errSnippet.slice(0, DIAGNOSTIC_BODY_SNIPPET_BYTES);
+        if (isCloudflareBlockedBody(errSnippet)) {
+          cloudflareBlocked = true;
+        }
       }
     }
+
+    const kvsResult = options.captureRaw120
+      ? classifyKvsRemoteControlResponse({
+          status: response.status,
+          bodySnippet,
+          kvsErrno,
+          location,
+          contentType,
+          contentLength: contentLengthHeader,
+          error: null,
+        })
+      : null;
+
     return {
       diagnostic: {
         status: response.status,
@@ -279,10 +593,21 @@ async function runSingleAttempt(
         accessControlAllowOrigin: acao,
         hasAcao: Boolean(acao && acao.trim().length > 0),
         firstLine,
+        bodySnippet,
+        kvsErrno,
+        location,
         contentType,
         contentLength,
+        contentLengthHeader,
         sentReferer,
         error: null,
+        redactedUrl,
+        ...(kvsResult
+          ? {
+              kvsClassification: kvsResult.code,
+              kvsEvidence: kvsResult.evidence,
+            }
+          : {}),
       },
       cspHeader,
       xFrameOptions,
@@ -291,6 +616,8 @@ async function runSingleAttempt(
       manifestText,
     };
   } catch (err) {
+    const errorMessage =
+      err instanceof Error ? err.message : 'Falha de rede ao consultar origem.';
     return {
       diagnostic: {
         status: null,
@@ -298,10 +625,21 @@ async function runSingleAttempt(
         accessControlAllowOrigin: null,
         hasAcao: false,
         firstLine: null,
+        bodySnippet: null,
+        kvsErrno: null,
+        location: null,
         contentType: null,
         contentLength: null,
+        contentLengthHeader: null,
         sentReferer,
-        error: err instanceof Error ? err.message : 'Falha de rede ao consultar origem.',
+        error: errorMessage,
+        redactedUrl,
+        ...(options.captureRaw120
+          ? {
+              kvsClassification: 'inconclusivo' as const,
+              kvsEvidence: `Falha de rede/requisição sem status HTTP (${errorMessage}).`,
+            }
+          : {}),
       },
       cspHeader: null,
       xFrameOptions: null,
@@ -435,7 +773,7 @@ export function classifySourceDiagnostic(
   cloudflareServerBlocked = false
 ): {
   verdict: SourceTestVerdict;
-  verdictLabel: 'direto ok' | 'proxy necessário' | 'bloqueado';
+  verdictLabel: 'direto ok' | 'proxy necessário' | 'bloqueado' | 'inconclusivo';
   verdictReason: string;
 } {
   if (detectedKind === 'iframe') {
@@ -766,10 +1104,178 @@ export async function diagnoseVideoSource(
     };
   }
 
-  const targetUrl = new URL(urlCheck.normalizedUrl);
+  const rawTargetUrl = urlCheck.normalizedUrl;
+  const targetUrl = new URL(rawTargetUrl);
   const effectiveCustomReferer = parsedPipe.customReferer ?? input.sourceReferer ?? null;
   const effectiveCustomOrigin = parsedPipe.customOrigin ?? null;
   const effectiveCustomUserAgent = parsedPipe.customUserAgent ?? null;
+
+  if (isRemoteControlEndpointUrl(rawTargetUrl)) {
+    const cdnHost = normalizeRemoteControlHostname(targetUrl.hostname);
+    const cv3Raw = extractRawQueryParam(rawTargetUrl, 'cv3');
+    const hasCv3 = cv3Raw !== null && cv3Raw.trim().length > 0;
+
+    let originRefererFromMap: string | null = null;
+    if (hasCv3) {
+      const candidates = [
+        effectiveCustomReferer,
+        resolveUpstreamReferer(targetUrl),
+      ];
+      for (const candidate of candidates) {
+        if (!candidate || !candidate.trim()) continue;
+        const check = validateHttpUrl(candidate);
+        if (!check.valid || !check.normalizedUrl) continue;
+        try {
+          const refHost = normalizeRemoteControlHostname(new URL(check.normalizedUrl).hostname);
+          if (refHost && refHost !== cdnHost) {
+            originRefererFromMap = check.normalizedUrl;
+            break;
+          }
+        } catch {
+          // ignore invalid candidate
+        }
+      }
+    }
+
+    const refererStrategy: RemoteControlDiagnosticReport['refererStrategy'] = !hasCv3
+      ? 'absent_no_variation'
+      : originRefererFromMap
+        ? 'cv3_origin_from_map'
+        : 'cv3_no_origin_configured';
+
+    const noHeadersRes = await runSingleAttempt(
+      rawTargetUrl,
+      {},
+      null,
+      fetchWithRedirects,
+      { captureRaw120: true }
+    );
+
+    const mediaHeaders: Record<string, string> = {
+      'User-Agent': effectiveCustomUserAgent || BROWSER_UA,
+      Accept: '*/*',
+    };
+    if (originRefererFromMap) {
+      mediaHeaders['Referer'] = originRefererFromMap;
+    }
+    if (effectiveCustomOrigin) {
+      mediaHeaders['Origin'] = effectiveCustomOrigin;
+    }
+
+    const withHeadersRes = await runSingleAttempt(
+      rawTargetUrl,
+      mediaHeaders,
+      originRefererFromMap,
+      fetchWithRedirects,
+      { captureRaw120: true }
+    );
+
+    const endpointBase = `${targetUrl.origin}${targetUrl.pathname}`;
+    const versionUrl = `${endpointBase}?action=version`;
+    const timeUrl = `${endpointBase}?action=time`;
+
+    const versionRes = await runSingleAttempt(
+      versionUrl,
+      { 'User-Agent': effectiveCustomUserAgent || BROWSER_UA, Accept: '*/*' },
+      null,
+      fetchWithRedirects,
+      { captureRaw120: true }
+    );
+    const timeRes = await runSingleAttempt(
+      timeUrl,
+      { 'User-Agent': effectiveCustomUserAgent || BROWSER_UA, Accept: '*/*' },
+      null,
+      fetchWithRedirects,
+      { captureRaw120: true }
+    );
+
+    const versionBodyTrimmed = (versionRes.diagnostic.bodySnippet ?? '').trim();
+    const versionMatchesExpected =
+      versionRes.diagnostic.status === 200 && versionBodyTrimmed === '5.3.0';
+    const versionNote = versionMatchesExpected
+      ? 'action=version respondeu HTTP 200 com "5.3.0" (confirma resposta do endpoint público pelo caminho testado, sem comprovar acesso às rotas de mídia).'
+      : `action=version retornou HTTP ${versionRes.diagnostic.status ?? 'erro'} (corpo: ${versionBodyTrimmed || 'vazio'}).`;
+
+    const timeBodyTrimmed = (timeRes.diagnostic.bodySnippet ?? '').trim();
+    const cdnEpochSeconds =
+      timeRes.diagnostic.status === 200 && /^\d{9,12}$/.test(timeBodyTrimmed)
+        ? Number(timeBodyTrimmed)
+        : null;
+    const rawUrlTime = extractRawQueryParam(rawTargetUrl, 'time');
+    const urlTimeSeconds =
+      rawUrlTime !== null && /^\d{9,12}$/.test(rawUrlTime.trim())
+        ? Number(rawUrlTime.trim())
+        : null;
+
+    const clock: RemoteControlClockReport =
+      cdnEpochSeconds !== null && urlTimeSeconds !== null
+        ? {
+            status: 'ok',
+            cdnEpochSeconds,
+            urlTimeSeconds,
+            diffSeconds: cdnEpochSeconds - urlTimeSeconds,
+            note: `Diferença calculada pelo relógio do CDN: ${cdnEpochSeconds - urlTimeSeconds}s (CDN=${cdnEpochSeconds}, time=${urlTimeSeconds}).`,
+          }
+        : {
+            status: 'inconclusivo',
+            cdnEpochSeconds,
+            urlTimeSeconds,
+            diffSeconds: null,
+            note:
+              cdnEpochSeconds === null
+                ? 'action=time não retornou um epoch válido; comparação inconclusiva (relógio local não utilizado).'
+                : 'Parâmetro time da URL ausente ou inválido; comparação inconclusiva.',
+          };
+
+    const noHeadersReq = pickKvsRequestReport('media_no_headers', noHeadersRes);
+    const withHeadersReq = pickKvsRequestReport('media_with_headers', withHeadersRes);
+    const versionReq = pickKvsRequestReport('version', versionRes);
+    const timeReq = pickKvsRequestReport('time', timeRes);
+
+    const primary = pickPrimaryKvsClassification(noHeadersReq, withHeadersReq);
+
+    const verdict: SourceTestVerdict =
+      primary.code === 'ok'
+        ? 'direto_ok'
+        : primary.code === 'inconclusivo'
+          ? 'inconclusivo'
+          : 'bloqueado';
+    const verdictLabel: SourceTestReport['verdictLabel'] =
+      verdict === 'direto_ok'
+        ? 'direto ok'
+        : verdict === 'inconclusivo'
+          ? 'inconclusivo'
+          : 'bloqueado';
+
+    const remoteControlDiagnostic: RemoteControlDiagnosticReport = {
+      classification: primary.code,
+      evidence: primary.evidence,
+      hasCv3,
+      refererStrategy,
+      versionCheck: {
+        matchesExpected: versionMatchesExpected,
+        note: versionNote,
+      },
+      clock,
+      requests: [noHeadersReq, withHeadersReq, versionReq, timeReq],
+    };
+
+    return {
+      slot: input.slot,
+      label,
+      url: redactDiagnosticUrl(rawTargetUrl),
+      detectedKind,
+      noHeaders: noHeadersRes.diagnostic,
+      withHeaders: withHeadersRes.diagnostic,
+      verdict,
+      verdictLabel,
+      verdictReason: `[${primary.code}] ${primary.evidence}`,
+      isExpirable: true,
+      expirableReason: 'URL remote_control.php assinada; expiração depende do relógio e TTL do CDN.',
+      remoteControlDiagnostic,
+    };
+  }
+
   const refererCandidates = resolveUpstreamRefererCandidates(
     targetUrl,
     undefined,
