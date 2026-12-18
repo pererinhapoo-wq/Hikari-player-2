@@ -17,8 +17,9 @@ import {
   isDirectBCdnHlsSource,
   isFragmentStaleForSeek,
 } from '@/lib/hls-playback';
+import { rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
-import { rewriteM3u8Playlist } from '@/lib/proxy-signing';
+import { handleProxyStreamRequest } from '@/lib/stream-proxy';
 import { isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
 
 const BCDN_SAMPLE_URL =
@@ -77,8 +78,8 @@ function makeEpisodeRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek', () => {
-  it('1. classifica exclusivamente subdomínios válidos *.b-cdn.net HLS como provider bcdn direto', () => {
+describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fallback controlado e otimizações', () => {
+  it('1. reproduz *.b-cdn.net HLS direto sem headers customizados e gera proxyPlayUrl assinado quando force_proxy !== false', () => {
     expect(isBCdnHost('doce-de-leite-vegano.b-cdn.net')).toBe(true);
     expect(isBCdnHost('VZ-123.B-CDN.NET.')).toBe(true);
     expect(isBCdnHost('b-cdn.net')).toBe(false);
@@ -88,150 +89,199 @@ describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek'
     expect(isBCdnUrl('ftp://doce-de-leite-vegano.b-cdn.net/stream.m3u8')).toBe(false);
 
     const direct = normalizeVideoSource(BCDN_SAMPLE_URL, 1);
-    expect(direct?.kind).toBe('hls');
     expect(direct?.provider).toBe('bcdn');
+    expect(direct?.kind).toBe('hls');
     expect(direct?.needsProxy).toBe(false);
-    expect(direct?.requiresServerResolve).toBe(false);
-    expect(direct?.formatLabel).toBe('B-CDN · HLS');
 
-    // URL com headers customizados explícitos via pipe continua utilizando proxy
-    const piped = normalizeVideoSource(`${BCDN_SAMPLE_URL}|Referer=https://site.example/`, 1);
-    expect(piped?.provider).toBe('bcdn');
-    expect(piped?.needsProxy).toBe(true);
+    // Sem source_referer e force_proxy padrão (true/null): começa direto e expõe proxyPlayUrl assinado para fallback único
+    const epDefault = buildPublicEpisodeResult(makeEpisodeRow({ video_url: BCDN_SIGNED_URL }) as any);
+    expect(epDefault.status).toBe('ok');
+    if (epDefault.status !== 'ok') return;
+    const srcDefault = epDefault.episode.sources[0];
+    expect(srcDefault.provider).toBe('bcdn');
+    expect(srcDefault.needsProxy).toBe(false);
+    expect(srcDefault.playUrl).toBe(BCDN_SIGNED_URL);
+    expect(srcDefault.proxyPlayUrl).toMatch(/^\/api\/proxy\/stream\?/);
 
-    // MP4 em *.b-cdn.net não é alterado pelo fluxo exclusivo HLS
+    const parsedFallback = new URL(`http://localhost${srcDefault.proxyPlayUrl}`);
+    expect(parsedFallback.searchParams.get('url')).toBe(BCDN_SIGNED_URL);
+    expect(
+      verifyProxySignature(
+        parsedFallback.searchParams.get('url') ?? '',
+        parsedFallback.searchParams.get('exp'),
+        parsedFallback.searchParams.get('sig')
+      )
+    ).toBe(true);
+
+    // force_proxy=false explícito: estritamente direto, sem proxyPlayUrl
+    const epDirectOnly = buildPublicEpisodeResult(
+      makeEpisodeRow({ video_url: BCDN_SIGNED_URL, force_proxy: false }) as any
+    );
+    expect(epDirectOnly.status).toBe('ok');
+    if (epDirectOnly.status !== 'ok') return;
+    const srcDirectOnly = epDirectOnly.episode.sources[0];
+    expect(srcDirectOnly.needsProxy).toBe(false);
+    expect(srcDirectOnly.proxyPlayUrl).toBeUndefined();
+    expect(canUseProxyFallback(srcDirectOnly, 'direct', false)).toBe(false);
+
+    // MP4 em *.b-cdn.net não é alterado pelo fluxo HLS
     const bcdnMp4 = normalizeVideoSource('https://cdn.b-cdn.net/video.mp4', 1);
     expect(bcdnMp4?.kind).toBe('mp4');
     expect(bcdnMp4?.provider).toBe('direct');
     expect(bcdnMp4?.needsProxy).toBe(true);
   });
 
-  it('2. entrega *.b-cdn.net HLS direto sem proxyPlayUrl automático mesmo com force_proxy=true ou source_referer genérico', () => {
-    const publicEp = buildPublicEpisodeResult(
+  it('2. envia imediatamente via proxy assinado quando há source_referer no episódio ou headers via pipe', () => {
+    // source_referer salvo no banco (necessário para hotlink/referer protection na BunnyCDN)
+    const epWithDbReferer = buildPublicEpisodeResult(
       makeEpisodeRow({
         video_url: BCDN_SIGNED_URL,
-        force_proxy: true,
-        source_referer: 'https://legacy-referer.example/',
+        force_proxy: false,
+        source_referer: 'https://www.anitube.biz/',
       }) as any
     );
-    expect(publicEp.status).toBe('ok');
-    if (publicEp.status !== 'ok') return;
+    expect(epWithDbReferer.status).toBe('ok');
+    if (epWithDbReferer.status !== 'ok') return;
+    const srcDbRef = epWithDbReferer.episode.sources[0];
+    expect(srcDbRef.provider).toBe('bcdn');
+    expect(srcDbRef.needsProxy).toBe(true);
+    expect(srcDbRef.playUrl).toMatch(/^\/api\/proxy\/stream\?/);
+    expect(srcDbRef.proxyPlayUrl).toBeUndefined();
+    expect('rawUrl' in srcDbRef).toBe(false);
+    const parsedDbRef = new URL(`http://localhost${srcDbRef.playUrl}`);
+    expect(parsedDbRef.searchParams.get('ref')).toBe('https://www.anitube.biz/');
+    expect(parsedDbRef.searchParams.get('rsig')).toBeTruthy();
 
-    const src = publicEp.episode.sources[0];
-    expect(src.provider).toBe('bcdn');
-    expect(src.kind).toBe('hls');
-    expect(src.needsProxy).toBe(false);
-    expect(src.playUrl).toBe(BCDN_SIGNED_URL);
-    expect(src.proxyPlayUrl).toBeUndefined();
-
-    // Sem proxyPlayUrl automático, não há redirecionamento indevido para /api/proxy/stream
-    expect(canUseProxyFallback(src, 'direct', false)).toBe(false);
+    // Pipe headers explícitos (Referer, Origin, User-Agent)
+    const pipedUrl = `${BCDN_SIGNED_URL}|Referer=https://player.example/&Origin=https://player.example&User-Agent=CustomUA/1.0`;
+    const epWithPipe = buildPublicEpisodeResult(makeEpisodeRow({ video_url: pipedUrl }) as any);
+    expect(epWithPipe.status).toBe('ok');
+    if (epWithPipe.status !== 'ok') return;
+    const srcPipe = epWithPipe.episode.sources[0];
+    expect(srcPipe.needsProxy).toBe(true);
+    const parsedPipe = new URL(`http://localhost${srcPipe.playUrl}`);
+    expect(parsedPipe.searchParams.get('ref')).toBe('https://player.example/');
+    expect(parsedPipe.searchParams.get('orig')).toBe('https://player.example');
+    expect(parsedPipe.searchParams.get('ua')).toBe('CustomUA/1.0');
   });
 
-  it('3. preserva tokens e parâmetros assinados (token, expires, bcdn_token) no modo direto e na reescrita M3U8', () => {
-    const publicEp = buildPublicEpisodeResult(makeEpisodeRow({ video_url: BCDN_SIGNED_URL }) as any);
-    expect(publicEp.status).toBe('ok');
-    if (publicEp.status !== 'ok') return;
-    const directUrl = new URL(publicEp.episode.sources[0].playUrl);
-    expect(directUrl.searchParams.get('token')).toBe('secret-bunny-token');
-    expect(directUrl.searchParams.get('expires')).toBe('1999999999');
-    expect(directUrl.searchParams.get('bcdn_token')).toBe('secret-bcdn-tok');
+  it('3. proxy preserva Referer, Origin, User-Agent, Range (206) e query assinada em manifesto, playlist e segmentos', async () => {
+    const ep = buildPublicEpisodeResult(
+      makeEpisodeRow({
+        video_url: `${BCDN_SIGNED_URL}|Referer=https://player.example/&Origin=https://player.example&User-Agent=BunnyTestUA/1.0`,
+      }) as any
+    );
+    expect(ep.status).toBe('ok');
+    if (ep.status !== 'ok') return;
+    const proxyPath = ep.episode.sources[0].playUrl;
 
+    const seenHeaders: Array<{ url: string; headers: Record<string, string> }> = [];
+    const masterPlaylist = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\n720p/index.m3u8\n';
+    const mediaPlaylist = '#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n';
+    const fakeTs = new Uint8Array([0x47, 0x40, 0x00, 0x10, 0x00, 0x00]);
+
+    const fakeFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenHeaders.push({ url, headers: { ...headers } });
+      if (url.includes('playlist.m3u8')) {
+        return {
+          finalUrl: url,
+          response: new Response(masterPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      if (url.includes('720p/index.m3u8')) {
+        return {
+          finalUrl: url,
+          response: new Response(mediaPlaylist, {
+            status: 200,
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          }),
+        };
+      }
+      return {
+        finalUrl: url,
+        response: new Response(fakeTs, {
+          status: 206,
+          headers: {
+            'content-type': 'video/mp2t',
+            'content-range': 'bytes 0-5/100',
+            'accept-ranges': 'bytes',
+          },
+        }),
+      };
+    });
+
+    // Manifesto mestre
+    const masterRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${proxyPath}`),
+      { fetchWithRedirects: fakeFetch }
+    );
+    expect(masterRes.status).toBe(200);
+    const rewrittenMaster = await masterRes.text();
+    const variantLine = rewrittenMaster.split('\n').find((l) => l.startsWith('/api/proxy/stream?'))!;
+    const variantParsed = new URL(`http://localhost${variantLine}`);
+    const variantTarget = new URL(variantParsed.searchParams.get('url')!);
+    expect(variantTarget.searchParams.get('token')).toBe('secret-bunny-token');
+    expect(variantTarget.searchParams.get('expires')).toBe('1999999999');
+    expect(variantTarget.searchParams.get('bcdn_token')).toBe('secret-bcdn-tok');
+    expect(variantParsed.searchParams.get('ref')).toBe('https://player.example/');
+    expect(variantParsed.searchParams.get('orig')).toBe('https://player.example');
+    expect(variantParsed.searchParams.get('ua')).toBe('BunnyTestUA/1.0');
+
+    // Playlist de mídia
+    const variantRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${variantLine}`),
+      { fetchWithRedirects: fakeFetch }
+    );
+    expect(variantRes.status).toBe(200);
+    const rewrittenMedia = await variantRes.text();
+    const segLine = rewrittenMedia.split('\n').find((l) => l.startsWith('/api/proxy/stream?'))!;
+    const segTarget = new URL(new URL(`http://localhost${segLine}`).searchParams.get('url')!);
+    expect(segTarget.searchParams.get('token')).toBe('secret-bunny-token');
+    expect(segTarget.searchParams.get('expires')).toBe('1999999999');
+    expect(segTarget.searchParams.get('bcdn_token')).toBe('secret-bcdn-tok');
+
+    // Segmento com Range -> 206 Partial Content
+    const segRes = await handleProxyStreamRequest(
+      new Request(`http://localhost${segLine}`, { headers: { Range: 'bytes=0-5' } }),
+      { fetchWithRedirects: fakeFetch }
+    );
+    expect(segRes.status).toBe(206);
+    expect(segRes.headers.get('content-range')).toBe('bytes 0-5/100');
+    expect(seenHeaders[0].headers['Referer']).toBe('https://player.example/');
+    expect(seenHeaders[0].headers['Origin']).toBe('https://player.example');
+    expect(seenHeaders[0].headers['User-Agent']).toBe('BunnyTestUA/1.0');
+    expect(seenHeaders[2].headers['Referer']).toBe('https://player.example/');
+    expect(seenHeaders[2].headers['Range']).toBe('bytes=0-5');
+
+    // Reescrita direta via rewriteM3u8Playlist mantém parâmetros assinados
     const rewritten = rewriteM3u8Playlist(
       '#EXTM3U\n#EXTINF:4.0,\n720p/seg0.ts\n#EXT-X-ENDLIST',
       BCDN_SIGNED_URL,
       (resolved) => `/api/proxy/stream?url=${encodeURIComponent(resolved)}`
     );
     const line = rewritten.split('\n').find((l) => l.startsWith('/api/proxy/stream?'))!;
-    const targetParam = new URL(`http://localhost${line}`).searchParams.get('url')!;
-    const target = new URL(targetParam);
+    const target = new URL(new URL(`http://localhost${line}`).searchParams.get('url')!);
     expect(target.searchParams.get('token')).toBe('secret-bunny-token');
     expect(target.searchParams.get('expires')).toBe('1999999999');
     expect(target.searchParams.get('bcdn_token')).toBe('secret-bcdn-tok');
   });
 
-  it('4. quando proxyPlayUrl é explicitamente fornecido e há falha não-403 persistente, permite no máximo 1 fallback controlado sem loop', () => {
-    const explicitFallbackSrc = {
+  it('4. HTTP 401/403/451 tenta 1 fallback_proxy se houver proxyPlayUrl válido e faz failover sem loop quando esgotado', () => {
+    const srcWithFallback = {
       provider: 'bcdn',
       kind: 'hls' as const,
       playUrl: BCDN_SAMPLE_URL,
       proxyPlayUrl: '/api/proxy/stream?url=mock',
     };
 
-    expect(canUseProxyFallback(explicitFallbackSrc, 'direct', false)).toBe(true);
-    expect(canUseProxyFallback(explicitFallbackSrc, 'direct', true)).toBe(false);
-    expect(canUseProxyFallback(explicitFallbackSrc, 'proxy', false)).toBe(false);
-
-    // Timeout de manifesto em bcdn tenta 1 retry direto antes de fallback_proxy
-    const firstTimeout = decideHlsErrorAction({
-      source: explicitFallbackSrc,
-      strategy: 'direct',
-      alreadyAttemptedDirect: false,
-      alreadyAttemptedProxy: false,
-      networkRetriesUsed: 0,
-      mediaRecoveriesUsed: 0,
-      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
-      diagnostic: {
-        category: 'timeout',
-        type: 'networkError',
-        details: 'manifestLoadTimeOut',
-        httpCode: null,
-        url: null,
-        userMessage: 'Tempo esgotado ao carregar o stream.',
-      },
-    });
-    expect(firstTimeout.action).toBe('retry_load');
-
-    // Após esgotar o retry direto, realiza 1 tentativa controlada via proxy
-    const afterExhausted = decideHlsErrorAction({
-      source: explicitFallbackSrc,
-      strategy: 'direct',
-      alreadyAttemptedDirect: false,
-      alreadyAttemptedProxy: false,
-      networkRetriesUsed: 1,
-      mediaRecoveriesUsed: 0,
-      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
-      diagnostic: {
-        category: 'timeout',
-        type: 'networkError',
-        details: 'manifestLoadTimeOut',
-        httpCode: null,
-        url: null,
-        userMessage: 'Tempo esgotado ao carregar o stream.',
-      },
-    });
-    expect(afterExhausted.action).toBe('fallback_proxy');
-
-    // Após tentativa única via proxy, vai direto para failover (sem loop)
-    const afterProxy = decideHlsErrorAction({
-      source: explicitFallbackSrc,
-      strategy: 'proxy',
-      alreadyAttemptedDirect: false,
-      alreadyAttemptedProxy: true,
-      networkRetriesUsed: 1,
-      mediaRecoveriesUsed: 0,
-      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
-      diagnostic: {
-        category: 'network',
-        type: 'networkError',
-        details: 'manifestLoadError',
-        httpCode: null,
-        url: null,
-        userMessage: 'Falha de rede ao carregar a transmissão HLS.',
-      },
-    });
-    expect(afterProxy.action).toBe('failover');
-  });
-
-  it('5. HTTP 401/403/451 em *.b-cdn.net faz failover imediato sem retries e sem acionar fallback_proxy', () => {
     for (const code of [401, 403, 451]) {
-      const action = decideHlsErrorAction({
-        source: {
-          provider: 'bcdn',
-          kind: 'hls',
-          playUrl: BCDN_SAMPLE_URL,
-          proxyPlayUrl: '/api/proxy/stream?url=mock',
-        },
+      // Direto -> 1 tentativa controlada via proxy (sem retry inútil)
+      const directAction = decideHlsErrorAction({
+        source: srcWithFallback,
         strategy: 'direct',
         alreadyAttemptedDirect: false,
         alreadyAttemptedProxy: false,
@@ -247,11 +297,98 @@ describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek'
           userMessage: 'Fonte indisponível por restrição de acesso.',
         },
       });
-      expect(action.action).toBe('failover');
+      expect(directAction.action).toBe('fallback_proxy');
+
+      // Após tentar proxy (ou já em estratégia proxy) -> failover imediato, zero loop
+      const afterProxyAction = decideHlsErrorAction({
+        source: srcWithFallback,
+        strategy: 'proxy',
+        alreadyAttemptedDirect: false,
+        alreadyAttemptedProxy: true,
+        networkRetriesUsed: 0,
+        mediaRecoveriesUsed: 0,
+        maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
+        diagnostic: {
+          category: 'auth_forbidden',
+          type: 'networkError',
+          details: 'manifestLoadError',
+          httpCode: code,
+          url: null,
+          userMessage: 'Fonte indisponível por restrição de acesso.',
+        },
+      });
+      expect(afterProxyAction.action).toBe('failover');
     }
+
+    // Sem proxyPlayUrl (ex.: force_proxy=false) -> failover imediato
+    const noProxyAction = decideHlsErrorAction({
+      source: { provider: 'bcdn', kind: 'hls', playUrl: BCDN_SAMPLE_URL },
+      strategy: 'direct',
+      alreadyAttemptedDirect: false,
+      alreadyAttemptedProxy: false,
+      networkRetriesUsed: 0,
+      mediaRecoveriesUsed: 0,
+      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
+      diagnostic: {
+        category: 'auth_forbidden',
+        type: 'networkError',
+        details: 'manifestLoadError',
+        httpCode: 403,
+        url: null,
+        userMessage: 'Fonte indisponível por restrição de acesso.',
+      },
+    });
+    expect(noProxyAction.action).toBe('failover');
   });
 
-  it('6. mantém preconnect/dns-prefetch sem tokens, LoadPolicies v1.7.5, telemetria sanitizada e seek com descarte de fragmentos obsoletos', () => {
+  it('5. erro fatal de manifesto/playlist em direto com proxyPlayUrl faz 1 fallback controlado; 404 faz failover imediato', () => {
+    const srcWithFallback = {
+      provider: 'bcdn',
+      kind: 'hls' as const,
+      playUrl: BCDN_SAMPLE_URL,
+      proxyPlayUrl: '/api/proxy/stream?url=mock',
+    };
+
+    const manifestTimeout = decideHlsErrorAction({
+      source: srcWithFallback,
+      strategy: 'direct',
+      alreadyAttemptedDirect: false,
+      alreadyAttemptedProxy: false,
+      networkRetriesUsed: 0,
+      mediaRecoveriesUsed: 0,
+      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
+      diagnostic: {
+        category: 'timeout',
+        type: 'networkError',
+        details: 'manifestLoadTimeOut',
+        httpCode: null,
+        url: null,
+        userMessage: 'Tempo esgotado ao carregar o stream.',
+      },
+    });
+    expect(manifestTimeout.action).toBe('fallback_proxy');
+
+    const notFound = decideHlsErrorAction({
+      source: srcWithFallback,
+      strategy: 'direct',
+      alreadyAttemptedDirect: false,
+      alreadyAttemptedProxy: false,
+      networkRetriesUsed: 0,
+      mediaRecoveriesUsed: 0,
+      maxNetworkRetries: BCDN_MAX_RECOVERY_RETRIES,
+      diagnostic: {
+        category: 'not_found',
+        type: 'networkError',
+        details: 'manifestLoadError',
+        httpCode: 404,
+        url: null,
+        userMessage: 'Arquivo de vídeo não encontrado nesta fonte.',
+      },
+    });
+    expect(notFound.action).toBe('failover');
+  });
+
+  it('6. mantém otimizações HLS.js v1.7.5 (preconnect sem token, LoadPolicies, seek com cancelamento de retry) e remove mensagem antiga sem quebrar fallback', () => {
     const links = getActiveSourcePreconnectLinks([
       {
         provider: 'bcdn',
@@ -295,7 +432,6 @@ describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek'
     expect(loading.origin).not.toContain('SECRET');
     expect(getSafeRequestOrigin('/api/proxy/stream?url=https%3A%2F%2Fvz-123.b-cdn.net%2Fseg0.ts%3Ftoken%3DSECRET')).toBe('proxy:https://vz-123.b-cdn.net');
 
-    // Seek 1m -> 5m: descarta fragmentos antigos e cancela retry pendente
     expect(isFragmentStaleForSeek({ start: 56, end: 62 }, 300)).toBe(true);
     expect(isFragmentStaleForSeek({ start: 298, end: 304 }, 300)).toBe(false);
     expect(doesFragmentCoverTime({ start: 298, end: 304 }, 300)).toBe(true);
@@ -327,17 +463,17 @@ describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek'
     } finally {
       vi.useRealTimers();
     }
-  });
 
-  it('7. remove a mensagem visível "Tentando reprodução via proxy do servidor..." do EpisodePlayer', () => {
     const playerSource = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
       'utf8'
     );
     expect(playerSource).not.toContain('Tentando reprodução via proxy do servidor...');
+    expect(playerSource).toContain("switchReason: 'proxy_fallback'");
+    expect(playerSource).toContain('url: source.proxyPlayUrl');
   });
 
-  it('8. preserva integralmente AniStream, Latencywriter e remote_control.php', () => {
+  it('7. preserva integralmente AniStream, Latencywriter e remote_control.php', () => {
     const anistream = normalizeVideoSource(ANISTREAM_URL, 1);
     expect(anistream?.provider).toBe('anistream');
     expect(anistream?.needsProxy).toBe(false);
@@ -351,7 +487,6 @@ describe('B-CDN (*.b-cdn.net) HLS direto, sem fallback indevido, startup e seek'
     expect(rc?.kind).toBe('mp4');
     expect(rc?.needsProxy).toBe(false);
 
-    // Latencywriter mantém fallback_proxy automático via force_proxy quando direto falha com 403
     const lwEp = buildPublicEpisodeResult(makeEpisodeRow({ video_url: LW_URL, force_proxy: true }) as any);
     expect(lwEp.status).toBe('ok');
     if (lwEp.status !== 'ok') return;

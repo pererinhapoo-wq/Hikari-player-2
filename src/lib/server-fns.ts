@@ -356,9 +356,6 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         // Ignora URL inválida ao resolver referer
       }
     }
-    const hasExplicitPipeHeaders = Boolean(
-      src.customReferer || src.customOrigin || src.customUserAgent
-    );
     const hasCustomProxyHeaders = Boolean(
       customRefererForProxy || customOriginForProxy || customUserAgentForProxy
     );
@@ -371,7 +368,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
         : src.provider === 'anistream'
           ? Boolean(hasCustomProxyHeaders)
           : src.provider === 'bcdn'
-            ? Boolean(hasExplicitPipeHeaders)
+            ? Boolean(hasCustomProxyHeaders)
             : src.provider === 'remote_control'
               ? Boolean(hasCustomProxyHeaders)
               : forceProxyFlag !== false && src.needsProxy);
@@ -391,7 +388,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
           : src.resolvedUrl;
     const proxyPlayUrl =
       !shouldProxy &&
-      src.provider === 'latencywriter' &&
+      (src.provider === 'latencywriter' || src.provider === 'bcdn') &&
       src.kind === 'hls' &&
       forceProxyFlag !== false
         ? resolveProxyPlayUrl(
