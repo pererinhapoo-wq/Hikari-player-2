@@ -225,11 +225,40 @@ export function resolveLatencywriterDirectRequestUrl(
   fragBaseUrl?: string | null
 ): string {
   let nextUrl = requestUrl;
+  const isAudio =
+    (fragBaseUrl &&
+      (fragBaseUrl.toLowerCase().includes('/hls2-c/') ||
+        fragBaseUrl.toLowerCase().includes('index-a1.m3u8'))) ||
+    (masterBaseUrl &&
+      (masterBaseUrl.toLowerCase().includes('/hls2-c/') ||
+        masterBaseUrl.toLowerCase().includes('index-a1.m3u8'))) ||
+    requestUrl.toLowerCase().includes('/hls2-c/') ||
+    requestUrl.toLowerCase().includes('index-a1.m3u8') ||
+    requestUrl.toLowerCase().includes('_audio');
+
   if (fragBaseUrl && isLatencywriterUplinkUrl(fragBaseUrl)) {
     nextUrl = resolveLatencywriterAuthorizedUrl(nextUrl, fragBaseUrl);
+    return nextUrl;
   }
-  if (masterBaseUrl && isLatencywriterUplinkUrl(masterBaseUrl)) {
+
+  if (
+    isAudio &&
+    masterBaseUrl &&
+    (masterBaseUrl.toLowerCase().includes('/hls2-c/') ||
+      masterBaseUrl.toLowerCase().includes('index-a1.m3u8')) &&
+    isLatencywriterUplinkUrl(masterBaseUrl)
+  ) {
     nextUrl = resolveLatencywriterAuthorizedUrl(nextUrl, masterBaseUrl);
+    return nextUrl;
+  }
+
+  if (!isAudio && masterBaseUrl && isLatencywriterUplinkUrl(masterBaseUrl)) {
+    const isMasterAudio =
+      masterBaseUrl.toLowerCase().includes('/hls2-c/') ||
+      masterBaseUrl.toLowerCase().includes('index-a1.m3u8');
+    if (!isMasterAudio) {
+      nextUrl = resolveLatencywriterAuthorizedUrl(nextUrl, masterBaseUrl);
+    }
   }
   return nextUrl;
 }

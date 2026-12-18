@@ -905,41 +905,37 @@ export function EpisodePlayer({
                       if (context?.type === 'audioTrack' || frag?.type === 'audio') {
                         return true;
                       }
+                      if (fragBaseUrl && isLatencywriterUplinkUrl(fragBaseUrl)) {
+                        const lowerFrag = fragBaseUrl.toLowerCase();
+                        if (lowerFrag.includes('/hls2-c/') || lowerFrag.includes('index-a1.m3u8')) {
+                          return true;
+                        }
+                      }
+                      if (
+                        url.toLowerCase().includes('/hls2-c/') ||
+                        url.toLowerCase().includes('index-a1.m3u8') ||
+                        url.toLowerCase().includes('_audio')
+                      ) {
+                        return true;
+                      }
                       if (!latencywriterAudioBaseUrl) {
                         return false;
                       }
                       try {
-                        const reqUrl = new URL(url, latencywriterMasterBaseUrl);
+                        const reqUrl = new URL(url, latencywriterAudioBaseUrl);
                         const audioBase = new URL(latencywriterAudioBaseUrl);
-                        const videoBase = new URL(latencywriterMasterBaseUrl);
-
                         const reqPath = reqUrl.pathname.toLowerCase();
                         const audioPath = audioBase.pathname.toLowerCase();
-                        const videoPath = videoBase.pathname.toLowerCase();
+                        const audioDir = audioPath.substring(0, audioPath.lastIndexOf('/') + 1);
 
                         if (
                           reqPath.includes('index-a1.m3u8') ||
                           reqPath.includes('_audio') ||
+                          reqPath.includes('/hls2-c/') ||
                           reqPath.endsWith('.m4a') ||
-                          reqPath.endsWith('.aac')
+                          reqPath.endsWith('.aac') ||
+                          (audioDir && audioDir !== '/' && reqPath.startsWith(audioDir))
                         ) {
-                          return true;
-                        }
-
-                        const audioDir = audioPath.substring(0, audioPath.lastIndexOf('/') + 1);
-                        const videoDir = videoPath.substring(0, videoPath.lastIndexOf('/') + 1);
-
-                        if (
-                          reqUrl.hostname === audioBase.hostname &&
-                          audioDir &&
-                          audioDir !== '/' &&
-                          reqPath.startsWith(audioDir) &&
-                          reqPath !== videoDir
-                        ) {
-                          return true;
-                        }
-
-                        if (reqPath === audioPath) {
                           return true;
                         }
 
@@ -947,6 +943,7 @@ export function EpisodePlayer({
                       } catch {
                         return (
                           url.includes('index-a1.m3u8') ||
+                          url.includes('/hls2-c/') ||
                           url.includes('.m4a') ||
                           url.includes('.aac')
                         );
@@ -957,10 +954,14 @@ export function EpisodePlayer({
                       isAudioRequest && latencywriterAudioBaseUrl
                         ? latencywriterAudioBaseUrl
                         : latencywriterMasterBaseUrl;
+                    const primaryFragBaseUrl =
+                      fragBaseUrl && isLatencywriterUplinkUrl(fragBaseUrl)
+                        ? fragBaseUrl
+                        : fallbackBaseUrl;
                     const rewrittenUrl = resolveLatencywriterDirectRequestUrl(
                       url,
                       fallbackBaseUrl,
-                      fragBaseUrl
+                      primaryFragBaseUrl
                     );
                     if (rewrittenUrl !== url) {
                       context.url = rewrittenUrl;

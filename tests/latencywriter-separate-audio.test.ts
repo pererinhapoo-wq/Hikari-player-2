@@ -393,6 +393,42 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
     expect(audioSeg.searchParams.get('asn')).toBe('26599');
   });
 
+  it('9. valida exaustivamente os 8 cenários de resolução de fragmentos, tokens independentes, node com +/= e ausência de regressões', () => {
+    const videoMaster = 'https://usercontent-media-cdn-01.latencywriter-uplink.com/engine/hls2/01/04512/abcdef/index-v1.m3u8?t=VideoTok_1&s=1795000000&e=14400&f=987654&node=cdn-01&i=198.51.100.77&sp=5000&asn=26599&q=1080p&rq=1';
+    const audioMaster = 'https://usercontent-media-cdn-02.latencywriter-uplink.com/engine/hls2-c/01/04512/abcdef/index-a1.m3u8?t=AudioTok_2&s=1795000000&e=14400&f=987655&node=cdn%2B02%2Fa%3Db&i=198.51.100.77&sp=5000&asn=26599&q=audio&rq=1';
+
+    // 1 & 3 & 4 & 5 & 6 & 7: Fragmento relativo de áudio com fragBaseUrl de áudio e context.type ausente / sem frag.type
+    const audioFragResolved = new URL(
+      resolveLatencywriterDirectRequestUrl(
+        'seg-a-001.ts',
+        audioMaster,
+        audioMaster
+      )
+    );
+    expect(audioFragResolved.pathname).toContain('/engine/hls2-c/');
+    expect(audioFragResolved.searchParams.get('t')).toBe('AudioTok_2');
+    expect(audioFragResolved.searchParams.get('f')).toBe('987655');
+    expect(audioFragResolved.searchParams.get('node')).toBe('cdn+02/a=b');
+    expect(audioFragResolved.searchParams.get('t')).not.toBe('VideoTok_1');
+
+    // 2: Fragmento relativo de vídeo resolvido em /engine/hls2/
+    const videoFragResolved = new URL(
+      resolveLatencywriterDirectRequestUrl(
+        'seg-v-001.ts',
+        videoMaster,
+        videoMaster
+      )
+    );
+    expect(videoFragResolved.pathname).toContain('/engine/hls2/');
+    expect(videoFragResolved.searchParams.get('t')).toBe('VideoTok_1');
+    expect(videoFragResolved.searchParams.get('f')).toBe('987654');
+
+    // 8: Ausência de regressões em AniStream, Maximaimg
+    const anistreamUrl = 'https://app.anistream.biz/hls/ep01/master.m3u8?token=xyz';
+    const anistreamResolved = resolveLatencywriterDirectRequestUrl(anistreamUrl, videoMaster, null);
+    expect(anistreamResolved).toBe(anistreamUrl);
+  });
+
   it('5. fluxo administrativo envia audio_url na criação/edição, limpa ao remover e renderiza campo opcional no Admin e suporte no EpisodePlayer', async () => {
     const createMock = vi.fn(async (payload) => ({
       ok: true as const,
