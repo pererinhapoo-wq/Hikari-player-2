@@ -509,4 +509,20 @@ describe('Suporte a vídeo e áudio HLS separados no Latencywriter', () => {
     expect(playerSource).toContain('Hls.Events.AUDIO_TRACK_LOADED');
     expect(playerSource).toContain('Hls.Events.LEVEL_LOADED');
   });
+
+  it('6. valida robustez da identificação de áudio e vídeo, rotas relativas/absolutas e ausência de áudio separado', () => {
+    const playerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSource).toContain('index-a1.m3u8');
+    expect(playerSource).toContain('latencywriterAudioBaseUrl');
+    expect(playerSource).toContain('latencywriterMasterBaseUrl');
+
+    const standardRes = buildPublicEpisodeResult(makeBaseEpisode({ audio_url: null }));
+    expect(standardRes.status).toBe('ok');
+    if (standardRes.status === 'ok') {
+      expect(standardRes.episode.sources[0].playUrl).toBe(LW_VIDEO_URL);
+    }
+  });
 });

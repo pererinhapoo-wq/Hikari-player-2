@@ -901,8 +901,58 @@ export function EpisodePlayer({
                         ? (context as { frag?: { baseurl?: string; type?: string } }).frag
                         : undefined;
                     const fragBaseUrl = frag?.baseurl;
-                    const isAudioRequest =
-                      context?.type === 'audioTrack' || frag?.type === 'audio';
+                    const isAudioRequest = (() => {
+                      if (context?.type === 'audioTrack' || frag?.type === 'audio') {
+                        return true;
+                      }
+                      if (!latencywriterAudioBaseUrl) {
+                        return false;
+                      }
+                      try {
+                        const reqUrl = new URL(url, latencywriterMasterBaseUrl);
+                        const audioBase = new URL(latencywriterAudioBaseUrl);
+                        const videoBase = new URL(latencywriterMasterBaseUrl);
+
+                        const reqPath = reqUrl.pathname.toLowerCase();
+                        const audioPath = audioBase.pathname.toLowerCase();
+                        const videoPath = videoBase.pathname.toLowerCase();
+
+                        if (
+                          reqPath.includes('index-a1.m3u8') ||
+                          reqPath.includes('_audio') ||
+                          reqPath.endsWith('.m4a') ||
+                          reqPath.endsWith('.aac')
+                        ) {
+                          return true;
+                        }
+
+                        const audioDir = audioPath.substring(0, audioPath.lastIndexOf('/') + 1);
+                        const videoDir = videoPath.substring(0, videoPath.lastIndexOf('/') + 1);
+
+                        if (
+                          reqUrl.hostname === audioBase.hostname &&
+                          audioDir &&
+                          audioDir !== '/' &&
+                          reqPath.startsWith(audioDir) &&
+                          reqPath !== videoDir
+                        ) {
+                          return true;
+                        }
+
+                        if (reqPath === audioPath) {
+                          return true;
+                        }
+
+                        return false;
+                      } catch {
+                        return (
+                          url.includes('index-a1.m3u8') ||
+                          url.includes('.m4a') ||
+                          url.includes('.aac')
+                        );
+                      }
+                    })();
+
                     const fallbackBaseUrl =
                       isAudioRequest && latencywriterAudioBaseUrl
                         ? latencywriterAudioBaseUrl
