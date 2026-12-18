@@ -1029,6 +1029,35 @@ export function EpisodePlayer({
           });
           hlsInstanceRef.current = hls;
 
+          const hlsInstanceId = `hls_${Math.random().toString(36).slice(2, 8)}`;
+          (hls as any).__instanceId = hlsInstanceId;
+          let loadSourceCallsCount = 0;
+          const loadSourceHistory: any[] = [];
+          const originalLoadSource = hls.loadSource.bind(hls);
+          hls.loadSource = (url: string) => {
+            loadSourceCallsCount++;
+            const isBlob = url.startsWith('blob:');
+            const audioPresent = Boolean(resolvedRuntime?.audioUrl);
+            const entry = {
+              instanceId: hlsInstanceId,
+              callIndex: loadSourceCallsCount,
+              arg: sanitizeUrlForConsole(url) ?? url,
+              isBlob,
+              audioUrlPresent: audioPresent,
+              matchesGeneratedMaster: audioPresent ? (isBlob && url === finalMasterUrl) : !isBlob,
+              timestamp: new Date().toISOString().split('T')[1].slice(0, 12),
+            };
+            loadSourceHistory.push(entry);
+            console.info(`[HIKARI-LOADSOURCE-PROVE]`, entry);
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.instanceId = hlsInstanceId;
+              (window as any).__hikariPhase0Audit.loadSourceCallsCount = loadSourceCallsCount;
+              (window as any).__hikariPhase0Audit.loadSourceHistory = loadSourceHistory;
+              (window as any).__hikariPhase0Audit.lastLoadSourceArg = sanitizeUrlForConsole(url);
+            }
+            originalLoadSource(url);
+          };
+
           // Phase 0: Mandatory Manifest & Audio Audit Instrumentation
           const rawMasterContent = audioPlaylistUrl
             ? buildHlsMasterPlaylistContent(videoPlaylistUrl, audioPlaylistUrl)
@@ -1070,8 +1099,13 @@ export function EpisodePlayer({
 
           hls.on(Hls.Events.MANIFEST_LOADING, (_e: any, d: any) => {
             const url = sanitizeUrlForConsole(d?.url);
-            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { url });
-            pushAuditEvt('manifest', `MANIFEST_LOADING: ${url}`);
+            console.info('[HIKARI-PHASE0] MANIFEST_LOADING', { instanceId: hlsInstanceId, url });
+            pushAuditEvt('manifest', `MANIFEST_LOADING [${hlsInstanceId}]: ${url}`, { instanceId: hlsInstanceId, url });
+            if (typeof window !== 'undefined' && (window as any).__hikariPhase0Audit) {
+              (window as any).__hikariPhase0Audit.manifestLoadingInstanceId = hlsInstanceId;
+              (window as any).__hikariPhase0Audit.manifestLoadingUrl = url;
+              (window as any).__hikariPhase0Audit.sameInstanceLoadedBlob = hlsInstanceId === (window as any).__hikariPhase0Audit.instanceId && (d?.url?.startsWith('blob:') || finalMasterUrl.startsWith('blob:'));
+            }
           });
 
           hls.on(Hls.Events.MANIFEST_LOADED, (_e: any, d: any) => {
