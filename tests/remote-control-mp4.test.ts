@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { buildSignedProxyPath } from '@/lib/proxy-signing';
+import { applySecurityHeaders } from '@/lib/security-headers';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import { isAllowedProxyMediaUrl } from '@/lib/ssrf';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
@@ -13,6 +14,7 @@ import {
   isRemoteControlMp4Url,
   normalizeVideoSource,
 } from '@/lib/video-sources';
+import { Route as EpisodeRoute } from '@/routes/e/$id';
 
 const REMOTE_CONTROL_URL =
   'https://a72.filevideo1.com/remote_control.php?time=1766000000&cv=abc123&lr=0&cv2=def456&file=%2Fvideos%2Fanime%2Fep01.mp4&cv3=ghi789&cv4=jkl012';
@@ -226,5 +228,81 @@ describe('Compatibilidade MP4 remote_control.php', () => {
 
     const anistreamHtml = renderVideoForSlot(3);
     expect(anistreamHtml.toLowerCase()).not.toContain('referrerpolicy');
+  });
+
+  it('10. rota /e/$id define Referrer-Policy: no-referrer (header SSR + meta head) apenas para remote_control', async () => {
+    const remoteLoaderData = buildPublicEpisodeResult(makeBaseEpisode());
+    const otherLoaderData = buildPublicEpisodeResult(
+      makeBaseEpisode({
+        video_url: 'https://cdn.example.com/videos/ep01.mp4',
+      })
+    );
+    const anistreamLoaderData = buildPublicEpisodeResult(
+      makeBaseEpisode({
+        video_url: 'https://app.anistream.biz/videos/ep01/master.m3u8',
+      })
+    );
+
+    const remoteHeaders = await EpisodeRoute.options.headers?.({
+      loaderData: remoteLoaderData,
+    } as never);
+    expect(remoteHeaders?.['Referrer-Policy']).toBe('no-referrer');
+    expect(remoteHeaders?.['Cache-Control']).toBe('private, no-store');
+
+    // Confirma que applySecurityHeaders preserva Referrer-Policy: no-referrer da rota
+    const remoteRes = applySecurityHeaders(
+      new Request('https://hikariplayer.cc.cd/e/ep_remote_01'),
+      new Response('<!doctype html><html><head></head><body></body></html>', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          ...(remoteHeaders ?? {}),
+        },
+      }),
+      { nonce: 'testNonce123==', nodeEnv: 'production' }
+    );
+    expect(remoteRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+
+    const remoteHead = await EpisodeRoute.options.head?.({
+      loaderData: remoteLoaderData,
+    } as never);
+    expect(remoteHead?.meta?.[0]).toEqual({ name: 'referrer', content: 'no-referrer' });
+
+    // Outras fontes: não definem Referrer-Policy nem meta referrer e mantêm strict-origin-when-cross-origin
+    const otherHeaders = await EpisodeRoute.options.headers?.({
+      loaderData: otherLoaderData,
+    } as never);
+    expect(otherHeaders?.['Referrer-Policy']).toBeUndefined();
+    const otherRes = applySecurityHeaders(
+      new Request('https://hikariplayer.cc.cd/e/ep_other_01'),
+      new Response('<!doctype html><html><head></head><body></body></html>', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          ...(otherHeaders ?? {}),
+        },
+      }),
+      { nonce: 'testNonce456==', nodeEnv: 'production' }
+    );
+    expect(otherRes.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
+
+    const otherHead = await EpisodeRoute.options.head?.({
+      loaderData: otherLoaderData,
+    } as never);
+    expect(otherHead?.meta?.some((m) => 'name' in m && m.name === 'referrer')).toBe(false);
+
+    // AniStream também permanece inalterado (strict-origin-when-cross-origin)
+    const anistreamHeaders = await EpisodeRoute.options.headers?.({
+      loaderData: anistreamLoaderData,
+    } as never);
+    expect(anistreamHeaders?.['Referrer-Policy']).toBeUndefined();
+    const anistreamHead = await EpisodeRoute.options.head?.({
+      loaderData: anistreamLoaderData,
+    } as never);
+    expect(anistreamHead?.meta?.some((m) => 'name' in m && m.name === 'referrer')).toBe(false);
+
+    // Episódio não encontrado ou contexto vazio não lança erro e preserva política padrão
+    const emptyHeaders = await EpisodeRoute.options.headers?.({} as never);
+    expect(emptyHeaders?.['Referrer-Policy']).toBeUndefined();
   });
 });

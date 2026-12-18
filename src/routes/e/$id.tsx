@@ -5,13 +5,28 @@ import { getActiveSourcePreconnectLinks } from '@/lib/hls-playback';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { getPublicEpisodeFn } from '@/lib/server-fns';
 
+function hasRemoteControlSource(loaderData: unknown): boolean {
+  if (!loaderData || typeof loaderData !== 'object') return false;
+  const candidate = loaderData as {
+    status?: string;
+    episode?: { sources?: Array<{ provider?: string }> };
+  };
+  if (candidate.status !== 'ok' || !Array.isArray(candidate.episode?.sources)) {
+    return false;
+  }
+  return candidate.episode.sources.some((src) => src?.provider === 'remote_control');
+}
+
 export const Route = createFileRoute('/e/$id')({
   loader: async ({ params }) => {
     return await getPublicEpisodeFn({ data: { id: params.id } });
   },
-  headers: () => ({
+  headers: ({ loaderData }) => ({
     'Cache-Control': 'private, no-store',
     'CDN-Cache-Control': 'private, no-store',
+    ...(hasRemoteControlSource(loaderData)
+      ? { 'Referrer-Policy': 'no-referrer' }
+      : {}),
   }),
   head: ({ loaderData }) => {
     const title =
@@ -27,8 +42,10 @@ export const Route = createFileRoute('/e/$id')({
       loaderData?.status === 'ok'
         ? getActiveSourcePreconnectLinks(loaderData.episode.sources)
         : [];
+    const isRemoteControl = hasRemoteControlSource(loaderData);
     return {
       meta: [
+        ...(isRemoteControl ? [{ name: 'referrer', content: 'no-referrer' }] : []),
         { title },
         { property: 'og:title', content: title },
         ...(ogImage ? [{ property: 'og:image', content: ogImage }] : []),
