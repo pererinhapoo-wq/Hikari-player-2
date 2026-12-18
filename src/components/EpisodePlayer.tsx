@@ -77,8 +77,17 @@ import {
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
+  isRemoteControlEndpointUrl,
   validateRemoteControlUrl,
 } from '@/lib/video-sources';
+import {
+  CONNECTED_PING_ERROR_MESSAGE,
+  EXPIRED_SOURCE_ERROR_MESSAGE,
+  calibrateRemoteControlTtlOnErrno3,
+  calibrateRemoteControlTtlOnValidMedia200,
+  checkRemoteControlExpirationGate,
+  probeRemoteControlConnectedResponse,
+} from '@/lib/remote-control-ttl';
 
 interface EpisodePlayerProps {
   title: string;
@@ -882,6 +891,55 @@ export function EpisodePlayer({
           );
         }
         return;
+      }
+
+      if (isRemoteControlEndpointUrl(source.playUrl)) {
+        const expCheck = await checkRemoteControlExpirationGate(source.playUrl);
+        if (cancelled) return;
+        if (!expCheck.skipped && expCheck.status === 'expirada') {
+          clearIframeLoadTimer();
+          setResolvedRuntime(null);
+          setIsLoadingSource(false);
+          setStatusNotice(null);
+          setFatalErrorKind('media');
+          setFatalError(expCheck.userMessage ?? EXPIRED_SOURCE_ERROR_MESSAGE);
+          return;
+        }
+
+        const connectedProbe = await probeRemoteControlConnectedResponse(source.playUrl);
+        if (cancelled) return;
+        if (connectedProbe.isConnectedPing) {
+          clearIframeLoadTimer();
+          setResolvedRuntime(null);
+          setIsLoadingSource(false);
+          setStatusNotice(null);
+          setFatalErrorKind('media');
+          setFatalError(connectedProbe.userMessage ?? CONNECTED_PING_ERROR_MESSAGE);
+          return;
+        }
+        if (connectedProbe.isErrno3) {
+          if (expCheck.hostname && expCheck.ageSeconds !== null) {
+            calibrateRemoteControlTtlOnErrno3(expCheck.hostname, expCheck.ageSeconds);
+          }
+          clearIframeLoadTimer();
+          setResolvedRuntime(null);
+          setIsLoadingSource(false);
+          setStatusNotice(null);
+          setFatalErrorKind('media');
+          setFatalError(EXPIRED_SOURCE_ERROR_MESSAGE);
+          return;
+        }
+        if (
+          connectedProbe.isValidMedia200 &&
+          expCheck.hostname &&
+          expCheck.ageSeconds !== null
+        ) {
+          calibrateRemoteControlTtlOnValidMedia200(expCheck.hostname, expCheck.ageSeconds, {
+            contentType: connectedProbe.contentType,
+            bodySnippet: connectedProbe.bodySnippet,
+            url: source.playUrl,
+          });
+        }
       }
 
       const isBlobDirect =

@@ -43,6 +43,10 @@ import {
   validateVideoSourceUrl,
 } from '@/lib/video-sources';
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
+import {
+  calibrateRemoteControlTtlOnErrno3,
+  calibrateRemoteControlTtlOnValidMedia200,
+} from '@/lib/remote-control-ttl';
 
 export const MIN_MIRROR_SIZE_RATIO = 0.9;
 
@@ -1233,6 +1237,20 @@ export async function diagnoseVideoSource(
     const timeReq = pickKvsRequestReport('time', timeRes);
 
     const primary = pickPrimaryKvsClassification(noHeadersReq, withHeadersReq);
+
+    if (clock.status === 'ok' && clock.diffSeconds !== null && clock.diffSeconds >= 0) {
+      if (primary.code === 'expirado') {
+        calibrateRemoteControlTtlOnErrno3(cdnHost, clock.diffSeconds);
+      } else if (primary.code === 'ok') {
+        const winningMediaReq =
+          withHeadersReq.classification === 'ok' ? withHeadersReq : noHeadersReq;
+        calibrateRemoteControlTtlOnValidMedia200(cdnHost, clock.diffSeconds, {
+          contentType: winningMediaReq.contentType,
+          bodySnippet: winningMediaReq.bodySnippet,
+          url: rawTargetUrl,
+        });
+      }
+    }
 
     const verdict: SourceTestVerdict =
       primary.code === 'ok'
