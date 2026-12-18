@@ -13,7 +13,6 @@ import {
   type PremiumDashboardPayload,
 } from '@/lib/admin-analytics';
 import type { DashboardPeriod } from '@/lib/dashboard-navigation';
-import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 import {
   formatEpisodeIdentification,
   sanitizeAnimeName,
@@ -437,7 +436,6 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       ...(proxyPlayUrl ? { proxyPlayUrl } : {}),
       ...(audioProxyPlayUrl ? { audioProxyPlayUrl } : {}),
     };
-    logRemoteControlAuditStage('6_build_public_source', internalSource.playUrl, internalSource.kind);
     return sanitizePlayableSourceForPublic(internalSource);
   };
 

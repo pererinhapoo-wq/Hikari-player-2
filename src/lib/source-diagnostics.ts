@@ -47,7 +47,6 @@ import {
   calibrateRemoteControlTtlOnErrno3,
   calibrateRemoteControlTtlOnValidMedia200,
 } from '@/lib/remote-control-ttl';
-import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 
 export const MIN_MIRROR_SIZE_RATIO = 0.9;
 
@@ -411,7 +410,7 @@ export function classifyKvsRemoteControlResponse(attempt: {
     if (errno === '4') {
       return {
         code: 'assinatura_cv2',
-        evidence: `${sourceLabel} errno 4 (assinatura inválida cv2; verificar também distinção de IP se aplicável ao modo B64).`,
+        evidence: `${sourceLabel} errno 4 (assinatura cv2 inválida).`,
       };
     }
     if (errno === '5') {
@@ -423,7 +422,7 @@ export function classifyKvsRemoteControlResponse(attempt: {
     if (errno === '6') {
       return {
         code: 'assinatura_cv4',
-        evidence: `${sourceLabel} errno 6 (assinatura cv4 ausente ou inválida).`,
+        evidence: `${sourceLabel} errno 6 (assinatura cv4 inválida).`,
       };
     }
     return null;
@@ -441,11 +440,10 @@ export function classifyKvsRemoteControlResponse(attempt: {
     if (bodyMatch) return bodyMatch;
   }
 
-  if (status === 403 && Boolean(location && location.trim().length > 0)) {
-    const stubHint = isAntiHotlinkLocationStub(location) ? ' de stub anti-hotlink' : '';
+  if (status === 403 && isAntiHotlinkLocationStub(location)) {
     return {
       code: 'anti_hotlink',
-      evidence: `HTTP 403 com header Location${stubHint} (${location}).`,
+      evidence: `HTTP 403 com Location de stub anti-hotlink (${location}).`,
     };
   }
 
@@ -457,15 +455,7 @@ export function classifyKvsRemoteControlResponse(attempt: {
   }
 
   const mime = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
-  const looksLikeNonMediaBody =
-    /^<(?:!doctype|html|head|body|script|xml)/i.test(trimmedBody) ||
-    /^access denied/i.test(trimmedBody) ||
-    /^\{\s*"(?:error|message)"/i.test(trimmedBody);
-  if (
-    status === 200 &&
-    (mime === 'video/mp4' || mime === 'application/octet-stream') &&
-    !looksLikeNonMediaBody
-  ) {
+  if (status === 200 && (mime === 'video/mp4' || mime === 'application/octet-stream')) {
     return {
       code: 'ok',
       evidence: `HTTP 200 com Content-Type ${mime} (ausência de CORS não impede <video src>).`,
@@ -1079,7 +1069,6 @@ export async function diagnoseVideoSource(
 ): Promise<SourceTestReport> {
   const fetchWithRedirects = deps.fetchWithRedirects ?? safeFetchWithRedirects;
   const label = input.label?.trim() || `Player ${input.slot}`;
-  logRemoteControlAuditStage('7_diagnose_input', input.url, input.kind ?? null);
   const parsedPipe = parseSourceUrlWithPipes(input.url);
   let effectiveUrl = parsedPipe.cleanUrl || input.url;
   if (!parsedPipe.invalidHeadersError) {
@@ -1120,7 +1109,6 @@ export async function diagnoseVideoSource(
   }
 
   const rawTargetUrl = urlCheck.normalizedUrl;
-  logRemoteControlAuditStage('8_diagnose_target', rawTargetUrl, detectedKind);
   const targetUrl = new URL(rawTargetUrl);
   const effectiveCustomReferer = parsedPipe.customReferer ?? input.sourceReferer ?? null;
   const effectiveCustomOrigin = parsedPipe.customOrigin ?? null;
@@ -1264,23 +1252,18 @@ export async function diagnoseVideoSource(
       }
     }
 
-    const verdictMap: Record<
-      KvsDiagnosticCode,
-      { verdict: SourceTestVerdict; label: SourceTestReport['verdictLabel'] }
-    > = {
-      ok: { verdict: 'direto_ok', label: 'direto ok' },
-      url_sem_file: { verdict: 'incompleto', label: 'incompleto' },
-      assinatura_cv4: { verdict: 'incompleto', label: 'incompleto' },
-      expirado: { verdict: 'expirado', label: 'expirado' },
-      assinatura_cv2: { verdict: 'assinatura_invalida', label: 'assinatura inválida' },
-      referer: { verdict: 'bloqueado_referer', label: 'bloqueado_referer' },
-      anti_hotlink: { verdict: 'bloqueado_hotlink', label: 'bloqueado_hotlink' },
-      no_errado_ou_arquivo_ausente: { verdict: 'nao_encontrado', label: 'nao_encontrado' },
-      inconclusivo: { verdict: 'inconclusivo', label: 'inconclusivo' },
-    };
-    const mappedVerdict = verdictMap[primary.code];
-    const verdict: SourceTestVerdict = mappedVerdict.verdict;
-    const verdictLabel: SourceTestReport['verdictLabel'] = mappedVerdict.label;
+    const verdict: SourceTestVerdict =
+      primary.code === 'ok'
+        ? 'direto_ok'
+        : primary.code === 'inconclusivo'
+          ? 'inconclusivo'
+          : 'bloqueado';
+    const verdictLabel: SourceTestReport['verdictLabel'] =
+      verdict === 'direto_ok'
+        ? 'direto ok'
+        : verdict === 'inconclusivo'
+          ? 'inconclusivo'
+          : 'bloqueado';
 
     const remoteControlDiagnostic: RemoteControlDiagnosticReport = {
       classification: primary.code,
