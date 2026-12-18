@@ -1022,6 +1022,16 @@ export function EpisodePlayer({
             console.info(`[Hikari Player] Faixa de áudio HLS alternada com sucesso (id=${(data as any)?.id ?? (data as any)?.index}).`);
           });
 
+          // Instrumentação temporária de diagnóstico HLS.js
+          hls.on(Hls.Events.MEDIA_ATTACHED, () => console.info('[HlsDiag] MEDIA_ATTACHED'));
+          hls.on(Hls.Events.BUFFER_CREATED, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_CREATED', d));
+          hls.on(Hls.Events.BUFFER_APPENDING, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_APPENDING', { type: d?.type }));
+          hls.on(Hls.Events.BUFFER_APPENDED, (_e: any, d: any) => console.info('[HlsDiag] BUFFER_APPENDED', { type: d?.type }));
+          hls.on(Hls.Events.FRAG_LOADING, (_e: any, d: any) => console.info('[HlsDiag] FRAG_LOADING', { type: d?.frag?.type, sn: d?.frag?.sn }));
+          hls.on(Hls.Events.FRAG_LOADED, (_e: any, d: any) => console.info('[HlsDiag] FRAG_LOADED', { type: d?.frag?.type }));
+          hls.on(Hls.Events.FRAG_PARSING_INIT_SEGMENT, (_e: any, d: any) => console.info('[HlsDiag] FRAG_PARSING_INIT_SEGMENT', { tracks: d?.tracks }));
+          hls.on(Hls.Events.FRAG_PARSED, (_e: any, d: any) => console.info('[HlsDiag] FRAG_PARSED', { frag: d?.frag?.type }));
+
           if (isLatencywriterDirect) {
             hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
               if (cancelled) return;
