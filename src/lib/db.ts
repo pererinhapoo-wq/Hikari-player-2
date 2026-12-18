@@ -291,7 +291,12 @@ export function sanitizeEpisodeInput(
     video_url_3: sanitizedOptional.video_url_3,
     video_url_4: sanitizedOptional.video_url_4,
     video_url_5: sanitizedOptional.video_url_5,
-    audio_url: primaryCleared ? null : sanitizeAudioUrl(input.audio_url, 'URL do áudio'),
+    audio_url:
+      input.audio_url === undefined
+        ? undefined
+        : primaryCleared
+          ? null
+          : sanitizeAudioUrl(input.audio_url, 'URL do áudio'),
     audio_url_2: sanitizeAudioUrl(input.audio_url_2, 'URL do áudio 2'),
     audio_url_3: sanitizeAudioUrl(input.audio_url_3, 'URL do áudio 3'),
     audio_url_4: sanitizeAudioUrl(input.audio_url_4, 'URL do áudio 4'),
@@ -573,6 +578,33 @@ function assertOpeningFieldsPersisted(
   }
 }
 
+function assertAudioFieldsPersisted(
+  input: EpisodeWriteInput,
+  persisted: PlayerEpisode
+): void {
+  const audioKeys = [
+    'audio_url',
+    'audio_url_2',
+    'audio_url_3',
+    'audio_url_4',
+    'audio_url_5',
+  ] as const;
+
+  for (const key of audioKeys) {
+    const expected = input[key];
+    if (expected !== undefined && expected !== null && persisted[key] !== expected) {
+      throw new Error(
+        `A URL de áudio não foi persistida no banco de dados (${key} ausente ou divergente).`
+      );
+    }
+    if (expected === null && persisted[key] !== null) {
+      throw new Error(
+        `A limpeza da URL de áudio não foi persistida no banco de dados (${key} não foi removida).`
+      );
+    }
+  }
+}
+
 export class EpisodeConflictError extends Error {
   constructor(message: string) {
     super(message);
@@ -602,6 +634,7 @@ async function insertEpisodeRecord(
     }
     const mapped = mapEpisodeRow(row);
     assertOpeningFieldsPersisted(input, mapped);
+    assertAudioFieldsPersisted(input, mapped);
     return mapped;
   };
 
@@ -675,9 +708,15 @@ async function insertEpisodeRecord(
         input.audio_url_4 ||
         input.audio_url_5
     );
-    if (hasAudioUrls && String((err as { message?: unknown } | null)?.message ?? '').includes('audio_url')) {
+    if (hasAudioUrls) {
+      const errMessage = String((err as { message?: unknown } | null)?.message ?? '');
+      if (errMessage.includes('audio_url')) {
+        throw new Error(
+          'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+        );
+      }
       throw new Error(
-        'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${errMessage || '42703'}). Execute as migrações.`
       );
     }
 
@@ -1220,10 +1259,9 @@ export async function updateEpisode(
         resolvedRaw.audio_url_4 === undefined ||
         resolvedRaw.audio_url_5 === undefined))
   ) {
-    try {
-      existingEpisode = await getEpisodeById(cleanId, sql);
-    } catch {
-      existingEpisode = null;
+    existingEpisode = await getEpisodeById(cleanId, sql);
+    if (!existingEpisode) {
+      return null;
     }
   }
 
@@ -1249,6 +1287,7 @@ export async function updateEpisode(
     if (!row) return null;
     const mapped = mapEpisodeRow(row);
     assertOpeningFieldsPersisted(input, mapped);
+    assertAudioFieldsPersisted(input, mapped);
     return mapped;
   };
 
@@ -1345,9 +1384,15 @@ export async function updateEpisode(
         input.audio_url_4 ||
         input.audio_url_5
     );
-    if (hasAudioUrls && String((err as { message?: unknown } | null)?.message ?? '').includes('audio_url')) {
+    if (hasAudioUrls) {
+      const errMessage = String((err as { message?: unknown } | null)?.message ?? '');
+      if (errMessage.includes('audio_url')) {
+        throw new Error(
+          'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+        );
+      }
       throw new Error(
-        'Não foi possível salvar a URL de áudio porque as colunas audio_url ainda não existem no banco de dados. Execute as migrações.'
+        `Não foi possível salvar a URL de áudio devido a colunas ausentes no banco de dados (${errMessage || '42703'}). Execute as migrações.`
       );
     }
 

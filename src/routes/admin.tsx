@@ -3663,7 +3663,9 @@ function AdminPage() {
                           id="admin-audio-url"
                           type="url"
                           value={form.audio_url}
-                          onChange={(e) => setForm({ ...form, audio_url: e.target.value })}
+                          onChange={(e) =>
+                            setForm((prev) => ({ ...prev, audio_url: e.target.value }))
+                          }
                           placeholder="https://.../index-a1.m3u8"
                           className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
                         />
