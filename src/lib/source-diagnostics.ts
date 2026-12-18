@@ -47,6 +47,7 @@ import {
   calibrateRemoteControlTtlOnErrno3,
   calibrateRemoteControlTtlOnValidMedia200,
 } from '@/lib/remote-control-ttl';
+import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 
 export const MIN_MIRROR_SIZE_RATIO = 0.9;
 
@@ -1069,6 +1070,7 @@ export async function diagnoseVideoSource(
 ): Promise<SourceTestReport> {
   const fetchWithRedirects = deps.fetchWithRedirects ?? safeFetchWithRedirects;
   const label = input.label?.trim() || `Player ${input.slot}`;
+  logRemoteControlAuditStage('7_diagnose_input', input.url, input.kind ?? null);
   const parsedPipe = parseSourceUrlWithPipes(input.url);
   let effectiveUrl = parsedPipe.cleanUrl || input.url;
   if (!parsedPipe.invalidHeadersError) {
@@ -1109,6 +1111,7 @@ export async function diagnoseVideoSource(
   }
 
   const rawTargetUrl = urlCheck.normalizedUrl;
+  logRemoteControlAuditStage('8_diagnose_target', rawTargetUrl, detectedKind);
   const targetUrl = new URL(rawTargetUrl);
   const effectiveCustomReferer = parsedPipe.customReferer ?? input.sourceReferer ?? null;
   const effectiveCustomOrigin = parsedPipe.customOrigin ?? null;

@@ -88,6 +88,7 @@ import {
   checkRemoteControlExpirationGate,
   probeRemoteControlConnectedResponse,
 } from '@/lib/remote-control-ttl';
+import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 
 interface EpisodePlayerProps {
   title: string;
@@ -879,6 +880,7 @@ export function EpisodePlayer({
 
     async function prepareActiveSource(source: PlayableSource) {
       const remoteControlCheck = validateRemoteControlUrl(source.playUrl);
+      logRemoteControlAuditStage('9_player_prepare', source.playUrl, source.kind);
       if (remoteControlCheck.applies && !remoteControlCheck.valid) {
         clearIframeLoadTimer();
         if (!cancelled) {

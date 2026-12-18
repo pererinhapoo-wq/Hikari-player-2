@@ -27,6 +27,7 @@ import {
 import { resolveVideoInputUrl } from '@/lib/r2-resolver';
 import { buildValidatedMuxJobView, type MuxJobStatusView } from '@/lib/mux-clipping';
 import { assertValidMuxJobSourceUrl } from '@/lib/mux-source-url';
+import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 
 export interface PlayerEpisode {
   id: string;
@@ -269,6 +270,7 @@ export function sanitizeEpisodeInput(
       throw new Error(`Player 1 inválido: ${primaryCheck.error}`);
     }
     normalizedPrimaryUrl = primaryCheck.normalizedUrl;
+    logRemoteControlAuditStage('3_db_sanitize', normalizedPrimaryUrl, input.source_kind ?? null);
   }
 
   const resolveSlotKind = (
@@ -389,6 +391,11 @@ function normalizeOptionalText(raw: unknown): string | null {
 }
 
 function mapEpisodeRow(row: Record<string, unknown>): PlayerEpisode {
+  logRemoteControlAuditStage(
+    '5_db_map_row',
+    typeof row.video_url === 'string' ? row.video_url : String(row.video_url ?? ''),
+    normalizeExplicitSourceKind(row.source_kind)
+  );
   return {
     id: String(row.id),
     anime_name: sanitizeAnimeName(row.anime_name),
@@ -720,6 +727,7 @@ async function insertEpisodeRecord(
     return mapped;
   };
 
+  logRemoteControlAuditStage('4_db_write_insert', input.video_url, input.source_kind ?? null);
   try {
     const rows = await sql`
       INSERT INTO public.player_episodes (
@@ -1678,6 +1686,7 @@ export async function updateEpisode(
     return mapped;
   };
 
+  logRemoteControlAuditStage('4_db_write_update', input.video_url, input.source_kind ?? null);
   try {
     const rows = preserveAdditionalSources
       ? await sql`

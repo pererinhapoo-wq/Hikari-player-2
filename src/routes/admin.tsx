@@ -104,6 +104,7 @@ import { formatOpeningTimestamp, parseOpeningRange } from '@/lib/opening-skip';
 import { PLAYBACK_SOURCE_CATEGORY_LABELS } from '@/lib/playback-diagnostics';
 import type { PlaybackDiagnosticsSnapshot } from '@/lib/playback-diagnostics-store';
 import { acquireBodyScrollLock } from '@/lib/scroll-lock';
+import { logRemoteControlAuditStage } from '@/lib/remote-control-audit';
 import {
   adminClearPlaybackDiagnosticsFn,
   adminCreateEpisodeFn,
@@ -1692,6 +1693,7 @@ function AdminPage() {
         )
       : undefined;
     try {
+      logRemoteControlAuditStage('7_admin_test_form', trimmed, form.source_kind || null);
       const res = await adminTestSourceFn({
         data: {
           slot: 1,
@@ -1779,6 +1781,9 @@ function AdminPage() {
       return next;
     });
     try {
+      for (const src of episodeSources) {
+        logRemoteControlAuditStage('7_admin_test_episode', src.url, src.kind);
+      }
       const res = await adminTestEpisodeSourcesFn({
         data: {
           sources: episodeSources.map((src) => ({
@@ -2043,6 +2048,7 @@ function AdminPage() {
         ? lockedFolderAnimeName
         : (resolveCanonicalAnimeName(form.anime_name, animeGroups) ?? '');
 
+      logRemoteControlAuditStage('2_admin_save_form', form.video_url, form.source_kind || null);
       const saveOutcome = await executeAdminEpisodeSave(
         {
           editingId,
@@ -3655,6 +3661,11 @@ function AdminPage() {
                           }
                           value={form.video_url}
                           onChange={(e) => {
+                            logRemoteControlAuditStage(
+                              '1_admin_input',
+                              e.target.value,
+                              form.source_kind || null
+                            );
                             setForm({ ...form, video_url: e.target.value });
                             if (r2ResolveResult || r2ResolveError || r2AppliedNotice) {
                               setR2ResolveResult(null);
