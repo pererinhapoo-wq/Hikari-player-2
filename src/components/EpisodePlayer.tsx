@@ -48,6 +48,7 @@ import {
   getNextFallbackSourceIndex,
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
+  repairLatencywriterHost,
 } from '@/lib/video-sources';
 import { AudioDiagnosticPanel } from '@/components/AudioDiagnosticPanel';
 
@@ -751,11 +752,17 @@ export function EpisodePlayer({
 
       if (source.kind === 'hls') {
         if (!cancelled) {
+          let vUrl = source.playUrl;
+          let aUrl = source.audioUrl ?? null;
+          if (vUrl && aUrl) {
+            vUrl = repairLatencywriterHost(vUrl, aUrl);
+            aUrl = repairLatencywriterHost(aUrl, vUrl);
+          }
           setResolvedRuntime({
             slot: source.slot,
             mode: 'hls',
-            url: source.playUrl,
-            audioUrl: source.audioUrl ?? null,
+            url: vUrl,
+            audioUrl: aUrl,
             strategy: source.needsProxy ? 'proxy' : 'direct',
           });
         }
@@ -974,6 +981,9 @@ export function EpisodePlayer({
                       fallbackBaseUrl,
                       primaryFragBaseUrl
                     );
+                    if (isAudioRequest) {
+                      console.log('[AUD] REWRITE', { antes: url, depois: rewrittenUrl, mudou: rewrittenUrl !== url, audioBase: latencywriterAudioBaseUrl });
+                    }
                     if (rewrittenUrl !== url) {
                       context.url = rewrittenUrl;
                       xhr.open('GET', rewrittenUrl, true);
@@ -1034,12 +1044,15 @@ export function EpisodePlayer({
             const audioTracks = hls.audioTracks;
             const parsedInfo = {
               levelsCount: d?.levels?.length,
-              firstLevelAttrs,
-              audioCodec,
+              eventAudioTracksCount: d?.audioTracks?.length ?? 0,
+              eventAudioTracks: (d?.audioTracks || []).map((t: any) => ({ name: t.name, groupId: t.groupId })),
+              levelAudioTracksCount: (hls.levels?.[0] as any)?.audioTracks?.length ?? 0,
+              sameInstance: hls === hlsInstanceRef.current,
+              parsedCount: ((window as any).__parsedCount = ((window as any).__parsedCount || 0) + 1),
+              manifestLoadingCount: ((window as any).__mlCount = ((window as any).__mlCount || 0) + 1),
               audioGroupId: firstLevelAttrs?.AUDIO,
               audioTracksCount: audioTracks?.length ?? 0,
               audioTrackIndex: hls.audioTrack,
-              audioTracks: audioTracks?.map((t: any) => ({ name: t.name, url: sanitizeUrlForConsole(t.url), groupId: t.audioGroupId || t.groupId })),
             };
             console.info('[HIKARI-PHASE0] MANIFEST_PARSED', parsedInfo);
             pushAuditEvt('manifest', `MANIFEST_PARSED: Levels=${d?.levels?.length}, AudioTracks=${audioTracks?.length ?? 0}, ActiveTrack=${hls.audioTrack}`, parsedInfo);

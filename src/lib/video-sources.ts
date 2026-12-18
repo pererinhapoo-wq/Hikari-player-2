@@ -1086,3 +1086,17 @@ export function sanitizePlayableSourceForPublic(
     ...(source.audioProxyPlayUrl ? { audioProxyPlayUrl: source.audioProxyPlayUrl } : {}),
   };
 }
+
+export function repairLatencywriterHost(targetUrl: string, referenceAliveUrl?: string | null): string {
+  if (!targetUrl || !isLatencywriterUplinkUrl(targetUrl)) return targetUrl;
+  if (!referenceAliveUrl || !isLatencywriterUplinkUrl(referenceAliveUrl)) return targetUrl;
+  try {
+    const targetObj = new URL(targetUrl);
+    const refObj = new URL(referenceAliveUrl);
+    if (targetObj.hostname !== refObj.hostname) {
+      targetObj.hostname = refObj.hostname;
+      return targetObj.toString();
+    }
+  } catch {}
+  return targetUrl;
+}
