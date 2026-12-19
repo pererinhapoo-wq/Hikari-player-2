@@ -80,6 +80,11 @@ import {
 } from '@/lib/video-sources';
 
 import {
+  IframePlayerControls,
+  type IframeHandshakeStatus,
+} from '@/components/IframePlayerControls';
+import { buildEnhancedIframeUrl } from '@/lib/iframe-controls';
+import {
   DEFAULT_PLAYBACK_RATE,
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
@@ -206,9 +211,13 @@ export function EpisodePlayer({
   const attemptedDirectSlotsRef = useRef<Set<number>>(new Set());
   const attemptedProxySlotsRef = useRef<Set<number>>(new Set());
   const iframeLoadTimerRef = useRef<number | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [iframeNativeControlsState, setIframeNativeControlsState] = useState<
+    'probing' | 'connected' | 'fallback'
+  >('probing');
   const [isLoadingSource, setIsLoadingSource] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
@@ -2639,6 +2648,46 @@ export function EpisodePlayer({
     [playbackRate]
   );
 
+  const iframeBaseUrl = resolvedRuntime?.mode === 'iframe' ? resolvedRuntime.url : null;
+  const iframeSlot = resolvedRuntime?.mode === 'iframe' ? resolvedRuntime.slot : null;
+
+  const iframeNativeControlsStateRef = useRef<'probing' | 'connected' | 'fallback'>('probing');
+  iframeNativeControlsStateRef.current = iframeNativeControlsState;
+
+  useEffect(() => {
+    setIframeNativeControlsState('probing');
+  }, [iframeBaseUrl, iframeSlot, iframeReloadKey]);
+
+  const enhancedIframe = useMemo(() => {
+    if (!iframeBaseUrl) return null;
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+    return buildEnhancedIframeUrl(iframeBaseUrl, currentOrigin, {
+      hideNativeControls: iframeNativeControlsState === 'connected',
+    });
+  }, [iframeBaseUrl, iframeNativeControlsState]);
+
+  const handleIframeHandshakeStatus = useCallback(
+    (status: IframeHandshakeStatus) => {
+      if (status === 'connected') {
+        if (
+          iframeNativeControlsStateRef.current === 'probing' &&
+          enhancedIframe?.supportsVerifiedControlHiding
+        ) {
+          iframeNativeControlsStateRef.current = 'connected';
+          setIframeLoaded(false);
+          setIframeNativeControlsState('connected');
+        }
+      } else if (status === 'timeout') {
+        if (iframeNativeControlsStateRef.current === 'connected') {
+          setIframeLoaded(false);
+        }
+        iframeNativeControlsStateRef.current = 'fallback';
+        setIframeNativeControlsState('fallback');
+      }
+    },
+    [enhancedIframe?.supportsVerifiedControlHiding]
+  );
+
   if (sources.length === 0) {
     return (
       <div className="w-full aspect-video bg-[#11151E] border border-white/10 rounded-xl flex flex-col items-center justify-center p-8 text-center">
@@ -2791,13 +2840,14 @@ export function EpisodePlayer({
         )}
 
         {/* ACTIVE PLAYBACK: Iframe mode */}
-        {hasStarted && resolvedRuntime?.mode === 'iframe' && !fatalError && (() => {
+        {hasStarted && resolvedRuntime?.mode === 'iframe' && enhancedIframe && !fatalError && (() => {
           const iframeProps = getIframeElementProps(resolvedRuntime.url);
           return (
             <>
               <iframe
-                key={`${resolvedRuntime.slot}-${iframeReloadKey}-${resolvedRuntime.url}`}
-                src={resolvedRuntime.url}
+                ref={iframeRef}
+                key={`${resolvedRuntime.slot}-${iframeReloadKey}-${enhancedIframe.url}`}
+                src={enhancedIframe.url}
                 title={title}
                 onLoad={() => {
                   clearIframeLoadTimer();
@@ -2853,6 +2903,19 @@ export function EpisodePlayer({
                 sandbox={iframeProps.sandbox}
                 allowFullScreen
                 referrerPolicy={iframeProps.referrerPolicy}
+              />
+              <IframePlayerControls
+                iframeRef={iframeRef}
+                containerRef={containerRef}
+                embedUrl={enhancedIframe.url}
+                provider={enhancedIframe.provider}
+                expectedOrigin={enhancedIframe.expectedOrigin}
+                allowedOrigins={enhancedIframe.allowedOrigins}
+                iframeLoaded={iframeLoaded}
+                isFullscreen={isFullscreen}
+                nativeControlsHiddenConfirmed={enhancedIframe.hidesNativeControls}
+                onHandshakeStatusChange={handleIframeHandshakeStatus}
+                onToggleFullscreen={toggleFullscreen}
               />
               {!iframeLoaded && isLoadingSource && (
                 <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/35">

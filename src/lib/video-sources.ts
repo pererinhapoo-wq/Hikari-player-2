@@ -711,11 +711,30 @@ export const EMBED_DIRECT_HOSTS = [] as const;
 export const EMBED_NO_REFERRER_HOSTS = [] as const;
 export const EMBED_PROXIED_HOSTS = [] as const;
 
-export function getIframeElementProps(_url: string) {
+export function getIframeElementProps(url: string) {
+  let referrerPolicy: 'no-referrer' | 'strict-origin-when-cross-origin' = 'no-referrer';
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const path = parsed.pathname.toLowerCase();
+    const isYouTubeEmbed =
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      (host === 'youtube.com' ||
+        host === 'www.youtube.com' ||
+        host === 'm.youtube.com' ||
+        host === 'youtube-nocookie.com' ||
+        host === 'www.youtube-nocookie.com') &&
+      path.startsWith('/embed/');
+    if (isYouTubeEmbed) {
+      referrerPolicy = 'strict-origin-when-cross-origin';
+    }
+  } catch {
+    // Keep strict default no-referrer on invalid URLs
+  }
   return {
     allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture',
     sandbox: 'allow-scripts allow-same-origin allow-forms allow-presentation',
-    referrerPolicy: 'no-referrer' as const,
+    referrerPolicy,
   };
 }
 
