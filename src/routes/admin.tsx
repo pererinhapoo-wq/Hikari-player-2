@@ -2003,9 +2003,9 @@ function AdminPage() {
     setFormError(null);
 
     const qualityEntries: Array<{ label: string; value: string }> = [
-      { label: '480p', value: form.video_url_480p.trim() },
-      { label: '720p', value: form.video_url_720p.trim() },
       { label: '1080p', value: form.video_url_1080p.trim() },
+      { label: '720p', value: form.video_url_720p.trim() },
+      { label: '480p', value: form.video_url_480p.trim() },
     ];
     for (const q of qualityEntries) {
       if (!q.value) continue;
@@ -3716,22 +3716,22 @@ function AdminPage() {
                         <div className="grid grid-cols-1 gap-2">
                           <div className="space-y-1">
                             <label
-                              htmlFor="admin-video-url-480p"
+                              htmlFor="admin-video-url-1080p"
                               className="block text-[11px] font-medium text-slate-400"
                             >
-                              480p
+                              1080p
                             </label>
                             <input
-                              id="admin-video-url-480p"
+                              id="admin-video-url-1080p"
                               type="url"
-                              value={form.video_url_480p}
+                              value={form.video_url_1080p}
                               onChange={(e) =>
                                 setForm((prev) => ({
                                   ...prev,
-                                  video_url_480p: e.target.value,
+                                  video_url_1080p: e.target.value,
                                 }))
                               }
-                              placeholder="https://... (480p)"
+                              placeholder="https://... (1080p)"
                               className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
                             />
                           </div>
@@ -3758,22 +3758,22 @@ function AdminPage() {
                           </div>
                           <div className="space-y-1">
                             <label
-                              htmlFor="admin-video-url-1080p"
+                              htmlFor="admin-video-url-480p"
                               className="block text-[11px] font-medium text-slate-400"
                             >
-                              1080p
+                              480p
                             </label>
                             <input
-                              id="admin-video-url-1080p"
+                              id="admin-video-url-480p"
                               type="url"
-                              value={form.video_url_1080p}
+                              value={form.video_url_480p}
                               onChange={(e) =>
                                 setForm((prev) => ({
                                   ...prev,
-                                  video_url_1080p: e.target.value,
+                                  video_url_480p: e.target.value,
                                 }))
                               }
-                              placeholder="https://... (1080p)"
+                              placeholder="https://... (480p)"
                               className="w-full h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
                             />
                           </div>
