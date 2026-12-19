@@ -2758,60 +2758,45 @@ export function EpisodePlayer({
 
   return (
     <div className="w-full space-y-3">
-      {/* Segmented source selector when multiple sources exist (or iframe reload control) */}
-      {(sources.length > 1 || (hasStarted && activeSource?.kind === 'iframe')) && (
+      {/* Segmented source selector when multiple sources exist */}
+      {sources.length > 1 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {sources.length > 1 ? (
-            <div
-              role="tablist"
-              aria-label="Fontes de vídeo disponíveis"
-              className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#11151E] border border-white/10 rounded-lg"
-            >
-              {sources.map((src, idx) => {
-                const isActive = idx === safeActiveIndex;
-                const isFailed = failedSlots.has(src.slot);
-                return (
-                  <button
-                    key={src.slot}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={() => selectSourceManually(idx)}
-                    className={`px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
-                      isActive
-                        ? 'bg-rose-600 text-white'
-                        : isFailed
-                          ? 'text-slate-500 hover:text-slate-300 line-through'
-                          : 'text-slate-300 hover:text-white hover:bg-white/5'
-                    }`}
-                  >
-                    {src.label}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div />
-          )}
+          <div
+            role="tablist"
+            aria-label="Fontes de vídeo disponíveis"
+            className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#11151E] border border-white/10 rounded-lg"
+          >
+            {sources.map((src, idx) => {
+              const isActive = idx === safeActiveIndex;
+              const isFailed = failedSlots.has(src.slot);
+              return (
+                <button
+                  key={src.slot}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => selectSourceManually(idx)}
+                  className={`px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                    isActive
+                      ? 'bg-rose-600 text-white'
+                      : isFailed
+                        ? 'text-slate-500 hover:text-slate-300 line-through'
+                        : 'text-slate-300 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  {src.label}
+                </button>
+              );
+            })}
+          </div>
 
-          <div className="flex items-center gap-2.5">
-            {hasStarted && activeSource?.kind === 'iframe' && (
-              <button
-                type="button"
-                onClick={reloadIframeSource}
-                aria-label="Recarregar fonte"
-                title="Recarregar fonte"
-                className="inline-flex items-center justify-center p-2 rounded-lg border border-white/10 bg-[#11151E] hover:bg-white/5 text-slate-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]/60"
-              >
-                <RotateCw className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {activeSource && activeSource.kind !== 'iframe' && (
+          {activeSource && activeSource.kind !== 'iframe' && (
+            <div className="flex items-center gap-2.5">
               <span className="text-xs text-slate-400 font-mono tabular-nums">
                 {activeSource.formatLabel}
               </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
