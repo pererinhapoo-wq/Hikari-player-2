@@ -2799,13 +2799,14 @@ export function EpisodePlayer({
               <button
                 type="button"
                 onClick={reloadIframeSource}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-white/10 bg-[#11151E] hover:bg-white/5 text-xs font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                aria-label="Recarregar fonte"
+                title="Recarregar fonte"
+                className="inline-flex items-center justify-center p-2 rounded-lg border border-white/10 bg-[#11151E] hover:bg-white/5 text-slate-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]/60"
               >
                 <RotateCw className="w-3.5 h-3.5" />
-                Recarregar fonte
               </button>
             )}
-            {activeSource && (
+            {activeSource && activeSource.kind !== 'iframe' && (
               <span className="text-xs text-slate-400 font-mono tabular-nums">
                 {activeSource.formatLabel}
               </span>
