@@ -85,6 +85,13 @@ import {
 } from '@/components/IframePlayerControls';
 import { buildEnhancedIframeUrl } from '@/lib/iframe-controls';
 import {
+  DEFAULT_IFRAME_LOAD_TIMEOUT_MS,
+  DEFAULT_IFRAME_STABILIZATION_DELAY_MS,
+  createIframeLoadingController,
+  type IframeLoadStatus,
+  type IframeLoadingController,
+} from '@/lib/iframe-loading';
+import {
   DEFAULT_PLAYBACK_RATE,
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
@@ -101,6 +108,14 @@ interface EpisodePlayerProps {
   qualities?: PublicQualitySource[];
   openingStartSeconds?: number | null;
   openingEndSeconds?: number | null;
+  /**
+   * Optional stabilization window after iframe `load` event (clamped to 500..1000 ms).
+   */
+  iframeStabilizationDelayMs?: number;
+  /**
+   * Optional iframe load timeout in milliseconds.
+   */
+  iframeLoadTimeoutMs?: number;
 }
 
 function formatTime(seconds: number): string {
@@ -120,6 +135,8 @@ export function EpisodePlayer({
   qualities = [],
   openingStartSeconds = null,
   openingEndSeconds = null,
+  iframeStabilizationDelayMs = DEFAULT_IFRAME_STABILIZATION_DELAY_MS,
+  iframeLoadTimeoutMs = DEFAULT_IFRAME_LOAD_TIMEOUT_MS,
 }: EpisodePlayerProps) {
   const prefersReducedMotion = useReducedMotion();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -210,11 +227,12 @@ export function EpisodePlayer({
 
   const attemptedDirectSlotsRef = useRef<Set<number>>(new Set());
   const attemptedProxySlotsRef = useRef<Set<number>>(new Set());
-  const iframeLoadTimerRef = useRef<number | null>(null);
+  const iframeLoadingControllerRef = useRef<IframeLoadingController | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const [iframeReloadKey, setIframeReloadKey] = useState(0);
-  const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [iframeLoadStatus, setIframeLoadStatus] = useState<IframeLoadStatus>('loading');
+  const iframeLoaded = iframeLoadStatus === 'loaded';
   const [iframeNativeControlsState, setIframeNativeControlsState] = useState<
     'probing' | 'connected' | 'fallback'
   >('probing');
@@ -395,9 +413,9 @@ export function EpisodePlayer({
   }, [scheduleHideControls]);
 
   const clearIframeLoadTimer = useCallback(() => {
-    if (iframeLoadTimerRef.current !== null) {
-      window.clearTimeout(iframeLoadTimerRef.current);
-      iframeLoadTimerRef.current = null;
+    if (iframeLoadingControllerRef.current) {
+      iframeLoadingControllerRef.current.dispose();
+      iframeLoadingControllerRef.current = null;
     }
   }, []);
 
@@ -918,7 +936,7 @@ export function EpisodePlayer({
         clearIframeLoadTimer();
         if (!cancelled) {
           const freshUrl = buildIframeSrcWithFreshTime(source.playUrl);
-          setIframeLoaded(false);
+          setIframeLoadStatus('loading');
           setResolvedRuntime({
             slot: source.slot,
             mode: 'iframe',
@@ -954,24 +972,26 @@ export function EpisodePlayer({
             setStatusNotice(
               payload.reason ?? 'Usando reprodução via embed para Bunny Stream.'
             );
+            setIframeLoadStatus('loading');
             setResolvedRuntime({
               slot: source.slot,
               mode: 'iframe',
               url: payload.embedUrl || source.fallbackIframeUrl || source.playUrl,
               strategy: 'iframe',
             });
-            setIsLoadingSource(false);
+            setIsLoadingSource(true);
           }
         } catch {
           if (cancelled) return;
           if (source.fallbackIframeUrl) {
+            setIframeLoadStatus('loading');
             setResolvedRuntime({
               slot: source.slot,
               mode: 'iframe',
               url: source.fallbackIframeUrl,
               strategy: 'iframe',
             });
-            setIsLoadingSource(false);
+            setIsLoadingSource(true);
           } else {
             triggerFailover(source.slot, 'Falha ao resolver fonte Bunny Stream.');
           }
@@ -1020,43 +1040,7 @@ export function EpisodePlayer({
     };
   }, [hasStarted, activeSource, iframeReloadKey, clearIframeLoadTimer, triggerFailover]);
 
-  // Timeout de 12s para detectar falha de carregamento do iframe do provedor
-  useEffect(() => {
-    clearIframeLoadTimer();
-    if (
-      !hasStarted ||
-      !resolvedRuntime ||
-      resolvedRuntime.mode !== 'iframe' ||
-      fatalError ||
-      iframeLoaded
-    ) {
-      return;
-    }
-
-    const targetSlot = resolvedRuntime.slot;
-    iframeLoadTimerRef.current = window.setTimeout(() => {
-      iframeLoadTimerRef.current = null;
-      if (!isMountedRef.current) return;
-      setIsLoadingSource(false);
-      emitDiagnosticRef.current({
-        type: 'timeout',
-        slot: targetSlot as 1 | 2 | 3 | 4 | 5,
-        source: activeSourceRef.current,
-        strategy: 'iframe',
-        errorCode: 'iframe_timeout',
-        durationMs: 12000,
-      });
-      triggerFailoverRef.current(
-        targetSlot,
-        'Player do provedor não carregou.',
-        'iframe'
-      );
-    }, 12000);
-
-    return () => {
-      clearIframeLoadTimer();
-    };
-  }, [hasStarted, resolvedRuntime, iframeLoaded, fatalError, clearIframeLoadTimer]);
+  // Lifecycle do carregamento inteligente do iframe gerenciado após definição de enhancedIframe
 
   // Mount video/hls.js playback ONLY after user interaction & source resolution
   useEffect(() => {
@@ -1839,13 +1823,15 @@ export function EpisodePlayer({
                 switchReason: 'mux_embed',
               });
               setStatusNotice('Stream HLS indisponível — alternando para embed Mux.');
+              clearIframeLoadTimer();
+              setIframeLoadStatus('loading');
               setResolvedRuntime({
                 slot: source.slot,
                 mode: 'iframe',
                 url: source.fallbackIframeUrl,
                 strategy: 'iframe',
               });
-              setIsLoadingSource(false);
+              setIsLoadingSource(true);
               return;
             }
 
@@ -2137,7 +2123,7 @@ export function EpisodePlayer({
       setStatusNotice(null);
       setFatalError(null);
       setFatalErrorKind(null);
-      setIframeLoaded(false);
+      setIframeLoadStatus('loading');
       setIframeReloadKey((prev) => prev + 1);
       setSelectedQuality(quality);
       if (!hasStarted) {
@@ -2568,7 +2554,7 @@ export function EpisodePlayer({
     setSelectedQuality(null);
     setSettingsMenuOpen(false);
     setSettingsSubmenu('main');
-    setIframeLoaded(false);
+    setIframeLoadStatus('loading');
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(index);
     if (!hasStarted) {
@@ -2591,7 +2577,7 @@ export function EpisodePlayer({
     setFatalError(null);
     setFatalErrorKind(null);
     setStatusNotice(null);
-    setIframeLoaded(false);
+    setIframeLoadStatus('loading');
     setIframeReloadKey((prev) => prev + 1);
     setHasStarted(true);
   };
@@ -2613,7 +2599,7 @@ export function EpisodePlayer({
     setFatalError(null);
     setFatalErrorKind(null);
     setStatusNotice(null);
-    setIframeLoaded(false);
+    setIframeLoadStatus('loading');
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(0);
     setResolvedRuntime(null);
@@ -2666,6 +2652,76 @@ export function EpisodePlayer({
     });
   }, [iframeBaseUrl, iframeNativeControlsState]);
 
+  const enhancedIframeUrl = enhancedIframe?.url ?? null;
+
+  // Smart iframe loading lifecycle:
+  // loading -> (onLoad) -> stabilizing (500..1000ms) -> loaded
+  // loading -> (timeout | onError) -> error
+  // Resets automatically when URL changes, source changes, or user reloads.
+  useEffect(() => {
+    clearIframeLoadTimer();
+
+    if (
+      !hasStarted ||
+      resolvedRuntime?.mode !== 'iframe' ||
+      !enhancedIframeUrl ||
+      fatalError
+    ) {
+      return;
+    }
+
+    const targetSlot = resolvedRuntime.slot;
+    const controller = createIframeLoadingController({
+      stabilizationDelayMs: iframeStabilizationDelayMs,
+      timeoutMs: iframeLoadTimeoutMs,
+      onStatusChange: (nextStatus) => {
+        if (!isMountedRef.current) return;
+        setIframeLoadStatus(nextStatus);
+      },
+      onRevealed: () => {
+        if (!isMountedRef.current) return;
+        setIsLoadingSource(false);
+      },
+      onTimeout: (durationMs) => {
+        if (!isMountedRef.current) return;
+        setIsLoadingSource(false);
+        emitDiagnosticRef.current({
+          type: 'timeout',
+          slot: targetSlot as 1 | 2 | 3 | 4 | 5,
+          source: activeSourceRef.current,
+          strategy: 'iframe',
+          errorCode: 'iframe_timeout',
+          durationMs,
+        });
+        triggerFailoverRef.current(
+          targetSlot,
+          'Player do provedor não carregou.',
+          'iframe'
+        );
+      },
+    });
+
+    iframeLoadingControllerRef.current = controller;
+    controller.start(enhancedIframeUrl);
+
+    return () => {
+      controller.dispose();
+      if (iframeLoadingControllerRef.current === controller) {
+        iframeLoadingControllerRef.current = null;
+      }
+    };
+  }, [
+    hasStarted,
+    resolvedRuntime?.mode,
+    resolvedRuntime?.slot,
+    enhancedIframeUrl,
+    iframeReloadKey,
+    fatalError,
+    iframeStabilizationDelayMs,
+    iframeLoadTimeoutMs,
+    clearIframeLoadTimer,
+  ]);
+
   const handleIframeHandshakeStatus = useCallback(
     (status: IframeHandshakeStatus) => {
       if (status === 'connected') {
@@ -2674,12 +2730,12 @@ export function EpisodePlayer({
           enhancedIframe?.supportsVerifiedControlHiding
         ) {
           iframeNativeControlsStateRef.current = 'connected';
-          setIframeLoaded(false);
+          setIframeLoadStatus('loading');
           setIframeNativeControlsState('connected');
         }
       } else if (status === 'timeout') {
         if (iframeNativeControlsStateRef.current === 'connected') {
-          setIframeLoaded(false);
+          setIframeLoadStatus('loading');
         }
         iframeNativeControlsStateRef.current = 'fallback';
         setIframeNativeControlsState('fallback');
@@ -2842,6 +2898,7 @@ export function EpisodePlayer({
         {/* ACTIVE PLAYBACK: Iframe mode */}
         {hasStarted && resolvedRuntime?.mode === 'iframe' && enhancedIframe && !fatalError && (() => {
           const iframeProps = getIframeElementProps(resolvedRuntime.url);
+          const isIframeRevealed = iframeLoadStatus === 'loaded';
           return (
             <>
               <iframe
@@ -2850,9 +2907,6 @@ export function EpisodePlayer({
                 src={enhancedIframe.url}
                 title={title}
                 onLoad={() => {
-                  clearIframeLoadTimer();
-                  setIframeLoaded(true);
-                  setIsLoadingSource(false);
                   const now = Date.now();
                   if (!hasInitialLoadRecordedRef.current) {
                     hasInitialLoadRecordedRef.current = true;
@@ -2868,22 +2922,10 @@ export function EpisodePlayer({
                       durationMs: loadDurationMs,
                     });
                   }
-                  if (!hasPlaybackStartedRef.current) {
-                    hasPlaybackStartedRef.current = true;
-                    const startAnchor = playClickedAtRef.current ?? sourceLoadStartedAtRef.current;
-                    const startupMs =
-                      startAnchor !== null ? Math.max(0, now - startAnchor) : null;
-                    emitDiagnostic({
-                      type: 'playback_started',
-                      slot: resolvedRuntime.slot as 1 | 2 | 3 | 4 | 5,
-                      source: activeSourceRef.current,
-                      strategy: 'iframe',
-                      durationMs: startupMs,
-                    });
-                  }
+                  iframeLoadingControllerRef.current?.handleLoad();
                 }}
                 onError={() => {
-                  clearIframeLoadTimer();
+                  iframeLoadingControllerRef.current?.handleError();
                   setIsLoadingSource(false);
                   emitDiagnostic({
                     type: 'network_error',
@@ -2898,7 +2940,11 @@ export function EpisodePlayer({
                     'iframe'
                   );
                 }}
-                className="w-full h-full border-0 bg-black"
+                className={`absolute inset-0 w-full h-full border-0 bg-[#090b10] transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+                  isIframeRevealed
+                    ? 'opacity-100'
+                    : 'opacity-0 pointer-events-none'
+                }`}
                 allow={iframeProps.allow}
                 sandbox={iframeProps.sandbox}
                 allowFullScreen
@@ -2917,9 +2963,43 @@ export function EpisodePlayer({
                 onHandshakeStatusChange={handleIframeHandshakeStatus}
                 onToggleFullscreen={toggleFullscreen}
               />
-              {!iframeLoaded && isLoadingSource && (
-                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/35">
+              {iframeLoadStatus !== 'error' && (
+                <div
+                  data-hikari-iframe-loading={iframeLoadStatus}
+                  role={isIframeRevealed ? undefined : 'status'}
+                  aria-live={isIframeRevealed ? undefined : 'polite'}
+                  aria-hidden={isIframeRevealed}
+                  className={`pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#090b10] transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+                    isIframeRevealed ? 'opacity-0' : 'opacity-100'
+                  }`}
+                >
                   <div className="w-10 h-10 rounded-full border-2 border-white/25 border-t-[#a855f7] animate-spin" />
+                  <span className="text-xs sm:text-sm font-medium text-slate-300/90">
+                    Carregando vídeo...
+                  </span>
+                </div>
+              )}
+              {iframeLoadStatus === 'error' && (
+                <div
+                  data-hikari-iframe-error="true"
+                  role="alert"
+                  className="absolute inset-0 z-30 bg-[#090b10] flex flex-col items-center justify-center p-6 text-center"
+                >
+                  <AlertCircle className="w-10 h-10 text-rose-400 mb-3" />
+                  <h3 className="text-base font-semibold text-white">
+                    Player do provedor não carregou
+                  </h3>
+                  <p className="mt-1.5 text-sm text-slate-400 max-w-md">
+                    Não foi possível carregar o vídeo no tempo esperado.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={reloadIframeSource}
+                    className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]/60"
+                  >
+                    <RotateCw className="w-4 h-4" />
+                    Recarregar fonte
+                  </button>
                 </div>
               )}
             </>
