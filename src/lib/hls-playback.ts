@@ -664,18 +664,33 @@ export type PlaybackStrategy = 'proxy' | 'direct' | 'iframe';
 
 export type HlsErrorCategory =
   | 'auth_forbidden'
+  | 'waf_blocked'
   | 'not_found'
   | 'server_error'
   | 'timeout'
+  | 'manifest_load_error'
+  | 'manifest_parse_error'
+  | 'level_load_error'
+  | 'level_parse_error'
+  | 'key_load_error'
+  | 'segment_load_error'
   | 'network'
   | 'decode'
   | 'unknown';
+
+export type HlsErrorResource = 'manifest' | 'level' | 'segment' | 'key';
 
 export interface HlsErrorInput {
   type?: string;
   details?: string;
   httpCode?: number;
   url?: string;
+  responseText?: string | null;
+  responseHeaders?: Record<string, string | null | undefined> | Headers | null;
+  cfRay?: string | null;
+  cfMitigated?: string | null;
+  upstreamStatus?: number | null;
+  provider?: string | null;
 }
 
 export interface HlsDiagnosticInfo {
@@ -685,6 +700,14 @@ export interface HlsDiagnosticInfo {
   httpCode: number | null;
   url: string | null;
   userMessage: string;
+  errorCode?: string;
+  resource?: HlsErrorResource | null;
+  upstreamStatus?: number | null;
+  proxyStatus?: number | null;
+  wafBlocked?: boolean;
+  cfRay?: string | null;
+  cfMitigated?: string | null;
+  provider?: string | null;
 }
 
 export type HlsErrorAction =
@@ -736,87 +759,337 @@ export function sanitizeUrlForConsole(rawUrl: string | undefined | null): string
   }
 }
 
+function readSafeInputHeader(
+  headers: HlsErrorInput['responseHeaders'],
+  name: string
+): string | null {
+  if (!headers) return null;
+  let value: string | null | undefined = null;
+  if (typeof (headers as Headers).get === 'function') {
+    value = (headers as Headers).get(name);
+  } else {
+    const record = headers as Record<string, string | null | undefined>;
+    const lowerTarget = name.toLowerCase();
+    for (const [key, val] of Object.entries(record)) {
+      if (key.toLowerCase() === lowerTarget) {
+        value = val;
+        break;
+      }
+    }
+  }
+  if (!value) return null;
+  const cleaned = value.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > 128 ? cleaned.slice(0, 128) : cleaned;
+}
+
+function parseProxyWafJsonBody(responseText: string | null | undefined): {
+  wafBlocked: boolean;
+  upstreamStatus: number | null;
+} {
+  if (!responseText || responseText.length > 2048) {
+    return { wafBlocked: false, upstreamStatus: null };
+  }
+  const trimmed = responseText.trim();
+  if (!trimmed.startsWith('{')) {
+    return { wafBlocked: false, upstreamStatus: null };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; upstreamStatus?: unknown };
+    const isWaf = parsed?.error === 'waf_blocked';
+    const upstreamStatus =
+      typeof parsed?.upstreamStatus === 'number' &&
+      Number.isInteger(parsed.upstreamStatus) &&
+      parsed.upstreamStatus >= 100 &&
+      parsed.upstreamStatus <= 599
+        ? parsed.upstreamStatus
+        : null;
+    return { wafBlocked: isWaf, upstreamStatus };
+  } catch {
+    return { wafBlocked: false, upstreamStatus: null };
+  }
+}
+
+function inferHlsResourceFromDetails(details: string, url?: string | null): HlsErrorResource | null {
+  switch (details) {
+    case 'manifestLoadError':
+    case 'manifestLoadTimeOut':
+    case 'manifestLoadingTimeOut':
+    case 'manifestParsingError':
+    case 'manifestIncompatibleCodecsError':
+      return 'manifest';
+    case 'levelLoadError':
+    case 'levelLoadTimeOut':
+    case 'levelLoadingTimeOut':
+    case 'levelParsingError':
+    case 'levelEmptyError':
+    case 'levelSwitchError':
+    case 'audioTrackLoadError':
+    case 'audioTrackLoadTimeOut':
+    case 'subtitleTrackLoadError':
+    case 'subtitleTrackLoadTimeOut':
+      return 'level';
+    case 'keyLoadError':
+    case 'keyLoadTimeOut':
+    case 'keySystemError':
+    case 'keySystemStatusInternalError':
+      return 'key';
+    case 'fragLoadError':
+    case 'fragLoadTimeOut':
+    case 'fragLoadingTimeOut':
+    case 'fragParsingError':
+    case 'fragDecryptError':
+    case 'fragmentError':
+      return 'segment';
+    default:
+      break;
+  }
+  if (url) {
+    const lowerUrl = url.toLowerCase();
+    if (lowerUrl.includes('.key')) return 'key';
+    if (lowerUrl.includes('.m3u8') || lowerUrl.includes('.m3u')) return 'manifest';
+    if (lowerUrl.includes('.ts') || lowerUrl.includes('.m4s')) return 'segment';
+  }
+  return null;
+}
+
+function inferProviderFromUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  const lower = rawUrl.toLowerCase();
+  if (lower.includes('anidrive.click')) return 'anidrive';
+  return null;
+}
+
+const HLS_MEDIA_DECODE_DETAILS = new Set<string>([
+  'fragParsingError',
+  'fragDecryptError',
+  'bufferAddCodecError',
+  'bufferAppendError',
+  'bufferAppendingError',
+  'bufferFullError',
+  'bufferIncompatibleCodecsError',
+  'bufferStalledError',
+  'bufferNudgeOnStall',
+  'bufferSeekOverHole',
+]);
+
+const HLS_TIMEOUT_DETAILS = new Set<string>([
+  'manifestLoadTimeOut',
+  'manifestLoadingTimeOut',
+  'levelLoadTimeOut',
+  'levelLoadingTimeOut',
+  'fragLoadTimeOut',
+  'fragLoadingTimeOut',
+  'keyLoadTimeOut',
+  'audioTrackLoadTimeOut',
+  'subtitleTrackLoadTimeOut',
+]);
+
 export function classifyHlsError(input: HlsErrorInput): HlsDiagnosticInfo {
   const type = input.type ?? 'unknown';
   const details = input.details ?? 'unknown';
   const httpCode =
     typeof input.httpCode === 'number' && Number.isFinite(input.httpCode) && input.httpCode > 0
-      ? input.httpCode
+      ? Math.floor(input.httpCode)
       : null;
   const url = sanitizeUrlForConsole(input.url);
+  const proxyErrorHeader = readSafeInputHeader(input.responseHeaders, 'x-hikari-proxy-error');
+  const upstreamStatusHeader = readSafeInputHeader(input.responseHeaders, 'x-hikari-upstream-status');
+  const resourceHeader = readSafeInputHeader(input.responseHeaders, 'x-hikari-resource');
+  const providerHeader = readSafeInputHeader(input.responseHeaders, 'x-hikari-provider');
+  const cfRay =
+    (typeof input.cfRay === 'string' && input.cfRay.trim() ? input.cfRay.trim() : null) ??
+    readSafeInputHeader(input.responseHeaders, 'cf-ray');
+  const cfMitigated =
+    (typeof input.cfMitigated === 'string' && input.cfMitigated.trim()
+      ? input.cfMitigated.trim()
+      : null) ?? readSafeInputHeader(input.responseHeaders, 'cf-mitigated');
+  const bodyWaf = parseProxyWafJsonBody(input.responseText);
 
-  if (type === 'mediaError' || details.toLowerCase().includes('parsing') || details.toLowerCase().includes('buffer')) {
+  const parsedHeaderUpstreamStatus =
+    upstreamStatusHeader && /^\d{3}$/.test(upstreamStatusHeader)
+      ? Number(upstreamStatusHeader)
+      : null;
+  const upstreamStatus =
+    (typeof input.upstreamStatus === 'number' &&
+    Number.isFinite(input.upstreamStatus) &&
+    input.upstreamStatus >= 100 &&
+    input.upstreamStatus <= 599
+      ? Math.floor(input.upstreamStatus)
+      : null) ??
+    bodyWaf.upstreamStatus ??
+    parsedHeaderUpstreamStatus ??
+    null;
+
+  const isProxiedUrl = Boolean(input.url && input.url.includes('/api/proxy/stream'));
+  const proxyStatus = isProxiedUrl ? httpCode : null;
+
+  const headerResource: HlsErrorResource | null =
+    resourceHeader === 'manifest' ||
+    resourceHeader === 'level' ||
+    resourceHeader === 'segment' ||
+    resourceHeader === 'key'
+      ? resourceHeader
+      : null;
+  const resource = headerResource ?? inferHlsResourceFromDetails(details, input.url);
+  const provider = input.provider ?? providerHeader ?? inferProviderFromUrl(input.url);
+
+  const mitigatedLower = cfMitigated?.toLowerCase() ?? '';
+  const wafBlocked =
+    bodyWaf.wafBlocked ||
+    proxyErrorHeader === 'waf_blocked' ||
+    ((httpCode === 403 || upstreamStatus === 403) &&
+      (mitigatedLower === 'challenge' || mitigatedLower === 'block'));
+
+  const baseMeta = {
+    type,
+    details,
+    httpCode,
+    url,
+    resource,
+    upstreamStatus,
+    proxyStatus,
+    wafBlocked,
+    cfRay,
+    cfMitigated,
+    provider,
+  };
+
+  if (wafBlocked) {
     return {
-      category: 'decode',
-      type,
-      details,
-      httpCode,
-      url,
-      userMessage: 'Erro ao decodificar o vídeo nesta fonte.',
+      ...baseMeta,
+      category: 'waf_blocked',
+      errorCode: 'waf_blocked',
+      wafBlocked: true,
+      userMessage: 'Fonte indisponível por restrição de acesso (bloqueio WAF).',
     };
   }
 
   if (httpCode === 401 || httpCode === 403 || httpCode === 451) {
+    const errorCode =
+      httpCode === 403 ? 'http_403' : httpCode === 401 ? 'http_401' : 'http_451';
     return {
+      ...baseMeta,
       category: 'auth_forbidden',
-      type,
-      details,
-      httpCode,
-      url,
+      errorCode,
       userMessage: 'Fonte indisponível por restrição de acesso.',
     };
   }
 
   if (httpCode === 404 || httpCode === 410) {
     return {
+      ...baseMeta,
       category: 'not_found',
-      type,
-      details,
-      httpCode,
-      url,
+      errorCode: httpCode === 410 ? 'http_410' : 'http_404',
       userMessage: 'Arquivo de vídeo não encontrado nesta fonte.',
     };
   }
 
   if (httpCode !== null && httpCode >= 500) {
     return {
+      ...baseMeta,
       category: 'server_error',
-      type,
-      details,
-      httpCode,
-      url,
+      errorCode: httpCode === 502 ? 'http_502' : 'http_5xx',
       userMessage: 'O servidor da fonte está temporariamente indisponível.',
     };
   }
 
-  if (details.toLowerCase().includes('timeout')) {
+  // Official HLS.js ErrorDetails: manifest/level parsing errors are NOT media decode errors.
+  if (details === 'manifestParsingError' || details === 'manifestIncompatibleCodecsError') {
     return {
+      ...baseMeta,
+      category: 'manifest_parse_error',
+      errorCode: 'manifest_parse_error',
+      resource: 'manifest',
+      userMessage: 'Erro ao interpretar o manifesto HLS nesta fonte.',
+    };
+  }
+
+  if (details === 'levelParsingError' || details === 'levelEmptyError') {
+    return {
+      ...baseMeta,
+      category: 'level_parse_error',
+      errorCode: 'level_parse_error',
+      resource: 'level',
+      userMessage: 'Erro ao interpretar a playlist HLS nesta fonte.',
+    };
+  }
+
+  if (HLS_TIMEOUT_DETAILS.has(details) || details.toLowerCase().includes('timeout')) {
+    return {
+      ...baseMeta,
       category: 'timeout',
-      type,
-      details,
-      httpCode,
-      url,
+      errorCode: resource ? `${resource}_timeout` : 'hls_timeout',
       userMessage: 'Tempo esgotado ao carregar o stream.',
     };
   }
 
-  if (type === 'networkError' || details.toLowerCase().includes('loaderror')) {
+  if (details === 'manifestLoadError') {
     return {
+      ...baseMeta,
+      category: 'manifest_load_error',
+      errorCode: 'manifest_load_error',
+      resource: 'manifest',
+      userMessage: 'Falha ao carregar o manifesto HLS desta fonte.',
+    };
+  }
+
+  if (
+    details === 'levelLoadError' ||
+    details === 'audioTrackLoadError' ||
+    details === 'subtitleTrackLoadError'
+  ) {
+    return {
+      ...baseMeta,
+      category: 'level_load_error',
+      errorCode: 'level_load_error',
+      resource: 'level',
+      userMessage: 'Falha ao carregar a playlist de qualidade HLS desta fonte.',
+    };
+  }
+
+  if (details === 'keyLoadError') {
+    return {
+      ...baseMeta,
+      category: 'key_load_error',
+      errorCode: 'key_load_error',
+      resource: 'key',
+      userMessage: 'Falha ao carregar a chave de criptografia HLS desta fonte.',
+    };
+  }
+
+  if (details === 'fragLoadError' || details === 'fragmentError') {
+    return {
+      ...baseMeta,
+      category: 'segment_load_error',
+      errorCode: 'segment_load_error',
+      resource: 'segment',
+      userMessage: 'Falha ao carregar segmento de vídeo desta fonte.',
+    };
+  }
+
+  if (type === 'mediaError' || HLS_MEDIA_DECODE_DETAILS.has(details)) {
+    return {
+      ...baseMeta,
+      category: 'decode',
+      errorCode: 'decode_error',
+      userMessage: 'Erro ao decodificar o vídeo nesta fonte.',
+    };
+  }
+
+  if (type === 'networkError') {
+    return {
+      ...baseMeta,
       category: 'network',
-      type,
-      details,
-      httpCode,
-      url,
+      errorCode: 'network_error',
       userMessage: 'Falha de rede ao carregar a transmissão HLS.',
     };
   }
 
   return {
+    ...baseMeta,
     category: 'unknown',
-    type,
-    details,
-    httpCode,
-    url,
+    errorCode: 'unknown_error',
     userMessage: 'Falha ao carregar transmissão HLS.',
   };
 }
@@ -981,6 +1254,10 @@ function shouldFallbackToDirectOnCategory(category: HlsErrorCategory): boolean {
     category === 'auth_forbidden' ||
     category === 'server_error' ||
     category === 'timeout' ||
+    category === 'manifest_load_error' ||
+    category === 'level_load_error' ||
+    category === 'key_load_error' ||
+    category === 'segment_load_error' ||
     category === 'network'
   );
 }
@@ -1023,6 +1300,17 @@ export function decideHlsErrorAction(params: {
     strategy,
     alreadyAttemptedProxy
   );
+
+  if (
+    diagnostic.category === 'waf_blocked' ||
+    diagnostic.category === 'manifest_parse_error' ||
+    diagnostic.category === 'level_parse_error'
+  ) {
+    return {
+      action: 'failover',
+      reason: diagnostic.userMessage,
+    };
+  }
 
   // Erros de autorização (403/401/451) não devem repetir startLoad():
   // se houver alternativa válida (direct Maximaimg ou proxy assinado único para Latencywriter/B-CDN), tenta uma única vez; caso contrário, faz failover imediato.
@@ -1071,6 +1359,10 @@ export function decideHlsErrorAction(params: {
 
   const isRetryableTransient =
     diagnostic.category === 'network' ||
+    diagnostic.category === 'manifest_load_error' ||
+    diagnostic.category === 'level_load_error' ||
+    diagnostic.category === 'key_load_error' ||
+    diagnostic.category === 'segment_load_error' ||
     diagnostic.category === 'timeout' ||
     diagnostic.category === 'server_error';
 

@@ -33,7 +33,12 @@ export type PlaybackDiagnosticEventType =
   | 'timeout'
   | 'http_error'
   | 'manifest_load_error'
+  | 'manifest_parse_error'
+  | 'level_load_error'
+  | 'level_parse_error'
+  | 'key_load_error'
   | 'segment_load_error'
+  | 'waf_blocked'
   | 'hls_retry_scheduled'
   | 'hls_recovery_media'
   | 'hls_recovery_succeeded'
@@ -57,7 +62,7 @@ export type VideoMediaLifecycleEvent =
 
 export type PlaybackSwitchReason = 'manual' | 'failover' | 'direct_fallback' | 'proxy_fallback' | 'mux_embed';
 
-export type HlsResourceType = 'manifest' | 'segment';
+export type HlsResourceType = 'manifest' | 'level' | 'segment' | 'key';
 
 export interface PlaybackDiagnosticEvent {
   type: PlaybackDiagnosticEventType;
@@ -132,7 +137,12 @@ const VALID_EVENT_TYPES = new Set<PlaybackDiagnosticEventType>([
   'timeout',
   'http_error',
   'manifest_load_error',
+  'manifest_parse_error',
+  'level_load_error',
+  'level_parse_error',
+  'key_load_error',
   'segment_load_error',
+  'waf_blocked',
   'hls_retry_scheduled',
   'hls_recovery_media',
   'hls_recovery_succeeded',
@@ -316,7 +326,12 @@ export function sanitizeDiagnosticEvent(raw: unknown): PlaybackDiagnosticEvent |
   const errorCode = sanitizeSafeCode(candidate.errorCode);
   if (errorCode !== null) sanitized.errorCode = errorCode;
 
-  if (candidate.hlsResource === 'manifest' || candidate.hlsResource === 'segment') {
+  if (
+    candidate.hlsResource === 'manifest' ||
+    candidate.hlsResource === 'level' ||
+    candidate.hlsResource === 'segment' ||
+    candidate.hlsResource === 'key'
+  ) {
     sanitized.hlsResource = candidate.hlsResource;
   }
 
@@ -377,11 +392,25 @@ export function mapHlsErrorToDiagnostic(
   const httpStatus = sanitizeHttpStatus(input.httpCode ?? diagnostic.httpCode);
 
   const hlsResource: HlsResourceType | null =
-    detailsLower.includes('manifest') || detailsLower.includes('level')
+    diagnostic.resource ??
+    (detailsLower.includes('manifest')
       ? 'manifest'
-      : detailsLower.includes('frag') || detailsLower.includes('key')
-        ? 'segment'
-        : null;
+      : detailsLower.includes('level')
+        ? 'level'
+        : detailsLower.includes('key')
+          ? 'key'
+          : detailsLower.includes('frag')
+            ? 'segment'
+            : null);
+
+  if (diagnostic.category === 'waf_blocked' || diagnostic.wafBlocked) {
+    return {
+      type: 'waf_blocked',
+      errorCode: 'waf_blocked',
+      httpStatus,
+      hlsResource,
+    };
+  }
 
   if (httpStatus !== null && (httpStatus === 403 || httpStatus === 404 || httpStatus === 429 || httpStatus >= 500)) {
     const errorCode =
@@ -400,6 +429,24 @@ export function mapHlsErrorToDiagnostic(
     };
   }
 
+  if (diagnostic.category === 'manifest_parse_error') {
+    return {
+      type: 'manifest_parse_error',
+      errorCode: 'manifest_parse_error',
+      httpStatus,
+      hlsResource: 'manifest',
+    };
+  }
+
+  if (diagnostic.category === 'level_parse_error') {
+    return {
+      type: 'level_parse_error',
+      errorCode: 'level_parse_error',
+      httpStatus,
+      hlsResource: 'level',
+    };
+  }
+
   if (diagnostic.category === 'timeout' || detailsLower.includes('timeout')) {
     return {
       type: 'timeout',
@@ -409,21 +456,39 @@ export function mapHlsErrorToDiagnostic(
     };
   }
 
-  if (hlsResource === 'manifest') {
+  if (diagnostic.category === 'manifest_load_error' || hlsResource === 'manifest') {
     return {
       type: 'manifest_load_error',
       errorCode: 'manifest_load_error',
       httpStatus,
-      hlsResource,
+      hlsResource: 'manifest',
     };
   }
 
-  if (hlsResource === 'segment') {
+  if (diagnostic.category === 'level_load_error' || hlsResource === 'level') {
+    return {
+      type: 'level_load_error',
+      errorCode: 'level_load_error',
+      httpStatus,
+      hlsResource: 'level',
+    };
+  }
+
+  if (diagnostic.category === 'key_load_error' || hlsResource === 'key') {
+    return {
+      type: 'key_load_error',
+      errorCode: 'key_load_error',
+      httpStatus,
+      hlsResource: 'key',
+    };
+  }
+
+  if (diagnostic.category === 'segment_load_error' || hlsResource === 'segment') {
     return {
       type: 'segment_load_error',
       errorCode: 'segment_load_error',
       httpStatus,
-      hlsResource,
+      hlsResource: 'segment',
     };
   }
 
@@ -447,7 +512,7 @@ export function mapHlsErrorToDiagnostic(
 
   return {
     type: 'network_error',
-    errorCode: diagnostic.category === 'decode' ? 'decode_error' : 'hls_network_error',
+    errorCode: diagnostic.category === 'decode' ? 'decode_error' : 'network_error',
     httpStatus,
     hlsResource,
   };
@@ -459,7 +524,12 @@ export function isErrorDiagnosticEventType(type: PlaybackDiagnosticEventType): b
     type === 'timeout' ||
     type === 'http_error' ||
     type === 'manifest_load_error' ||
+    type === 'manifest_parse_error' ||
+    type === 'level_load_error' ||
+    type === 'level_parse_error' ||
+    type === 'key_load_error' ||
     type === 'segment_load_error' ||
+    type === 'waf_blocked' ||
     type === 'fatal_playback_failure'
   );
 }
@@ -557,12 +627,20 @@ export function computePlaybackDiagnosticsSummary(
         cat.errorCount += 1;
         break;
       case 'manifest_load_error':
+      case 'manifest_parse_error':
+      case 'level_load_error':
+      case 'level_parse_error':
         manifestLoadErrors += 1;
         cat.errorCount += 1;
         break;
       case 'segment_load_error':
+      case 'key_load_error':
         segmentLoadErrors += 1;
         cat.errorCount += 1;
+        break;
+      case 'waf_blocked':
+        cat.errorCount += 1;
+        if (ev.httpStatus === 403 || ev.httpStatus == null) httpErrorsByCode[403] += 1;
         break;
       case 'http_error':
         cat.errorCount += 1;
@@ -577,10 +655,17 @@ export function computePlaybackDiagnosticsSummary(
         break;
     }
 
-    if (ev.type !== 'manifest_load_error' && ev.type !== 'segment_load_error') {
-      if (ev.hlsResource === 'manifest' && isErrorDiagnosticEventType(ev.type)) {
+    if (
+      ev.type !== 'manifest_load_error' &&
+      ev.type !== 'manifest_parse_error' &&
+      ev.type !== 'level_load_error' &&
+      ev.type !== 'level_parse_error' &&
+      ev.type !== 'segment_load_error' &&
+      ev.type !== 'key_load_error'
+    ) {
+      if ((ev.hlsResource === 'manifest' || ev.hlsResource === 'level') && isErrorDiagnosticEventType(ev.type)) {
         manifestLoadErrors += 1;
-      } else if (ev.hlsResource === 'segment' && isErrorDiagnosticEventType(ev.type)) {
+      } else if ((ev.hlsResource === 'segment' || ev.hlsResource === 'key') && isErrorDiagnosticEventType(ev.type)) {
         segmentLoadErrors += 1;
       }
     }
@@ -651,7 +736,12 @@ const DEDUPLICATED_TYPES = new Set<PlaybackDiagnosticEventType>([
   'timeout',
   'http_error',
   'manifest_load_error',
+  'manifest_parse_error',
+  'level_load_error',
+  'level_parse_error',
+  'key_load_error',
   'segment_load_error',
+  'waf_blocked',
   'failover',
   'source_switch',
   'fatal_playback_failure',

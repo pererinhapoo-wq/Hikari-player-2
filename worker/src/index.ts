@@ -73,13 +73,98 @@ export function clearWorkerLearnedRefererCache(): void {
   workerLearnedRefererMemory.clear();
 }
 
+const CF_CHALLENGE_PATTERN = /just a moment|checking your browser|enable javascript and cookies/i;
+
+type WorkerProxyResourceType = 'manifest' | 'level' | 'segment' | 'key';
+type WorkerNetworkFailureKind = 'timeout' | 'dns_error' | 'connection_error' | 'network_error';
+
+interface WorkerProxyErrorMeta {
+  provider?: 'anidrive' | null;
+  resource?: WorkerProxyResourceType | null;
+  upstreamStatus?: number | null;
+  proxyStatus?: number | null;
+  errorCode?: string | null;
+  failureKind?: WorkerNetworkFailureKind | null;
+  cfRay?: string | null;
+  cfMitigated?: string | null;
+}
+
+function sanitizeWorkerDiagHeader(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > 128 ? cleaned.slice(0, 128) : cleaned;
+}
+
+function extractWorkerCfDiagHeaders(headers: Headers): {
+  cfRay: string | null;
+  cfMitigated: string | null;
+} {
+  return {
+    cfRay: sanitizeWorkerDiagHeader(headers.get('cf-ray')),
+    cfMitigated: sanitizeWorkerDiagHeader(headers.get('cf-mitigated')),
+  };
+}
+
+function classifyWorkerResourceType(targetUrl: URL, depth = 0): WorkerProxyResourceType {
+  const lowerPath = targetUrl.pathname.toLowerCase();
+  if (lowerPath.endsWith('.key')) return 'key';
+  if (lowerPath.endsWith('.m3u8') || lowerPath.endsWith('.m3u')) {
+    return depth > 0 ? 'level' : 'manifest';
+  }
+  return 'segment';
+}
+
+function classifyWorkerNetworkFailure(err: unknown): WorkerNetworkFailureKind {
+  if (!err || typeof err !== 'object') return 'network_error';
+  const e = err as { name?: string; message?: string; code?: string };
+  const name = (e.name ?? '').toLowerCase();
+  const code = (e.code ?? '').toUpperCase();
+  const message = (e.message ?? '').toLowerCase();
+  if (name === 'aborterror' || code === 'ETIMEDOUT' || message.includes('timeout') || message.includes('timed out')) {
+    return 'timeout';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || message.includes('enotfound') || message.includes('dns')) {
+    return 'dns_error';
+  }
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || message.includes('connection')) {
+    return 'connection_error';
+  }
+  return 'network_error';
+}
+
+function applyWorkerProxyMetaHeaders(headers: Headers, meta?: WorkerProxyErrorMeta): void {
+  if (!meta) return;
+  if (meta.errorCode) headers.set('X-Hikari-Proxy-Error', meta.errorCode);
+  if (typeof meta.upstreamStatus === 'number' && Number.isFinite(meta.upstreamStatus)) {
+    headers.set('X-Hikari-Upstream-Status', String(meta.upstreamStatus));
+  }
+  if (meta.resource) headers.set('X-Hikari-Resource', meta.resource);
+  if (meta.provider) headers.set('X-Hikari-Provider', meta.provider);
+  if (meta.cfRay) headers.set('CF-Ray', meta.cfRay);
+  if (meta.cfMitigated) headers.set('CF-Mitigated', meta.cfMitigated);
+}
+
+function logWorkerProxyFailureDiagnostic(meta: WorkerProxyErrorMeta): void {
+  console.warn('[Hikari Worker Proxy][diagnostic]', {
+    provider: meta.provider ?? null,
+    resource: meta.resource ?? null,
+    upstreamStatus: meta.upstreamStatus ?? null,
+    proxyStatus: meta.proxyStatus ?? null,
+    errorCode: meta.errorCode ?? null,
+    failureKind: meta.failureKind ?? null,
+    cfRay: meta.cfRay ?? null,
+    cfMitigated: meta.cfMitigated ?? null,
+  });
+}
+
 function getCorsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers': 'Range, Accept, Content-Type',
     'Access-Control-Expose-Headers':
-      'Accept-Ranges, Content-Length, Content-Range, CF-Cache-Status, X-Hikari-Source-Expirable',
+      'Accept-Ranges, Content-Length, Content-Range, CF-Cache-Status, CF-Ray, CF-Mitigated, X-Hikari-Source-Expirable, X-Hikari-Proxy-Error, X-Hikari-Upstream-Status, X-Hikari-Resource, X-Hikari-Provider',
   };
 }
 
@@ -472,7 +557,13 @@ function createWorkerAbortableRemoteControlStream(params: {
 }
 
 function isWafBlockedBody(bodyText: string): boolean {
-  return WAF_BLOCKED_PATTERN.test(bodyText);
+  return WAF_BLOCKED_PATTERN.test(bodyText) || CF_CHALLENGE_PATTERN.test(bodyText);
+}
+
+function isWorkerWafBlockedResponse(headers: Headers, bodyText: string): boolean {
+  const mitigated = headers.get('cf-mitigated')?.trim().toLowerCase();
+  if (mitigated === 'challenge' || mitigated === 'block') return true;
+  return isWafBlockedBody(bodyText);
 }
 
 function isR2StorageHost(hostname: string): boolean {
@@ -2187,19 +2278,40 @@ function getDefaultEdgeCache(): Cache | null {
   }
 }
 
-function buildWorkerErrorResponse(message: string, status: number): Response {
+function buildWorkerErrorResponse(
+  message: string,
+  status: number,
+  meta?: WorkerProxyErrorMeta
+): Response {
+  const headers = new Headers({
+    ...getCorsHeaders(),
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'CDN-Cache-Control': 'no-store',
+  });
+  applyWorkerProxyMetaHeaders(headers, meta);
   return new Response(message, {
     status,
-    headers: {
-      ...getCorsHeaders(),
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'CDN-Cache-Control': 'no-store',
-    },
+    headers,
   });
 }
 
-function buildWorkerWafBlockedResponse(upstreamStatus = 403): Response {
+function buildWorkerWafBlockedResponse(
+  upstreamStatus = 403,
+  meta?: Omit<WorkerProxyErrorMeta, 'errorCode' | 'upstreamStatus' | 'proxyStatus'>
+): Response {
+  const headers = new Headers({
+    ...getCorsHeaders(),
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'CDN-Cache-Control': 'no-store',
+  });
+  applyWorkerProxyMetaHeaders(headers, {
+    ...meta,
+    errorCode: 'waf_blocked',
+    upstreamStatus,
+    proxyStatus: 403,
+  });
   return new Response(
     JSON.stringify({
       error: 'waf_blocked',
@@ -2207,12 +2319,7 @@ function buildWorkerWafBlockedResponse(upstreamStatus = 403): Response {
     }),
     {
       status: 403,
-      headers: {
-        ...getCorsHeaders(),
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'CDN-Cache-Control': 'no-store',
-      },
+      headers,
     }
   );
 }
@@ -2680,17 +2787,52 @@ export async function handleWorkerProxyRequest(
           ),
         });
       }
+      const isAnidriveUpstream = isAnidriveHost(targetUrl.hostname);
+      const resourceType = classifyWorkerResourceType(targetUrl, depthCheck.depth);
+      const cfDiag = extractWorkerCfDiagHeaders(upstream.headers);
       if (upstream.status === 403) {
         const bodyText = await readWorkerResponseTextUpToLimit(upstream, 65_536);
-        if (isWafBlockedBody(bodyText)) {
-          return buildWorkerWafBlockedResponse(403);
+        const wafDetected = isWorkerWafBlockedResponse(upstream.headers, bodyText);
+        const diagMeta: WorkerProxyErrorMeta = {
+          provider: isAnidriveUpstream ? 'anidrive' : null,
+          resource: resourceType,
+          upstreamStatus: 403,
+          proxyStatus: 403,
+          errorCode: wafDetected ? 'waf_blocked' : 'http_403',
+          cfRay: cfDiag.cfRay,
+          cfMitigated: cfDiag.cfMitigated,
+        };
+        if (isAnidriveUpstream || wafDetected) {
+          logWorkerProxyFailureDiagnostic(diagMeta);
         }
-        return buildWorkerErrorResponse('Origem retornou erro HTTP 403.', 403);
+        if (wafDetected) {
+          return buildWorkerWafBlockedResponse(403, {
+            provider: diagMeta.provider,
+            resource: diagMeta.resource,
+            cfRay: diagMeta.cfRay,
+            cfMitigated: diagMeta.cfMitigated,
+          });
+        }
+        return buildWorkerErrorResponse('Origem retornou erro HTTP 403.', 403, diagMeta);
       }
       await cancelResponseBodySafely(upstream);
+      const proxyStatus = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
+      const errMeta: WorkerProxyErrorMeta = {
+        provider: isAnidriveUpstream ? 'anidrive' : null,
+        resource: resourceType,
+        upstreamStatus: upstream.status,
+        proxyStatus,
+        errorCode: `http_${upstream.status}`,
+        cfRay: cfDiag.cfRay,
+        cfMitigated: cfDiag.cfMitigated,
+      };
+      if (isAnidriveUpstream) {
+        logWorkerProxyFailureDiagnostic(errMeta);
+      }
       return buildWorkerErrorResponse(
         `Origem retornou erro HTTP ${upstream.status}.`,
-        upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502
+        proxyStatus,
+        errMeta
       );
     }
 
@@ -3083,12 +3225,30 @@ export async function handleWorkerProxyRequest(
         activeAfter: Math.max(0, activeWorkerRemoteControlStreams.size - 1),
       });
     }
+    const failureKind = classifyWorkerNetworkFailure(err);
+    let safeProvider: 'anidrive' | null = null;
+    let safeResource: WorkerProxyResourceType | null = null;
+    try {
+      const parsedTarget = new URL(normalizedTargetUrl);
+      safeProvider = isAnidriveHost(parsedTarget.hostname) ? 'anidrive' : null;
+      safeResource = classifyWorkerResourceType(parsedTarget, depthCheck.depth);
+    } catch {
+      // ignore
+    }
+    const failMeta: WorkerProxyErrorMeta = {
+      provider: safeProvider,
+      resource: safeResource,
+      upstreamStatus: null,
+      proxyStatus: 502,
+      errorCode: failureKind,
+      failureKind,
+    };
+    if (safeProvider === 'anidrive' || failureKind !== 'network_error') {
+      logWorkerProxyFailureDiagnostic(failMeta);
+    }
     const message =
       err instanceof Error ? err.message : 'Falha ao processar stream via Worker.';
-    return new Response(message, {
-      status: 502,
-      headers: getCorsHeaders(),
-    });
+    return buildWorkerErrorResponse(message, 502, failMeta);
   } finally {
     if (
       remoteControlAbortBridgeRef.current &&

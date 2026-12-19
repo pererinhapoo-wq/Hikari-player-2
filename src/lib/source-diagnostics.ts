@@ -7,6 +7,7 @@ import {
 import { safeFetchWithRedirects } from '@/lib/ssrf';
 import {
   BROWSER_UA,
+  isWafBlockedResponse,
   resolveUpstreamReferer,
   resolveUpstreamRefererCandidates,
 } from '@/lib/stream-proxy';
@@ -268,7 +269,10 @@ async function runSingleAttempt(
       manifestText = inspected.manifestText;
     } else {
       const errSnippet = await readTextSnippetSafely(response, contentType);
-      if (errSnippet && isCloudflareBlockedBody(errSnippet)) {
+      if (
+        (errSnippet && isCloudflareBlockedBody(errSnippet)) ||
+        isWafBlockedResponse(response.headers, errSnippet ?? '')
+      ) {
         cloudflareBlocked = true;
       }
     }
@@ -595,6 +599,14 @@ export function classifySourceDiagnostic(
       verdict: 'bloqueado',
       verdictLabel: 'bloqueado',
       verdictReason: `Origem latencywriter-uplink.com retornou HTTP ${statusCode} para o IP do servidor (URL assinada vinculada a i=/asn= do cliente); a reprodução direta no navegador é usada por padrão.`,
+    };
+  }
+
+  if (cloudflareServerBlocked && statusCode === 403) {
+    return {
+      verdict: 'bloqueado',
+      verdictLabel: 'bloqueado',
+      verdictReason: 'Bloqueio WAF Cloudflare (HTTP 403) ao acessar a origem pelo servidor.',
     };
   }
 

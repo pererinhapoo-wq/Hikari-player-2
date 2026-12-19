@@ -1705,11 +1705,34 @@ export function EpisodePlayer({
               return;
             }
 
+            const safeResponseHeaders: Record<string, string | null> = {};
+            const netDetails = data.networkDetails as
+              | { getResponseHeader?: (name: string) => string | null }
+              | undefined;
+            if (netDetails && typeof netDetails.getResponseHeader === 'function') {
+              for (const headerName of [
+                'cf-ray',
+                'cf-mitigated',
+                'x-hikari-proxy-error',
+                'x-hikari-upstream-status',
+                'x-hikari-resource',
+                'x-hikari-provider',
+              ]) {
+                try {
+                  safeResponseHeaders[headerName] = netDetails.getResponseHeader(headerName);
+                } catch {
+                  safeResponseHeaders[headerName] = null;
+                }
+              }
+            }
             const errorInput = {
               type: data.type,
               details: data.details,
               httpCode: data.response?.code,
               url: data.url ?? data.frag?.url ?? data.context?.url ?? resolvedRuntime.url,
+              responseText: typeof data.response?.text === 'string' ? data.response.text : null,
+              responseHeaders: safeResponseHeaders,
+              provider: activeSourceRef.current?.provider ?? null,
             };
             const diagnostic = classifyHlsError(errorInput);
 
@@ -1776,10 +1799,18 @@ export function EpisodePlayer({
             console.warn('[Hikari Player] Erro fatal HLS.js:', {
               slot: resolvedRuntime.slot,
               strategy: resolvedRuntime.strategy,
+              provider: diagnostic.provider ?? null,
+              resource: diagnostic.resource ?? null,
               category: diagnostic.category,
+              errorCode: diagnostic.errorCode ?? null,
               type: diagnostic.type,
               details: diagnostic.details,
+              proxyStatus: diagnostic.proxyStatus ?? null,
+              upstreamStatus: diagnostic.upstreamStatus ?? null,
               httpCode: diagnostic.httpCode,
+              wafBlocked: Boolean(diagnostic.wafBlocked),
+              cfRay: diagnostic.cfRay ?? null,
+              cfMitigated: diagnostic.cfMitigated ?? null,
               url: diagnostic.url,
             });
 
