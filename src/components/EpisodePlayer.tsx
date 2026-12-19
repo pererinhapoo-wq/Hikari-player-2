@@ -19,10 +19,7 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ANISTREAM_HLS_LOAD_POLICIES,
   ANISTREAM_MAX_RECOVERY_RETRIES,
-  BCDN_HLS_CONFIG,
-  BCDN_HLS_LOAD_POLICIES,
   BCDN_MAX_RECOVERY_RETRIES,
   MAX_HLS_NETWORK_RETRIES,
   canUseDirectMaximaimgFallback,
@@ -34,11 +31,13 @@ import {
   createSegmentTelemetryTracker,
   doesFragmentCoverTime,
   getForwardBufferSeconds,
+  getHlsConfigForProvider,
   isAniStreamHlsSource,
   isBCdnHlsSource,
   isDirectAniStreamHlsSource,
   isDirectBCdnHlsSource,
   isFragmentStaleForSeek,
+  isPreloadableHlsSource,
   loadHlsModule,
   preloadHlsModule,
   resolveLatencywriterDirectRequestUrl,
@@ -854,9 +853,15 @@ export function EpisodePlayer({
   const triggerFailoverRef = useRef(triggerFailover);
   triggerFailoverRef.current = triggerFailover;
 
-  // Preload hls.js chunk in parallel when active source is AniStream or B-CDN HLS (without loading manifests/segments)
+  // Preload hls.js chunk in parallel for any active HLS source (without loading manifests/segments)
   useEffect(() => {
-    if (!isAniStreamHlsSource(activeSource) && !isBCdnHlsSource(activeSource)) return;
+    if (
+      !isPreloadableHlsSource(activeSource) &&
+      !isAniStreamHlsSource(activeSource) &&
+      !isBCdnHlsSource(activeSource)
+    ) {
+      return;
+    }
     preloadHlsModule();
   }, [activeSource]);
 
@@ -1164,25 +1169,7 @@ export function EpisodePlayer({
               ? pendingQualityRestoreRef.current.time
               : -1;
           const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: false,
-            backBufferLength: 30,
-            maxBufferLength: 15,
-            maxMaxBufferLength: 40,
-            maxBufferSize: 25 * 1000 * 1000,
-            maxBufferHole: 0.5,
-            maxFragLookUpTolerance: 0.4,
-            startFragPrefetch: true,
-            ...(pendingStartTime > 0 ? { startPosition: pendingStartTime } : {}),
-            ...(isAniStreamSource
-              ? ANISTREAM_HLS_LOAD_POLICIES
-              : isBCdnSource
-                ? { ...BCDN_HLS_CONFIG, ...BCDN_HLS_LOAD_POLICIES }
-                : {
-                    fragLoadingTimeOut: 10000,
-                    manifestLoadingTimeOut: 8000,
-                    levelLoadingTimeOut: 8000,
-                  }),
+            ...getHlsConfigForProvider(activeSourceRef.current?.provider, pendingStartTime),
             ...(isLatencywriterDirect
               ? {
                   xhrSetup: (xhr, url, context) => {
@@ -1697,7 +1684,6 @@ export function EpisodePlayer({
             if (cancelled) return;
 
             if (
-              isFastStartupSource &&
               data.frag &&
               activeSeekTargetRef.current &&
               isFragmentStaleForSeek(data.frag, activeSeekTargetRef.current.targetTime)

@@ -2006,7 +2006,8 @@ async function fetchAnidriveWith403FallbackWorker(
   fetcher: (input: string, init?: CfRequestInit) => Promise<Response>,
   customReferer?: string | null,
   customOrigin?: string | null,
-  customUserAgent?: string | null
+  customUserAgent?: string | null,
+  externalAbortSignal?: AbortSignal | null
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -2040,8 +2041,12 @@ async function fetchAnidriveWith403FallbackWorker(
 
   let lastResult: { response: Response; finalUrl: string } | null = null;
   const maxAttempts = Math.min(attempts.length, 5);
+  const effectiveAbortSignal = externalAbortSignal ?? incomingRequest.signal ?? null;
 
   for (let i = 0; i < maxAttempts; i++) {
+    if (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted) {
+      break;
+    }
     const attempt = attempts[i];
     const headers = new Headers(baseHeaders);
     headers.set('User-Agent', attempt.userAgent);
@@ -2066,6 +2071,7 @@ async function fetchAnidriveWith403FallbackWorker(
         method: incomingRequest.method,
         headers,
         cf,
+        ...(effectiveAbortSignal ? { signal: effectiveAbortSignal } : {}),
       },
       fetcher
     );
@@ -2079,6 +2085,10 @@ async function fetchAnidriveWith403FallbackWorker(
         usedFallback: i > 0,
       };
     }
+  }
+
+  if (!lastResult) {
+    throw new Error('Requisição AniDrive cancelada pelo cliente.');
   }
 
   const lastAttempt = attempts[maxAttempts - 1];
@@ -2120,7 +2130,8 @@ async function fetchWith403RefererFallbackWorker(
       fetcher,
       customReferer,
       customOrigin,
-      customUserAgent
+      customUserAgent,
+      externalAbortSignal
     );
   }
 
@@ -2169,13 +2180,12 @@ async function fetchWith403RefererFallbackWorker(
   );
 
   const isRemoteControlTarget = isWorkerRemoteControlMp4Url(targetUrl);
-  const effectiveAbortSignal = isRemoteControlTarget
-    ? (externalAbortSignal ?? incomingRequest.signal ?? null)
-    : null;
+  const effectiveAbortSignal = externalAbortSignal ?? incomingRequest.signal ?? null;
+  const shouldForwardClientAbort = effectiveAbortSignal !== null;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
-    if (isRemoteControlTarget && (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted)) {
+    if (shouldForwardClientAbort && (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted)) {
       break;
     }
     const candidateRef = refererCandidates[i];
@@ -2196,7 +2206,7 @@ async function fetchWith403RefererFallbackWorker(
         method: incomingRequest.method,
         headers,
         cf,
-        ...(isRemoteControlTarget && effectiveAbortSignal ? { signal: effectiveAbortSignal } : {}),
+        ...(shouldForwardClientAbort && effectiveAbortSignal ? { signal: effectiveAbortSignal } : {}),
       },
       fetcher
     );
@@ -2248,7 +2258,11 @@ async function fetchWith403RefererFallbackWorker(
   }
 
   if (!lastResult) {
-    throw new Error('Requisição MP4 remote_control cancelada pelo cliente.');
+    throw new Error(
+      isRemoteControlTarget
+        ? 'Requisição MP4 remote_control cancelada pelo cliente.'
+        : 'Requisição cancelada pelo cliente.'
+    );
   }
 
   return {

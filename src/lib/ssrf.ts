@@ -176,11 +176,13 @@ export async function safeFetchWithRedirects(
   if (typeof timeoutMs === 'number' && timeoutMs > 0) {
     timer = setTimeout(() => controller.abort(), timeoutMs);
   }
+  let onExternalAbort: (() => void) | undefined;
   if (externalSignal) {
     if (externalSignal.aborted) {
       controller.abort();
     } else {
-      externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
   try {
@@ -234,6 +236,11 @@ export async function safeFetchWithRedirects(
     }
 
     throw new Error('Falha ao seguir redirecionamentos.');
+  } catch (err) {
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+    throw err;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);

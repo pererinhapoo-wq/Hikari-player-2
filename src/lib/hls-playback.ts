@@ -295,6 +295,122 @@ export const BCDN_HLS_CONFIG = {
 
 export const BCDN_MAX_RECOVERY_RETRIES = 1;
 
+// Políticas globais explícitas do HLS.js v1.7.x para todas as fontes HLS sem perfil dedicado
+// (substituem opções legadas *LoadingTimeOut ignoradas pelo HLS.js v1.7.x).
+// Evita defaults excessivos (manifest TTFB Infinity, frag maxLoadTime 120s, 4 timeout + 6 error retries).
+export const DEFAULT_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
+  manifestLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 12000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 250,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 400,
+        maxRetryDelayMs: 1000,
+      },
+    },
+  },
+  playlistLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 6000,
+      maxLoadTimeMs: 12000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 250,
+      },
+      errorRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 400,
+        maxRetryDelayMs: 1000,
+      },
+    },
+  },
+  fragLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 8000,
+      maxLoadTimeMs: 25000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 250,
+      },
+      errorRetry: {
+        maxNumRetry: 2,
+        retryDelayMs: 350,
+        maxRetryDelayMs: 1500,
+      },
+    },
+  },
+};
+
+export const DEFAULT_HLS_CONFIG = {
+  enableWorker: true,
+  lowLatencyMode: false,
+  startLevel: -1,
+  // Elimina download extra de fragmento de teste de banda antes do primeiro fragmento real (default true no HLS.js v1.7.x).
+  testBandwidth: false,
+  // Evita selecionar resolução acima do viewport no ABR automático inicial (não afeta troca manual 480p/720p/1080p).
+  capLevelToPlayerSize: true,
+  startFragPrefetch: true,
+  backBufferLength: 25,
+  // Buffer de 20s mantém ~2 segmentos de 10s à frente sem atrasar o primeiro frame.
+  maxBufferLength: 20,
+  maxMaxBufferLength: 45,
+  maxBufferSize: 30 * 1000 * 1000,
+  maxBufferHole: 0.5,
+  maxFragLookUpTolerance: 0.25,
+  maxLoadingDelay: 3,
+  maxStarvationDelay: 3,
+  abrEwmaDefaultEstimate: 5e5,
+  nudgeOffset: 0.1,
+  nudgeMaxRetry: 3,
+} as const;
+
+export function getHlsConfigForProvider(
+  provider: string | null | undefined,
+  pendingStartTime = -1
+) {
+  const startPos = pendingStartTime > 0 ? { startPosition: pendingStartTime } : {};
+  if (provider === 'anistream') {
+    return {
+      ...DEFAULT_HLS_CONFIG,
+      backBufferLength: 30,
+      maxBufferLength: 15,
+      maxMaxBufferLength: 40,
+      maxBufferSize: 25 * 1000 * 1000,
+      maxFragLookUpTolerance: 0.4,
+      ...startPos,
+      ...ANISTREAM_HLS_LOAD_POLICIES,
+    };
+  }
+  if (provider === 'bcdn') {
+    return {
+      ...DEFAULT_HLS_CONFIG,
+      ...startPos,
+      ...BCDN_HLS_CONFIG,
+      ...BCDN_HLS_LOAD_POLICIES,
+    };
+  }
+  return {
+    ...DEFAULT_HLS_CONFIG,
+    ...startPos,
+    ...DEFAULT_HLS_LOAD_POLICIES,
+  };
+}
+
+export function isPreloadableHlsSource(
+  source: { kind?: string; playUrl?: string | null } | null | undefined
+): boolean {
+  if (!source || source.kind !== 'hls') return false;
+  return typeof source.playUrl === 'string' && source.playUrl.trim().length > 0;
+}
+
 export interface BCdnStartupMetricsSnapshot {
   playToFirstRequestMs: number | null;
   manifestLoadMs: number | null;

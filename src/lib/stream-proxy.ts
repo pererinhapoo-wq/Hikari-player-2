@@ -1522,7 +1522,8 @@ async function fetchAnidriveWith403Fallback(
   fetchWithRedirects: typeof safeFetchWithRedirects,
   customReferer?: string | null,
   customOrigin?: string | null,
-  customUserAgent?: string | null
+  customUserAgent?: string | null,
+  externalAbortSignal?: AbortSignal | null
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -1555,8 +1556,12 @@ async function fetchAnidriveWith403Fallback(
 
   let lastResult: { response: Response; finalUrl: string } | null = null;
   const maxAttempts = Math.min(attempts.length, 5);
+  const effectiveAbortSignal = externalAbortSignal ?? incomingRequest.signal ?? null;
 
   for (let i = 0; i < maxAttempts; i++) {
+    if (effectiveAbortSignal?.aborted || incomingRequest.signal?.aborted) {
+      break;
+    }
     const attempt = attempts[i];
     const headers: Record<string, string> = { ...baseHeaders };
     headers['User-Agent'] = attempt.userAgent;
@@ -1579,6 +1584,7 @@ async function fetchAnidriveWith403Fallback(
       method: incomingRequest.method,
       headers,
       timeoutMs: 30000,
+      ...(effectiveAbortSignal ? { signal: effectiveAbortSignal } : {}),
     });
 
     if (lastResult.response.status !== 403) {
@@ -1592,6 +1598,10 @@ async function fetchAnidriveWith403Fallback(
     }
   }
 
+  if (!lastResult) {
+    throw new Error('Requisição AniDrive cancelada pelo cliente.');
+  }
+
   const lastAttempt = attempts[maxAttempts - 1];
   return {
     ...lastResult!,
@@ -1602,6 +1612,33 @@ async function fetchAnidriveWith403Fallback(
   };
 }
 
+function shouldForwardClientAbortForTarget(targetUrl: URL, fromPlaylist: boolean): boolean {
+  const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
+  if (isRemoteControlMp4Url(targetUrl) || isBCdnHost(hostname) || isAnidriveHost(hostname)) {
+    return true;
+  }
+  if (fromPlaylist) {
+    return true;
+  }
+  const lowerPath = targetUrl.pathname.toLowerCase();
+  if (
+    lowerPath.endsWith('.m3u8') ||
+    lowerPath.endsWith('.m3u') ||
+    lowerPath.endsWith('.ts') ||
+    lowerPath.endsWith('.m4s') ||
+    lowerPath.endsWith('.m4a') ||
+    lowerPath.endsWith('.aac') ||
+    lowerPath.endsWith('.key') ||
+    lowerPath.endsWith('.webp') ||
+    lowerPath.endsWith('.jpg') ||
+    lowerPath.endsWith('.jpeg') ||
+    lowerPath.endsWith('.png')
+  ) {
+    return true;
+  }
+  return shouldInspectForHlsManifest('', targetUrl, fromPlaylist);
+}
+
 async function fetchWith403RefererFallback(
   targetUrl: URL,
   incomingRequest: Request,
@@ -1610,7 +1647,8 @@ async function fetchWith403RefererFallback(
   learnedStore?: LearnedRefererStore | null,
   customOrigin?: string | null,
   customUserAgent?: string | null,
-  externalAbortSignal?: AbortSignal | null
+  externalAbortSignal?: AbortSignal | null,
+  fromPlaylist = false
 ): Promise<{
   response: Response;
   finalUrl: string;
@@ -1627,7 +1665,8 @@ async function fetchWith403RefererFallback(
       fetchWithRedirects,
       customReferer,
       customOrigin,
-      customUserAgent
+      customUserAgent,
+      externalAbortSignal
     );
   }
 
@@ -1674,12 +1713,11 @@ async function fetchWith403RefererFallback(
 
   const isBCdnTarget = isBCdnHost(hostname);
   const isRemoteControlTarget = isRemoteControlMp4Url(targetUrl);
-  const effectiveAbortSignal = isRemoteControlTarget
+  const shouldForwardClientAbort =
+    isRemoteControlTarget || shouldForwardClientAbortForTarget(targetUrl, fromPlaylist);
+  const effectiveAbortSignal = shouldForwardClientAbort
     ? (externalAbortSignal ?? incomingRequest.signal ?? null)
-    : isBCdnTarget
-      ? (incomingRequest.signal ?? null)
-      : null;
-  const shouldForwardClientAbort = isBCdnTarget || isRemoteControlTarget;
+    : null;
   const upstreamTimeoutMs = isBCdnTarget ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS : 30000;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
@@ -1750,7 +1788,9 @@ async function fetchWith403RefererFallback(
     throw new Error(
       isRemoteControlTarget
         ? 'Requisição MP4 remote_control cancelada pelo cliente.'
-        : 'Requisição BunnyCDN cancelada pelo cliente.'
+        : isBCdnTarget
+          ? 'Requisição BunnyCDN cancelada pelo cliente.'
+          : 'Requisição HLS cancelada pelo cliente.'
     );
   }
 
@@ -1915,7 +1955,8 @@ export async function handleProxyStreamRequest(
       learnedStore,
       origCheck.origin,
       uaCheck.userAgent,
-      remoteControlAbortBridgeRef.current?.controller.signal ?? null
+      remoteControlAbortBridgeRef.current?.controller.signal ?? null,
+      depthCheck.fromPlaylist
     );
 
     const rcHeadersTtfbMs = isRemoteControlTarget
