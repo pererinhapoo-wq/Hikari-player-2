@@ -3,9 +3,9 @@ import type { PlayableSource, PublicPlayableSource } from '@/lib/types';
 export type VideoQualityKey = '480p' | '720p' | '1080p';
 
 export const VIDEO_QUALITY_ORDER: readonly VideoQualityKey[] = [
-  '480p',
-  '720p',
   '1080p',
+  '720p',
+  '480p',
 ] as const;
 
 export const VIDEO_QUALITY_FIELD_MAP: Record<

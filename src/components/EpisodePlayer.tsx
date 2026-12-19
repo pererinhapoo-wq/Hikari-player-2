@@ -79,6 +79,16 @@ import {
   isLatencywriterUplinkUrl,
 } from '@/lib/video-sources';
 
+import {
+  DEFAULT_PLAYBACK_RATE,
+  MAX_PLAYBACK_RATE,
+  MIN_PLAYBACK_RATE,
+  PLAYBACK_RATE_STEP,
+  clampPlaybackRate,
+  formatPlaybackRate,
+  getPlaybackRatePercent,
+} from '@/lib/playback-speed';
+
 interface EpisodePlayerProps {
   title: string;
   posterUrl: string;
@@ -87,8 +97,6 @@ interface EpisodePlayerProps {
   openingStartSeconds?: number | null;
   openingEndSeconds?: number | null;
 }
-
-const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -762,6 +770,7 @@ export function EpisodePlayer({
     const handleClickOutside = (e: MouseEvent | TouchEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest('[data-settings-control]')) {
+        setIsHoveringControls(false);
         setSettingsMenuOpen(false);
         setSettingsSubmenu('main');
       }
@@ -2060,11 +2069,11 @@ export function EpisodePlayer({
 
   const changePlaybackRate = useCallback(
     (rate: number) => {
-      setPlaybackRate(rate);
+      const nextRate = clampPlaybackRate(rate);
+      setPlaybackRate(nextRate);
       if (videoRef.current) {
-        videoRef.current.playbackRate = rate;
+        videoRef.current.playbackRate = nextRate;
       }
-      setSettingsMenuOpen(false);
       reportActivity();
     },
     [reportActivity]
@@ -2428,20 +2437,21 @@ export function EpisodePlayer({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      if (e.key === 'Escape' && settingsMenuOpenRef.current) {
+        e.preventDefault();
+        setIsHoveringControls(false);
+        setSettingsMenuOpen(false);
+        setSettingsSubmenu('main');
+        reportActivity();
+        return;
+      }
+
       if (
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable)
       ) {
-        return;
-      }
-
-      if (e.key === 'Escape' && settingsMenuOpenRef.current) {
-        e.preventDefault();
-        setSettingsMenuOpen(false);
-        setSettingsSubmenu('main');
-        reportActivity();
         return;
       }
 
@@ -2901,6 +2911,12 @@ export function EpisodePlayer({
                 setIsPlaying(true);
                 setIsLoadingSource(false);
                 if (
+                  videoRef.current &&
+                  videoRef.current.playbackRate !== playbackRateRef.current
+                ) {
+                  videoRef.current.playbackRate = playbackRateRef.current;
+                }
+                if (
                   hasCompletedRunRef.current &&
                   videoRef.current &&
                   videoRef.current.currentTime < 1
@@ -3175,6 +3191,9 @@ export function EpisodePlayer({
                     setIsPlaying(false);
                   }
                 }
+                if (v.playbackRate !== playbackRateRef.current) {
+                  v.playbackRate = playbackRateRef.current;
+                }
                 if (!hasInitialLoadRecordedRef.current && resolvedRuntime.mode === 'video') {
                   hasInitialLoadRecordedRef.current = true;
                   const initialLoadMs =
@@ -3389,6 +3408,133 @@ export function EpisodePlayer({
               )}
             </AnimatePresence>
 
+            {/* Floating speed control panel over the video */}
+            {settingsMenuOpen && settingsSubmenu === 'speed' && (() => {
+              const speedPercent = getPlaybackRatePercent(playbackRate);
+              const formattedSpeed = formatPlaybackRate(playbackRate);
+              return (
+                <div
+                  role="dialog"
+                  aria-label="Painel de velocidade"
+                  data-settings-control
+                  data-speed-panel
+                  onPointerEnter={(e) => {
+                    if (e.pointerType !== 'touch') {
+                      setIsHoveringControls(true);
+                    }
+                  }}
+                  onPointerLeave={(e) => {
+                    if (e.pointerType !== 'touch') {
+                      setIsHoveringControls(false);
+                    }
+                  }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-2 sm:right-4 bottom-[76px] sm:bottom-[88px] z-40 w-[min(276px,calc(100%-1rem))] sm:w-[300px] max-h-[calc(100%-82px)] sm:max-h-[calc(100%-96px)] overflow-y-auto rounded-xl sm:rounded-2xl bg-black/75 backdrop-blur-md border border-white/10 shadow-[0_12px_36px_rgba(0,0,0,0.65)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsHoveringControls(false);
+                      setSettingsMenuOpen(false);
+                      setSettingsSubmenu('main');
+                      reportActivity();
+                    }}
+                    aria-label="Fechar painel de velocidade"
+                    className="w-full flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2.5 border-b border-white/10 text-left text-white hover:bg-white/5 transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-300 shrink-0" />
+                    <span className="text-xs sm:text-sm font-medium tracking-tight">
+                      Velocidade
+                    </span>
+                  </button>
+
+                  <div className="p-1.5 sm:p-3">
+                    <div className="rounded-lg sm:rounded-xl bg-white/[0.04] border border-white/10 px-2.5 py-1.5 sm:px-3.5 sm:py-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] sm:text-xs font-medium text-slate-200">
+                          Velocidade
+                        </span>
+                        <span
+                          data-testid="speed-panel-value"
+                          className="text-[11px] sm:text-xs font-semibold font-mono tabular-nums text-white"
+                        >
+                          {formattedSpeed}
+                        </span>
+                      </div>
+
+                      <div className="relative mt-1.5 sm:mt-2.5 h-4 sm:h-5 flex items-center">
+                        <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden relative">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${speedPercent}%`,
+                              backgroundColor: '#a855f7',
+                            }}
+                          />
+                        </div>
+                        <div
+                          style={{ left: `${speedPercent}%` }}
+                          className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 sm:w-4 sm:h-4 rounded-full bg-white border-2 border-[#a855f7] shadow-[0_0_10px_rgba(168,85,247,0.7)]"
+                        />
+                        <input
+                          type="range"
+                          aria-label="Velocidade de reprodução"
+                          aria-valuemin={MIN_PLAYBACK_RATE}
+                          aria-valuemax={MAX_PLAYBACK_RATE}
+                          aria-valuenow={playbackRate}
+                          aria-valuetext={formattedSpeed}
+                          min={MIN_PLAYBACK_RATE}
+                          max={MAX_PLAYBACK_RATE}
+                          step={PLAYBACK_RATE_STEP}
+                          value={playbackRate}
+                          onChange={(e) => changePlaybackRate(Number(e.target.value))}
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none m-0"
+                        />
+                      </div>
+
+                      <div className="mt-1 sm:mt-1.5 grid grid-cols-3 items-center text-[10px] sm:text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => changePlaybackRate(MIN_PLAYBACK_RATE)}
+                          className={`text-left font-mono tabular-nums transition-colors cursor-pointer ${
+                            playbackRate === MIN_PLAYBACK_RATE
+                              ? 'text-[#c084fc] font-semibold'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          0.25x
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => changePlaybackRate(DEFAULT_PLAYBACK_RATE)}
+                          className={`text-center font-medium transition-colors cursor-pointer ${
+                            playbackRate === DEFAULT_PLAYBACK_RATE
+                              ? 'text-white font-semibold'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Normal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => changePlaybackRate(MAX_PLAYBACK_RATE)}
+                          className={`text-right font-mono tabular-nums transition-colors cursor-pointer ${
+                            playbackRate === MAX_PLAYBACK_RATE
+                              ? 'text-[#c084fc] font-semibold'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          2.25x
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Floating translucent bottom controls bar */}
             <div
               onPointerEnter={(e) => {
@@ -3554,15 +3700,11 @@ export function EpisodePlayer({
                       <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                     </button>
 
-                    {settingsMenuOpen && (
+                    {settingsMenuOpen && settingsSubmenu !== 'speed' && (
                       <div
                         role="menu"
                         aria-label="Configurações"
-                        className={`absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl shadow-2xl overflow-y-auto z-40 ${
-                          settingsSubmenu === 'speed'
-                            ? 'p-1 min-w-[98px] sm:min-w-[108px] max-h-[120px] sm:max-h-[188px] space-y-0 text-[11px] leading-tight'
-                            : 'p-1.5 min-w-[150px] sm:min-w-[170px] max-h-[220px] sm:max-h-[250px] space-y-0.5 text-xs'
-                        }`}
+                        className="absolute right-0 bottom-full mb-1.5 bg-[#11151E]/95 backdrop-blur-md border border-white/15 rounded-xl shadow-2xl overflow-y-auto z-40 p-1.5 min-w-[150px] sm:min-w-[170px] max-h-[220px] sm:max-h-[250px] space-y-0.5 text-xs"
                       >
                         {settingsSubmenu === 'main' && (
                           <div className="space-y-0.5">
@@ -3589,7 +3731,7 @@ export function EpisodePlayer({
                             >
                               <span className="font-medium">Velocidade</span>
                               <div className="flex items-center gap-1.5 text-slate-400 group-hover:text-white font-mono text-[11px]">
-                                <span>{playbackRate}x</span>
+                                <span>{formatPlaybackRate(playbackRate)}</span>
                                 <ChevronRight className="w-3.5 h-3.5" />
                               </div>
                             </button>
@@ -3625,41 +3767,6 @@ export function EpisodePlayer({
                                 >
                                   <span>{entry.label}</span>
                                   {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {settingsSubmenu === 'speed' && (
-                          <div className="space-y-px">
-                            <button
-                              type="button"
-                              onClick={() => setSettingsSubmenu('main')}
-                              className="w-full text-left px-1.5 py-0.5 rounded-md text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1 text-[10px] leading-none font-medium border-b border-white/10 mb-0.5 pb-1 sticky top-0 bg-[#11151E] z-10 whitespace-nowrap"
-                            >
-                              <ChevronLeft className="w-3 h-3 shrink-0" />
-                              <span>Velocidade</span>
-                            </button>
-                            {SPEED_OPTIONS.map((rate) => {
-                              const isSelected = playbackRate === rate;
-                              return (
-                                <button
-                                  key={rate}
-                                  type="button"
-                                  role="menuitem"
-                                  onClick={() => {
-                                    changePlaybackRate(rate);
-                                    setSettingsSubmenu('main');
-                                  }}
-                                  className={`w-full text-left px-2 py-0.5 rounded-md font-mono tabular-nums text-[11px] leading-[14px] transition-colors cursor-pointer flex items-center justify-between ${
-                                    isSelected
-                                      ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
-                                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                                  }`}
-                                >
-                                  <span>{rate}x</span>
-                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0" />}
                                 </button>
                               );
                             })}

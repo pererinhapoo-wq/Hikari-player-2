@@ -260,8 +260,8 @@ describe('Seleção de qualidade por episódio', () => {
     ];
     expect(shouldShowQualitySelector(twoQualities)).toBe(true);
     expect(getSelectableQualities(twoQualities).map((q) => q.quality)).toEqual([
-      '480p',
       '1080p',
+      '480p',
     ]);
 
     const threeQualities = [
@@ -271,9 +271,9 @@ describe('Seleção de qualidade por episódio', () => {
     ];
     expect(shouldShowQualitySelector(threeQualities)).toBe(true);
     expect(getSelectableQualities(threeQualities).map((q) => q.quality)).toEqual([
-      '480p',
-      '720p',
       '1080p',
+      '720p',
+      '480p',
     ]);
   });
 
@@ -547,18 +547,18 @@ describe('Seleção de qualidade por episódio', () => {
     expect(mixed.status).toBe('ok');
     if (mixed.status === 'ok') {
       const q = mixed.episode.qualities ?? [];
-      expect(q.map((item) => item.quality)).toEqual(['480p', '720p', '1080p']);
-      // remote_control não deve receber referer de outro host e deve permanecer direto
-      expect(q[0].source.provider).toBe('remote_control');
-      expect(q[0].source.kind).toBe('mp4');
+      expect(q.map((item) => item.quality)).toEqual(['1080p', '720p', '480p']);
+      // Latencywriter permanece direto HLS com fallback proxy disponível
+      expect(q[0].source.provider).toBe('latencywriter');
+      expect(q[0].source.kind).toBe('hls');
       expect(q[0].source.needsProxy).toBe(false);
       // AniStream permanece direto HLS
       expect(q[1].source.provider).toBe('anistream');
       expect(q[1].source.kind).toBe('hls');
       expect(q[1].source.needsProxy).toBe(false);
-      // Latencywriter permanece direto HLS com fallback proxy disponível
-      expect(q[2].source.provider).toBe('latencywriter');
-      expect(q[2].source.kind).toBe('hls');
+      // remote_control não deve receber referer de outro host e deve permanecer direto
+      expect(q[2].source.provider).toBe('remote_control');
+      expect(q[2].source.kind).toBe('mp4');
       expect(q[2].source.needsProxy).toBe(false);
     }
 
@@ -574,11 +574,15 @@ describe('Seleção de qualidade por episódio', () => {
     if (onlyQualities.status === 'ok') {
       expect(onlyQualities.episode.sources.length).toBe(1);
       expect(onlyQualities.episode.sources[0].playUrl).toBe(
-        'https://cdn.example.com/ep1-720.mp4'
+        'https://cdn.example.com/ep1-1080.mp4'
       );
       expect(onlyQualities.episode.qualities?.map((i) => i.quality)).toEqual([
-        '720p',
         '1080p',
+        '720p',
+      ]);
+      expect(onlyQualities.episode.qualities?.map((i) => i.source.playUrl)).toEqual([
+        'https://cdn.example.com/ep1-1080.mp4',
+        'https://cdn.example.com/ep1-720.mp4',
       ]);
     }
   });
