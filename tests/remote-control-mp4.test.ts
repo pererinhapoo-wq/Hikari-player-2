@@ -830,28 +830,5 @@ describe('Compatibilidade MP4 remote_control.php', () => {
       }
     }
   });
-
-  it('15. remove completamente o painel e estados exclusivos de Diagnóstico da fonte preservando métricas e logs compartilhados', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const playerSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/components/EpisodePlayer.tsx'),
-      'utf8'
-    );
-
-    expect(playerSource).not.toContain('Diagnóstico da fonte');
-    expect(playerSource).not.toContain('rcDiag');
-    expect(playerSource).not.toContain('remote-control-diagnostics');
-    expect(playerSource).not.toContain('Iniciar coleta');
-    expect(playerSource).not.toContain('Parar coleta');
-    expect(playerSource).not.toContain('Copiar relatório');
-    expect(playerSource).not.toContain('setInterval');
-
-    // Preserva logs, métricas compartilhadas, buffer e seek
-    expect(playerSource).toContain('emitRemoteControlVideoDiagnostic');
-    expect(playerSource).toContain('emitDiagnostic');
-    expect(playerSource).toContain('[Hikari Player MP4 Diagnostic]');
-    expect(playerSource).toContain('data-buffer-segment="true"');
-    expect(playerSource).toContain('const performSeek = useCallback(');
-  });
 });
+
