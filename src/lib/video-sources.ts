@@ -507,7 +507,7 @@ export function hasExpirableHlsTokens(rawUrl: string): boolean {
       if (lower === 'expire' || lower === 'expires' || lower === 'exp' || lower === 'hdnts' || lower === 'st' || lower === 'e') {
         hasExpire = true;
       }
-      if (lower === 'lsig' || lower === 'h' || lower === 'token' || lower === 'signature') {
+      if (lower === 'lsig' || lower === 'h' || lower === 'token' || lower === 'signature' || lower === 'sig') {
         hasLsig = true;
       }
     }

@@ -397,7 +397,10 @@ export function shouldInspectForHlsManifest(
   if (
     lowerCt.includes('text/') ||
     lowerPath.endsWith('.m3u8') ||
-    lowerPath.endsWith('.m3u')
+    lowerPath.endsWith('.m3u') ||
+    (targetUrl.searchParams.get('kind')?.toLowerCase() === 'playlist' &&
+      (targetUrl.searchParams.get('playlist')?.toLowerCase().endsWith('.m3u8') ||
+       targetUrl.searchParams.get('playlist')?.toLowerCase().endsWith('.m3u')))
   ) {
     return true;
   }
