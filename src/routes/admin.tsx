@@ -1953,6 +1953,8 @@ function AdminPage() {
           episodeId: editingId,
           videoUrl: form.video_url.trim() || null,
           sourceKind: form.source_kind,
+          sourceReferer: form.source_referer.trim() || null,
+          forceProxy: typeof form.force_proxy === 'boolean' ? form.force_proxy : null,
         },
       });
 

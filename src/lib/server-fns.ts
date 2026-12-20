@@ -1029,6 +1029,8 @@ export const adminResolveThumbnailSourceFn = createServerFn({ method: 'POST' })
       episodeId?: string | null;
       videoUrl?: string | null;
       sourceKind?: ExplicitSourceKind | '' | null;
+      sourceReferer?: string | null;
+      forceProxy?: boolean | null;
     }) => ({
       episodeId: typeof data?.episodeId === 'string' ? data.episodeId : null,
       videoUrl: typeof data?.videoUrl === 'string' ? data.videoUrl : null,
@@ -1038,6 +1040,8 @@ export const adminResolveThumbnailSourceFn = createServerFn({ method: 'POST' })
         data?.sourceKind === 'mp4'
           ? data.sourceKind
           : null,
+      sourceReferer: typeof data?.sourceReferer === 'string' ? data.sourceReferer : null,
+      forceProxy: typeof data?.forceProxy === 'boolean' ? data.forceProxy : null,
     })
   )
   .handler(
@@ -1046,7 +1050,18 @@ export const adminResolveThumbnailSourceFn = createServerFn({ method: 'POST' })
     }): Promise<{ ok: true; plan: ThumbnailSourcePlan } | { ok: false; error: string }> => {
       try {
         requireAdminSession();
-        const plan = await resolveThumbnailSourceForAdmin(data);
+        const plan = await resolveThumbnailSourceForAdmin(data, {
+          signProxyUrl: (targetUrl, opts) =>
+            resolveProxyPlayUrl(
+              targetUrl,
+              undefined,
+              undefined,
+              opts?.customReferer ?? null,
+              Boolean(opts?.expirable),
+              opts?.customOrigin ?? null,
+              opts?.customUserAgent ?? null
+            ),
+        });
         return { ok: true, plan };
       } catch (err) {
         if (err instanceof ServerAuthError) {

@@ -18,9 +18,14 @@ import {
 } from '@/lib/episode-reservation';
 import {
   buildSignedProxyPath,
+  createProxyExpirableSignature,
+  createProxyOriginSignature,
+  createProxyRefererSignature,
   createProxySignature,
+  createProxyUserAgentSignature,
   getStableProxyExpiry,
 } from '@/lib/proxy-signing';
+import { resolveUpstreamReferer } from '@/lib/stream-proxy';
 import {
   buildIncompatibleEmbedMessage,
   MAX_THUMBNAIL_UPLOAD_BYTES,
@@ -28,7 +33,14 @@ import {
   type ThumbnailSourceInput,
   type ThumbnailSourcePlan,
 } from '@/lib/thumbnail-utils';
-import { type ExplicitSourceKind, isVercelBlobUrl } from '@/lib/video-sources';
+import {
+  type ExplicitSourceKind,
+  hasExpirableHlsTokens,
+  isGoogleVideoUrl,
+  isLatencywriterUplinkUrl,
+  isR2StorageUrl,
+  isVercelBlobUrl,
+} from '@/lib/video-sources';
 
 export type SupportedThumbnailMime = 'image/jpeg' | 'image/webp' | 'image/png';
 
@@ -45,11 +57,29 @@ const THUMBNAIL_DEDUPE_TTL_MS = 60_000;
 const THUMBNAIL_DEDUPE_MAX_ENTRIES = 100;
 const MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 
-function resolveProxyUrlWithOptionalWorker(
+export interface ThumbnailProxySignOptions {
+  customReferer?: string | null;
+  customOrigin?: string | null;
+  customUserAgent?: string | null;
+  expirable?: boolean;
+}
+
+export function resolveProxyUrlWithOptionalWorker(
   targetUrl: string,
   workerBaseEnv = process.env.WORKER_BASE,
-  nowSeconds = Math.floor(Date.now() / 1000)
+  nowSeconds = Math.floor(Date.now() / 1000),
+  options?: ThumbnailProxySignOptions
 ): string {
+  const cleanRef = typeof options?.customReferer === 'string' ? options.customReferer.trim() : '';
+  const cleanOrig = typeof options?.customOrigin === 'string' ? options.customOrigin.trim() : '';
+  const cleanUa = typeof options?.customUserAgent === 'string' ? options.customUserAgent.trim() : '';
+  const effectiveExpirable =
+    Boolean(options?.expirable) ||
+    isR2StorageUrl(targetUrl) ||
+    isGoogleVideoUrl(targetUrl) ||
+    isLatencywriterUplinkUrl(targetUrl) ||
+    hasExpirableHlsTokens(targetUrl);
+
   const rawBase = workerBaseEnv?.trim();
   if (rawBase) {
     try {
@@ -66,13 +96,38 @@ function resolveProxyUrlWithOptionalWorker(
           exp: String(stableExp),
           sig,
         });
+        if (cleanRef) {
+          params.set('ref', cleanRef);
+          params.set('rsig', createProxyRefererSignature(targetUrl, stableExp, cleanRef));
+        }
+        if (cleanOrig) {
+          params.set('orig', cleanOrig);
+          params.set('osig', createProxyOriginSignature(targetUrl, stableExp, cleanOrig));
+        }
+        if (cleanUa) {
+          params.set('ua', cleanUa);
+          params.set('uasig', createProxyUserAgentSignature(targetUrl, stableExp, cleanUa));
+        }
+        if (effectiveExpirable) {
+          params.set('ex', '1');
+          params.set('xsig', createProxyExpirableSignature(targetUrl, stableExp));
+        }
         return `${normalizedBase}/api/proxy/stream?${params.toString()}`;
       }
     } catch {
       // Fallback para /api/proxy/stream local
     }
   }
-  return buildSignedProxyPath(targetUrl, undefined, nowSeconds);
+  return buildSignedProxyPath(
+    targetUrl,
+    undefined,
+    nowSeconds,
+    0,
+    cleanRef || undefined,
+    effectiveExpirable,
+    cleanOrig || undefined,
+    cleanUa || undefined
+  );
 }
 
 export function detectImageMagicMime(bytes: Uint8Array): SupportedThumbnailMime | null {
@@ -213,13 +268,15 @@ export interface ResolveThumbnailSourceInput {
   episodeId?: string | null;
   videoUrl?: string | null;
   sourceKind?: ExplicitSourceKind | '' | null;
+  sourceReferer?: string | null;
+  forceProxy?: boolean | null;
 }
 
 export interface ResolveThumbnailSourceDeps {
   getEpisodeById?: (id: string) => Promise<PlayerEpisode | null>;
   isDbConfigured?: () => boolean;
   resolveBunny?: typeof resolveBunnyStreamSource;
-  signProxyUrl?: (targetUrl: string) => string;
+  signProxyUrl?: (targetUrl: string, options?: ThumbnailProxySignOptions) => string;
 }
 
 function collectSourcesFromEpisode(ep: PlayerEpisode): ThumbnailSourceInput[] {
@@ -228,24 +285,82 @@ function collectSourcesFromEpisode(ep: PlayerEpisode): ThumbnailSourceInput[] {
     url: string | null | undefined;
     kind: ExplicitSourceKind | null | undefined;
     isMirror: boolean | null | undefined;
+    forceProxy: boolean | null | undefined;
+    sourceReferer: string | null | undefined;
   }> = [
-    { slot: 1, url: ep.video_url, kind: ep.source_kind, isMirror: ep.is_mirror },
-    { slot: 2, url: ep.video_url_2, kind: ep.source_kind_2, isMirror: ep.is_mirror_2 },
-    { slot: 3, url: ep.video_url_3, kind: ep.source_kind_3, isMirror: ep.is_mirror_3 },
-    { slot: 4, url: ep.video_url_4, kind: ep.source_kind_4, isMirror: ep.is_mirror_4 },
-    { slot: 5, url: ep.video_url_5, kind: ep.source_kind_5, isMirror: ep.is_mirror_5 },
+    {
+      slot: 1,
+      url: ep.video_url,
+      kind: ep.source_kind,
+      isMirror: ep.is_mirror,
+      forceProxy: ep.force_proxy,
+      sourceReferer: ep.source_referer,
+    },
+    {
+      slot: 2,
+      url: ep.video_url_2,
+      kind: ep.source_kind_2,
+      isMirror: ep.is_mirror_2,
+      forceProxy: ep.force_proxy_2,
+      sourceReferer: ep.source_referer_2,
+    },
+    {
+      slot: 3,
+      url: ep.video_url_3,
+      kind: ep.source_kind_3,
+      isMirror: ep.is_mirror_3,
+      forceProxy: ep.force_proxy_3,
+      sourceReferer: ep.source_referer_3,
+    },
+    {
+      slot: 4,
+      url: ep.video_url_4,
+      kind: ep.source_kind_4,
+      isMirror: ep.is_mirror_4,
+      forceProxy: ep.force_proxy_4,
+      sourceReferer: ep.source_referer_4,
+    },
+    {
+      slot: 5,
+      url: ep.video_url_5,
+      kind: ep.source_kind_5,
+      isMirror: ep.is_mirror_5,
+      forceProxy: ep.force_proxy_5,
+      sourceReferer: ep.source_referer_5,
+    },
   ];
 
   return slots
-    .filter((item): item is { slot: 1 | 2 | 3 | 4 | 5; url: string; kind: ExplicitSourceKind | null | undefined; isMirror: boolean | null | undefined } =>
-      Boolean(item.url && item.url.trim())
+    .filter(
+      (
+        item
+      ): item is {
+        slot: 1 | 2 | 3 | 4 | 5;
+        url: string;
+        kind: ExplicitSourceKind | null | undefined;
+        isMirror: boolean | null | undefined;
+        forceProxy: boolean | null | undefined;
+        sourceReferer: string | null | undefined;
+      } => Boolean(item.url && item.url.trim())
     )
     .map((item) => ({
       slot: item.slot,
       url: item.url.trim(),
       kind: item.kind ?? null,
       isMirror: Boolean(item.isMirror || isVercelBlobUrl(item.url)),
+      forceProxy: typeof item.forceProxy === 'boolean' ? item.forceProxy : null,
+      sourceReferer: typeof item.sourceReferer === 'string' && item.sourceReferer.trim()
+        ? item.sourceReferer.trim()
+        : null,
     }));
+}
+
+function getSafeHostname(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 export async function resolveThumbnailSourceForAdmin(
@@ -253,30 +368,49 @@ export async function resolveThumbnailSourceForAdmin(
   deps: ResolveThumbnailSourceDeps = {}
 ): Promise<ThumbnailSourcePlan> {
   const candidateSources: ThumbnailSourceInput[] = [];
-
-  const formVideoUrl = input.videoUrl?.trim();
-  if (formVideoUrl) {
-    candidateSources.push({
-      slot: 1,
-      url: formVideoUrl,
-      kind: input.sourceKind || null,
-      isMirror: isVercelBlobUrl(formVideoUrl),
-      isFormSource: true,
-    });
-  }
+  let loadedEpisode: PlayerEpisode | null = null;
 
   const episodeId = input.episodeId?.trim();
   const dbReady = deps.isDbConfigured ? deps.isDbConfigured() : isDatabaseConfigured();
   if (episodeId && dbReady) {
     const loadEp = deps.getEpisodeById ?? getEpisodeById;
     try {
-      const ep = await loadEp(episodeId);
-      if (ep) {
-        candidateSources.push(...collectSourcesFromEpisode(ep));
-      }
+      loadedEpisode = await loadEp(episodeId);
     } catch {
       // Continua usando a URL informada no formulário caso o lookup falhe
+      loadedEpisode = null;
     }
+  }
+
+  const formVideoUrl = input.videoUrl?.trim();
+  if (formVideoUrl) {
+    const formHost = getSafeHostname(formVideoUrl);
+    const matchingEpisodeSource =
+      loadedEpisode && formHost
+        ? collectSourcesFromEpisode(loadedEpisode).find(
+            (src) => getSafeHostname(src.url) === formHost
+          )
+        : undefined;
+    const explicitFormReferer =
+      typeof input.sourceReferer === 'string' && input.sourceReferer.trim()
+        ? input.sourceReferer.trim()
+        : null;
+    const explicitFormForceProxy =
+      typeof input.forceProxy === 'boolean' ? input.forceProxy : null;
+
+    candidateSources.push({
+      slot: 1,
+      url: formVideoUrl,
+      kind: input.sourceKind || null,
+      isMirror: isVercelBlobUrl(formVideoUrl),
+      isFormSource: true,
+      forceProxy: explicitFormForceProxy ?? matchingEpisodeSource?.forceProxy ?? null,
+      sourceReferer: explicitFormReferer ?? matchingEpisodeSource?.sourceReferer ?? null,
+    });
+  }
+
+  if (loadedEpisode) {
+    candidateSources.push(...collectSourcesFromEpisode(loadedEpisode));
   }
 
   const picked = pickBestThumbnailCandidate(candidateSources);
@@ -294,13 +428,46 @@ export async function resolveThumbnailSourceForAdmin(
     };
   }
 
-  const signProxy = deps.signProxyUrl ?? ((url: string) => resolveProxyUrlWithOptionalWorker(url));
+  const signProxy =
+    deps.signProxyUrl ??
+    ((url: string, opts?: ThumbnailProxySignOptions) =>
+      resolveProxyUrlWithOptionalWorker(url, undefined, undefined, opts));
+
+  let customRefererForProxy = picked.customReferer ?? null;
+  if (customRefererForProxy && !picked.rawUrl.includes('|')) {
+    try {
+      const defaultRef = resolveUpstreamReferer(new URL(picked.resolvedUrl));
+      if (customRefererForProxy === defaultRef) {
+        customRefererForProxy = null;
+      }
+    } catch {
+      // Ignora URL inválida ao comparar Referer padrão
+    }
+  }
+  const customOriginForProxy = picked.customOrigin ?? null;
+  const customUserAgentForProxy = picked.customUserAgent ?? null;
+  const hasCustomProxyHeaders = Boolean(
+    customRefererForProxy || customOriginForProxy || customUserAgentForProxy
+  );
+  const proxySignOptions = (targetUrl: string, forceExpirable = false): ThumbnailProxySignOptions => ({
+    customReferer: customRefererForProxy,
+    customOrigin: customOriginForProxy,
+    customUserAgent: customUserAgentForProxy,
+    expirable:
+      forceExpirable ||
+      Boolean(picked.isExpirable) ||
+      isR2StorageUrl(targetUrl) ||
+      isGoogleVideoUrl(targetUrl) ||
+      isLatencywriterUplinkUrl(targetUrl) ||
+      hasExpirableHlsTokens(targetUrl),
+  });
 
   if (picked.kind === 'bunny' && picked.requiresServerResolve) {
     const resolveBunny = deps.resolveBunny ?? resolveBunnyStreamSource;
     try {
       const bunnyRes = await resolveBunny(picked.rawUrl);
       if (bunnyRes.ok && bunnyRes.hlsUrl) {
+        const bunnyOpts = proxySignOptions(bunnyRes.hlsUrl, hasExpirableHlsTokens(bunnyRes.hlsUrl));
         return {
           ok: true,
           mode: 'hls',
@@ -308,8 +475,10 @@ export async function resolveThumbnailSourceForAdmin(
           sourceLabel: 'Bunny Stream · HLS',
           sourceUrl: bunnyRes.hlsUrl,
           directUrl: bunnyRes.hlsUrl,
-          proxyUrl: signProxy(bunnyRes.hlsUrl),
+          proxyUrl: signProxy(bunnyRes.hlsUrl, bunnyOpts),
           blobPreferred: false,
+          preferDirect: !hasCustomProxyHeaders,
+          isExpirable: bunnyOpts.expirable,
         };
       }
       return {
@@ -362,6 +531,17 @@ export async function resolveThumbnailSourceForAdmin(
 
   if (picked.kind === 'hls') {
     const isMux = picked.resolvedUrl.includes('mux.com');
+    const signOpts = proxySignOptions(picked.resolvedUrl);
+    const isDirectFirstProvider =
+      picked.provider === 'anistream' ||
+      picked.provider === 'bcdn' ||
+      picked.provider === 'latencywriter';
+    const preferDirect =
+      isMux ||
+      picked.isBlob ||
+      (isDirectFirstProvider && !hasCustomProxyHeaders) ||
+      picked.forceProxy === false;
+
     return {
       ok: true,
       mode: 'hls',
@@ -369,12 +549,19 @@ export async function resolveThumbnailSourceForAdmin(
       sourceLabel: picked.formatLabel,
       sourceUrl: picked.resolvedUrl,
       directUrl: picked.resolvedUrl,
-      proxyUrl: isMux ? null : signProxy(picked.resolvedUrl),
+      proxyUrl: isMux ? null : signProxy(picked.resolvedUrl, signOpts),
       blobPreferred: picked.isBlob,
+      preferDirect,
+      isExpirable: signOpts.expirable,
     };
   }
 
   // mp4 or webm
+  const directOpts = proxySignOptions(picked.resolvedUrl);
+  const preferDirect =
+    picked.isBlob ||
+    (picked.provider === 'remote_control' && !hasCustomProxyHeaders) ||
+    picked.forceProxy === false;
   return {
     ok: true,
     mode: 'direct',
@@ -382,8 +569,10 @@ export async function resolveThumbnailSourceForAdmin(
     sourceLabel: picked.formatLabel,
     sourceUrl: picked.resolvedUrl,
     directUrl: picked.resolvedUrl,
-    proxyUrl: signProxy(picked.resolvedUrl),
+    proxyUrl: signProxy(picked.resolvedUrl, directOpts),
     blobPreferred: picked.isBlob,
+    preferDirect,
+    isExpirable: directOpts.expirable,
   };
 }
 

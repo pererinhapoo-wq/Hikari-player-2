@@ -11,12 +11,42 @@ export const THUMBNAIL_DEFAULT_COUNT = 6;
 export const THUMBNAIL_MIN_COUNT = 5;
 export const MAX_THUMBNAIL_UPLOAD_BYTES = 512 * 1024; // 512 KB
 
+export type ThumbnailDiagnosticStage =
+  | 'source_resolution'
+  | 'manifest'
+  | 'segments'
+  | 'metadata'
+  | 'seek'
+  | 'decode'
+  | 'canvas'
+  | 'upload';
+
+export type ThumbnailDiagnosticCategory =
+  | 'cors'
+  | 'http'
+  | 'timeout'
+  | 'network'
+  | 'decode'
+  | 'canvas'
+  | 'incompatible'
+  | 'unknown';
+
+export interface ThumbnailDiagnosticInfo {
+  stage: ThumbnailDiagnosticStage;
+  viaProxy: boolean;
+  category: ThumbnailDiagnosticCategory;
+  httpCode?: number | null;
+  reason?: string;
+}
+
 export interface ThumbnailSourceInput {
   slot?: number;
   url: string;
   kind?: ExplicitSourceKind | string | null;
   isMirror?: boolean | null;
   isFormSource?: boolean | null;
+  forceProxy?: boolean | null;
+  sourceReferer?: string | null;
 }
 
 export interface ThumbnailSourcePlan {
@@ -28,6 +58,8 @@ export interface ThumbnailSourcePlan {
   directUrl: string | null;
   proxyUrl: string | null;
   blobPreferred: boolean;
+  preferDirect?: boolean;
+  isExpirable?: boolean;
   needsBunnyResolve?: boolean;
   reason?: string;
 }
@@ -132,10 +164,17 @@ export interface PickedThumbnailCandidate {
   rawUrl: string;
   resolvedUrl: string;
   kind: SourceKind;
+  provider?: string;
   formatLabel: string;
   isBlob: boolean;
   requiresServerResolve: boolean;
   embedMode: 'direct' | 'proxied' | 'other';
+  forceProxy?: boolean | null;
+  customReferer?: string | null;
+  customOrigin?: string | null;
+  customUserAgent?: string | null;
+  isExpirable?: boolean;
+  isFormSource?: boolean;
 }
 
 function isExplicitHlsPlaylistUrl(rawUrl: string): boolean {
@@ -195,6 +234,10 @@ export function pickBestThumbnailCandidate(
             ? 'WebM'
             : normalized.formatLabel;
 
+    const entryReferer = typeof entry.sourceReferer === 'string' && entry.sourceReferer.trim()
+      ? entry.sourceReferer.trim()
+      : null;
+
     candidates.push({
       score,
       order: index,
@@ -203,10 +246,17 @@ export function pickBestThumbnailCandidate(
         rawUrl: normalized.rawUrl,
         resolvedUrl: normalized.resolvedUrl,
         kind: effectiveKind,
+        provider: normalized.provider,
         formatLabel,
         isBlob,
         requiresServerResolve: normalized.requiresServerResolve,
         embedMode: classifyEmbedHost(normalized.resolvedUrl),
+        forceProxy: typeof entry.forceProxy === 'boolean' ? entry.forceProxy : null,
+        customReferer: normalized.customReferer ?? entryReferer,
+        customOrigin: normalized.customOrigin ?? null,
+        customUserAgent: normalized.customUserAgent ?? null,
+        isExpirable: Boolean(normalized.isExpirable),
+        isFormSource: Boolean(entry.isFormSource),
       },
     });
   });
@@ -260,6 +310,60 @@ export interface HlsThumbnailErrorInput {
   httpCode?: number;
 }
 
+export function isTransientThumbnailError(input: {
+  httpCode?: number | null;
+  category?: string;
+  details?: string;
+  type?: string;
+}): boolean {
+  const httpCode =
+    typeof input.httpCode === 'number' && Number.isFinite(input.httpCode) && input.httpCode > 0
+      ? Math.floor(input.httpCode)
+      : null;
+
+  if (httpCode === 401 || httpCode === 403 || httpCode === 404 || httpCode === 410 || httpCode === 451) {
+    return false;
+  }
+
+  if (httpCode === 429 || (httpCode !== null && httpCode >= 500)) {
+    return true;
+  }
+
+  const category = (input.category ?? '').toLowerCase();
+  if (category === 'cors' || category === 'incompatible') {
+    return false;
+  }
+  if (category === 'timeout' || category === 'network') {
+    return true;
+  }
+
+  const details = (input.details ?? '').toLowerCase();
+  if (
+    details.includes('manifestparsing') ||
+    details.includes('levelparsing') ||
+    details.includes('bufferaddcodec') ||
+    details.includes('incompatiblecodecs')
+  ) {
+    return false;
+  }
+  if (
+    details.includes('timeout') ||
+    details.includes('manifestload') ||
+    details.includes('levelload') ||
+    details.includes('fragload') ||
+    details.includes('audiotrackload')
+  ) {
+    return httpCode === null || httpCode === 429 || httpCode >= 500;
+  }
+
+  const type = (input.type ?? '').toLowerCase();
+  if (type === 'networkerror') {
+    return httpCode === null || httpCode === 429 || httpCode >= 500;
+  }
+
+  return false;
+}
+
 export function classifyHlsThumbnailError(input: HlsThumbnailErrorInput): string {
   const type = (input.type ?? '').toLowerCase();
   const details = (input.details ?? '').toLowerCase();
@@ -274,6 +378,9 @@ export function classifyHlsThumbnailError(input: HlsThumbnailErrorInput): string
     }
     if (httpCode === 404 || httpCode === 410) {
       return `Playlist M3U8 não encontrada no servidor externo (HTTP ${httpCode}).`;
+    }
+    if (httpCode === 429) {
+      return 'Servidor externo limitou temporariamente requisições da playlist M3U8 (HTTP 429).';
     }
     if (httpCode !== null && httpCode >= 500) {
       return `Erro no servidor externo ou proxy ao carregar a playlist M3U8 (HTTP ${httpCode}).`;
@@ -298,6 +405,9 @@ export function classifyHlsThumbnailError(input: HlsThumbnailErrorInput): string
     }
     if (httpCode === 404 || httpCode === 410) {
       return `Segmentos de vídeo da playlist M3U8 não encontrados (HTTP ${httpCode}).`;
+    }
+    if (httpCode === 429) {
+      return 'Servidor externo limitou temporariamente o carregamento dos segmentos de vídeo (HTTP 429).';
     }
     if (httpCode !== null && httpCode >= 500) {
       return `Falha ao carregar segmentos de vídeo da playlist M3U8 (HTTP ${httpCode}).`;
