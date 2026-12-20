@@ -6,6 +6,7 @@ import {
   BCDN_HLS_CONFIG,
   BCDN_HLS_LOAD_POLICIES,
   DEFAULT_HLS_LOAD_POLICIES,
+  DEFAULT_SEEK_STALL_DELAYS_MS,
   MYWALLPAPER_HLS_CONFIG,
   MYWALLPAPER_HLS_LOAD_POLICIES,
   MYWALLPAPER_MAX_RECOVERY_RETRIES,
@@ -20,6 +21,7 @@ import {
   isFragmentStaleForSeek,
   isMywallpaperHlsSource,
   sanitizeUrlForConsole,
+  shouldRestartHlsLoadOnSeek,
 } from '@/lib/hls-playback';
 import { buildSignedProxyPath } from '@/lib/proxy-signing';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
@@ -310,46 +312,77 @@ describe('Otimização HLS específica para mywallpaper-4k-image.net', () => {
     }
   });
 
-  it('5. recupera seek/buffer travado de forma limitada e cancela watchdog quando o playback retoma', () => {
+  it('5. recupera seek/buffer travado de forma limitada, sem stopLoad redundante, protegendo downloads ativos e cancelando no playback', () => {
     vi.useFakeTimers();
     try {
       const stopLoad = vi.fn();
       const startLoad = vi.fn();
       const onRecovery = vi.fn();
       let paused = false;
+      let activeTargetLoading = false;
+
+      expect(DEFAULT_SEEK_STALL_DELAYS_MS).toEqual([4500, 7500]);
 
       const watchdog = createSeekStallRecoveryController({
         hls: { stopLoad, startLoad },
         getCurrentTime: () => 240,
         isPaused: () => paused,
+        hasActiveTargetLoad: () => activeTargetLoading,
         onRecovery,
       });
 
       watchdog.arm('seek', 240);
       expect(watchdog.isArmed()).toBe(true);
+      const firstSeekId = watchdog.getSeekId();
 
-      // Primeira recuperação em 1500ms
+      // Não aborta em 1500ms (antes mesmo do TTFB do provedor)
       vi.advanceTimersByTime(1500);
-      expect(stopLoad).toHaveBeenCalledTimes(1);
+      expect(startLoad).not.toHaveBeenCalled();
+
+      // Eventos waiting repetidos não resetam timer nem abortam o seek
+      watchdog.arm('waiting', 240);
+      watchdog.arm('waiting', 240);
+      vi.advanceTimersByTime(2900);
+      expect(startLoad).not.toHaveBeenCalled();
+
+      // Primeira recuperação em 4500ms — sem stopLoad() redundante antes de startLoad()
+      vi.advanceTimersByTime(100);
+      expect(stopLoad).not.toHaveBeenCalled();
+      expect(startLoad).toHaveBeenCalledTimes(1);
       expect(startLoad).toHaveBeenCalledWith(240, true);
       expect(watchdog.getAttempts()).toBe(1);
+      expect(onRecovery).toHaveBeenLastCalledWith(
+        expect.objectContaining({ attempt: 1, seekId: firstSeekId, targetTime: 240 })
+      );
 
-      // Segunda recuperação em 3000ms
-      vi.advanceTimersByTime(3000);
+      // Segunda recuperação em 7500ms
+      vi.advanceTimersByTime(7500);
       expect(startLoad).toHaveBeenCalledTimes(2);
       expect(watchdog.getAttempts()).toBe(2);
 
       // Sem terceira tentativa (limite respeitado)
-      vi.advanceTimersByTime(10_000);
+      vi.advanceTimersByTime(15_000);
       expect(startLoad).toHaveBeenCalledTimes(2);
       expect(onRecovery).toHaveBeenCalledTimes(2);
 
-      // Novo seek reinicia watchdog e playing cancela antes de disparar
-      watchdog.arm('seek', 60);
+      // Novo seek invalida o anterior (seekId cresce) e adia se o segmento do destino está ativo
+      activeTargetLoading = true;
+      watchdog.arm('seek', 120);
+      expect(watchdog.getSeekId()).toBeGreaterThan(firstSeekId);
       expect(watchdog.getAttempts()).toBe(0);
+      vi.advanceTimersByTime(4500);
+      expect(startLoad).toHaveBeenCalledTimes(2); // adiado pois download ativo cobre 120s
+      expect(watchdog.getAttempts()).toBe(0);
+
+      // markProgress estende a janela sem abortar o download saudável
+      watchdog.markProgress(120);
+      vi.advanceTimersByTime(4000);
+      expect(startLoad).toHaveBeenCalledTimes(2);
+
+      // Playing / reset cancela antes de disparar
       watchdog.reset();
       expect(watchdog.isArmed()).toBe(false);
-      vi.advanceTimersByTime(5000);
+      vi.advanceTimersByTime(15_000);
       expect(startLoad).toHaveBeenCalledTimes(2);
 
       // Pausado não dispara recuperação
@@ -453,5 +486,208 @@ describe('Otimização HLS específica para mywallpaper-4k-image.net', () => {
     expect(playerSource).toContain("resolvedRuntime.mode === 'iframe'");
     expect(playerSource).toContain('sources.length > 1');
     expect(playerSource).toContain('{src.label}');
+    expect(playerSource).toContain('shouldRestartHlsLoadOnSeek');
+    expect(playerSource).toContain('isErrorStale');
+    expect(playerSource).toContain('hasActiveTargetLoad');
+  });
+
+  it('8. prioriza seeks 01:00->02:00, 01:00->04:00, reverso e seeks rápidos consecutivos sem reiniciar segmento válido', () => {
+    // Seek 01:00 -> 02:00 enquanto segmento de 01:00 ainda está carregando: DEVE reiniciar direto em 120s
+    expect(
+      shouldRestartHlsLoadOnSeek({
+        alreadyBuffered: false,
+        isRedundantRapidSeek: false,
+        currentLoadingFrag: { start: 58, end: 64, duration: 6 },
+        targetTime: 120,
+      })
+    ).toBe(true);
+
+    // Seek 01:00 -> 04:00 enquanto segmento de 02:00 carrega: DEVE reiniciar direto em 240s
+    expect(
+      shouldRestartHlsLoadOnSeek({
+        alreadyBuffered: false,
+        isRedundantRapidSeek: false,
+        currentLoadingFrag: { start: 118, end: 124, duration: 6 },
+        targetTime: 240,
+      })
+    ).toBe(true);
+
+    // Seek reverso 04:00 -> 01:00 enquanto segmento de 04:00 carrega: DEVE reiniciar direto em 60s
+    expect(
+      shouldRestartHlsLoadOnSeek({
+        alreadyBuffered: false,
+        isRedundantRapidSeek: false,
+        currentLoadingFrag: { start: 238, end: 244, duration: 6 },
+        targetTime: 60,
+      })
+    ).toBe(true);
+
+    // Seek para 02:01 enquanto o segmento que cobre 02:00..02:06 JÁ está carregando: NÃO aborta nem reinicia
+    expect(
+      shouldRestartHlsLoadOnSeek({
+        alreadyBuffered: false,
+        isRedundantRapidSeek: false,
+        currentLoadingFrag: { start: 120, end: 126, duration: 6 },
+        targetTime: 121,
+      })
+    ).toBe(false);
+
+    // Seek para posição já bufferizada: NÃO reinicia carga
+    expect(
+      shouldRestartHlsLoadOnSeek({
+        alreadyBuffered: true,
+        isRedundantRapidSeek: false,
+        currentLoadingFrag: { start: 58, end: 64, duration: 6 },
+        targetTime: 120,
+      })
+    ).toBe(false);
+
+    // Seeks rápidos consecutivos (01:00 -> 02:00 -> 03:00 -> 01:30): apenas o último alvo pode disparar recuperação
+    vi.useFakeTimers();
+    try {
+      const startLoad = vi.fn();
+      const watchdog = createSeekStallRecoveryController({
+        hls: { startLoad },
+        getCurrentTime: () => 90,
+        delaysMs: [4500, 7500],
+      });
+
+      watchdog.arm('seek', 120);
+      vi.advanceTimersByTime(1000);
+      watchdog.arm('seek', 180);
+      vi.advanceTimersByTime(1000);
+      watchdog.arm('seek', 90);
+      vi.advanceTimersByTime(4499);
+      expect(startLoad).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(startLoad).toHaveBeenCalledTimes(1);
+      expect(startLoad).toHaveBeenCalledWith(90, true);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('9. ignora erros obsoletos de segmento anterior (01:00) e recupera HTTP 429/5xx no novo alvo (02:00) sem reiniciar player', () => {
+    vi.useFakeTimers();
+    try {
+      const startLoad = vi.fn();
+      const onFailover = vi.fn();
+      const onFallbackDirect = vi.fn();
+      const targetTime = 120;
+
+      const recovery = createHlsRecoveryController({
+        source: { provider: 'mywallpaper', kind: 'hls', playUrl: AO_ASHI_URL },
+        strategy: 'proxy',
+        alreadyAttemptedDirect: false,
+        maxNetworkRetries: MYWALLPAPER_MAX_RECOVERY_RETRIES,
+        getRetryStartPosition: () => targetTime,
+        isErrorStale: (input) => {
+          const frag = (input as { frag?: { start?: number; end?: number } }).frag;
+          return Boolean(frag && isFragmentStaleForSeek(frag, targetTime));
+        },
+        hls: { startLoad, recoverMediaError: vi.fn() },
+        onFallbackDirect,
+        onFailover,
+      });
+
+      // Erro atrasado do segmento de 01:00 após seek para 02:00 deve ser totalmente ignorado
+      expect(
+        recovery.handleFatalError({
+          type: 'networkError',
+          details: 'fragLoadTimeOut',
+          frag: { start: 58, end: 64 },
+        } as Parameters<typeof recovery.handleFatalError>[0])
+      ).toBeNull();
+      expect(recovery.getState().networkRetriesUsed).toBe(0);
+      expect(startLoad).not.toHaveBeenCalled();
+
+      // Erro 429 no segmento de 02:00 -> retry direcionado para 120s
+      expect(
+        recovery.handleFatalError({
+          type: 'networkError',
+          details: 'fragLoadError',
+          httpCode: 429,
+          frag: { start: 118, end: 124 },
+        } as Parameters<typeof recovery.handleFatalError>[0])?.action
+      ).toBe('retry_load');
+      vi.advanceTimersByTime(600);
+      expect(startLoad).toHaveBeenCalledTimes(1);
+      expect(startLoad).toHaveBeenCalledWith(120, true);
+      expect(onFailover).not.toHaveBeenCalled();
+      expect(onFallbackDirect).not.toHaveBeenCalled();
+
+      // Erro 502 no segmento de 02:00 -> segundo retry limitado para 120s
+      expect(
+        recovery.handleFatalError({
+          type: 'networkError',
+          details: 'fragLoadError',
+          httpCode: 502,
+          frag: { start: 118, end: 124 },
+        } as Parameters<typeof recovery.handleFatalError>[0])?.action
+      ).toBe('retry_load');
+      vi.advanceTimersByTime(1200);
+      expect(startLoad).toHaveBeenCalledTimes(2);
+      expect(startLoad).toHaveBeenCalledWith(120, true);
+
+      // Terceiro erro consecutivo -> failover (não entra em loop infinito)
+      expect(
+        recovery.handleFatalError({
+          type: 'networkError',
+          details: 'fragLoadError',
+          httpCode: 503,
+          frag: { start: 118, end: 124 },
+        } as Parameters<typeof recovery.handleFatalError>[0])?.action
+      ).toBe('failover');
+      expect(onFailover).toHaveBeenCalledTimes(1);
+      recovery.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('10. passthroughStream do proxy cancela reader upstream imediatamente quando o cliente aborta no seek', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const segUrl =
+      'https://cdn-s01.mywallpaper-4k-image.net/stream/sv/a/ao-ashi-season-2/01.mp4/seg-10-chunk.bin';
+    const segPath = buildSignedProxyPath(segUrl, undefined, now, 1);
+    const ac = new AbortController();
+    let readerCanceled = false;
+
+    const res = await handleProxyStreamRequest(
+      new Request(`http://localhost${segPath}`, { signal: ac.signal }),
+      {
+        fetchWithRedirects: async (url) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              // Chunk binário com byte 0x47 (MPEG-TS) disfarçado como text/plain para acionar passthroughStream
+              controller.enqueue(new Uint8Array([0x47, 0x40, 0x00, 0x10, 0x00, 0x01, 0x02, 0x03]));
+            },
+            pull() {
+              // Permanece aberto simulando segmento lento
+              return new Promise(() => {});
+            },
+            cancel() {
+              readerCanceled = true;
+            },
+          });
+          return {
+            finalUrl: url,
+            response: new Response(stream, {
+              status: 200,
+              headers: { 'content-type': 'text/plain' },
+            }),
+          };
+        },
+      }
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).not.toBeNull();
+    ac.abort();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(readerCanceled).toBe(true);
   });
 });

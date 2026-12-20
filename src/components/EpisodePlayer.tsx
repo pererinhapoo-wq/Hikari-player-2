@@ -43,6 +43,7 @@ import {
   loadHlsModule,
   preloadHlsModule,
   resolveLatencywriterDirectRequestUrl,
+  shouldRestartHlsLoadOnSeek,
   buildHlsMasterPlaylistContent,
   type PlaybackStrategy,
 } from '@/lib/hls-playback';
@@ -192,7 +193,21 @@ export function EpisodePlayer({
   const isBufferingRef = useRef(false);
   const seekStartTimeRef = useRef<number | null>(null);
   const seekFragLoadTimeRef = useRef<number | null>(null);
+  const seekGenerationRef = useRef(0);
+  const activeLoadingFragRef = useRef<{
+    start?: number;
+    end?: number;
+    duration?: number;
+    sn?: number | string;
+    seekId: number;
+    startedAtMs: number;
+  } | null>(null);
+  const lastCompletedSeekRef = useRef<{
+    targetTime: number;
+    completedAtMs: number;
+  } | null>(null);
   const activeSeekTargetRef = useRef<{
+    seekId: number;
     targetTime: number;
     startedAtMs: number;
     firstFragLogged: boolean;
@@ -363,6 +378,8 @@ export function EpisodePlayer({
     bcdnPostSeekMonitorRef.current = null;
     bcdnFragLoadedCountRef.current = 0;
     activeSeekTargetRef.current = null;
+    activeLoadingFragRef.current = null;
+    lastCompletedSeekRef.current = null;
     lastIssuedSeekRef.current = null;
     if (hlsInstanceRef.current) {
       try {
@@ -1374,10 +1391,38 @@ export function EpisodePlayer({
                   ? MYWALLPAPER_MAX_RECOVERY_RETRIES
                   : MAX_HLS_NETWORK_RETRIES,
             getRetryStartPosition: () => {
+              const activeSeek = activeSeekTargetRef.current;
+              if (
+                activeSeek &&
+                Number.isFinite(activeSeek.targetTime) &&
+                activeSeek.targetTime >= 0
+              ) {
+                return activeSeek.targetTime;
+              }
               const current = videoRef.current?.currentTime;
               return typeof current === 'number' && Number.isFinite(current) && current >= 0
                 ? current
                 : null;
+            },
+            isErrorStale: (input) => {
+              if (!isMywallpaperSource) return false;
+              const frag = (
+                input as { frag?: { start?: number; end?: number; duration?: number } }
+              ).frag;
+              if (!frag) return false;
+              const activeSeek = activeSeekTargetRef.current;
+              if (activeSeek && isFragmentStaleForSeek(frag, activeSeek.targetTime)) {
+                return true;
+              }
+              const lastCompleted = lastCompletedSeekRef.current;
+              if (
+                lastCompleted &&
+                performance.now() - lastCompleted.completedAtMs < 5000 &&
+                isFragmentStaleForSeek(frag, lastCompleted.targetTime)
+              ) {
+                return true;
+              }
+              return false;
             },
             hls,
             onRetryScheduled: ({ attempt, maxRetries, delayMs, diagnostic }) => {
@@ -1478,12 +1523,19 @@ export function EpisodePlayer({
           seekStallRecoveryRef.current = isMywallpaperSource
             ? createSeekStallRecoveryController({
                 hls,
-                getCurrentTime: () => videoRef.current?.currentTime ?? 0,
+                getCurrentTime: () =>
+                  activeSeekTargetRef.current?.targetTime ?? videoRef.current?.currentTime ?? 0,
                 isPaused: () => Boolean(videoRef.current?.paused),
-                onRecovery: ({ attempt, maxAttempts, targetTime, reason }) => {
+                hasActiveTargetLoad: (targetTime) => {
+                  const loading = activeLoadingFragRef.current;
+                  if (!loading) return false;
+                  if (!doesFragmentCoverTime(loading, targetTime, 1.5)) return false;
+                  return performance.now() - loading.startedAtMs < 18000;
+                },
+                onRecovery: ({ attempt, maxAttempts, targetTime, reason, seekId }) => {
                   pendingHlsRecoveryRef.current = 'network';
                   console.warn(
-                    `[Hikari Player Telemetry][MyWallpaper] Recuperação de stall pós-seek (${attempt}/${maxAttempts}, motivo=${reason}, tempo=${targetTime.toFixed(2)}s).`
+                    `[Hikari Player Telemetry][MyWallpaper] Recuperação de stall pós-seek (${attempt}/${maxAttempts}, seekId=${seekId}, motivo=${reason}, tempo=${targetTime.toFixed(2)}s).`
                   );
                 },
               })
@@ -1547,10 +1599,16 @@ export function EpisodePlayer({
             });
           }
 
-          hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          hls.on(Hls.Events.FRAG_BUFFERED, (_event, data) => {
             if (cancelled) return;
             if (bcdnStartupTracker) {
               bcdnStartupTracker.markFirstFragBuffered(performance.now());
+            }
+            if (isMywallpaperSource) {
+              const activeSeek = activeSeekTargetRef.current;
+              if (activeSeek && data?.frag && doesFragmentCoverTime(data.frag, activeSeek.targetTime)) {
+                seekStallRecoveryRef.current?.markProgress(activeSeek.targetTime);
+              }
             }
             if (isFastStartupSource) {
               setIsLoadingSource(false);
@@ -1602,6 +1660,19 @@ export function EpisodePlayer({
               }
             }
             const activeSeek = activeSeekTargetRef.current;
+            if (isMywallpaperSource && data.frag) {
+              activeLoadingFragRef.current = {
+                start: data.frag.start,
+                end: data.frag.end,
+                duration: data.frag.duration,
+                sn: data.frag.sn,
+                seekId: seekGenerationRef.current,
+                startedAtMs: nowMs,
+              };
+              if (activeSeek && doesFragmentCoverTime(data.frag, activeSeek.targetTime)) {
+                seekStallRecoveryRef.current?.markProgress(activeSeek.targetTime);
+              }
+            }
             if (
               activeSeek &&
               !activeSeek.firstFragLogged &&
@@ -1689,6 +1760,12 @@ export function EpisodePlayer({
                 });
               }
             }
+            if (isMywallpaperSource && data.frag) {
+              const currentLoading = activeLoadingFragRef.current;
+              if (currentLoading && currentLoading.sn === data.frag.sn) {
+                activeLoadingFragRef.current = null;
+              }
+            }
             const activeSeek = activeSeekTargetRef.current;
             if (
               activeSeek &&
@@ -1698,6 +1775,13 @@ export function EpisodePlayer({
               console.info(
                 `[Hikari Player Telemetry] Tempo total até carregar fragmento pós-seek: ${elapsedMs.toFixed(1)}ms`
               );
+              if (isMywallpaperSource) {
+                lastCompletedSeekRef.current = {
+                  targetTime: activeSeek.targetTime,
+                  completedAtMs: nowMs,
+                };
+                seekStallRecoveryRef.current?.markProgress(activeSeek.targetTime);
+              }
               activeSeekTargetRef.current = null;
               seekFragLoadTimeRef.current = null;
             }
@@ -1705,11 +1789,21 @@ export function EpisodePlayer({
 
           hls.on(Hls.Events.BUFFER_APPENDED, () => {
             if (cancelled) return;
+            if (isMywallpaperSource && activeSeekTargetRef.current) {
+              seekStallRecoveryRef.current?.markProgress(activeSeekTargetRef.current.targetTime);
+            }
             syncBufferedSegmentsRef.current(el);
           });
 
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (cancelled) return;
+
+            if (isMywallpaperSource && data.frag) {
+              const currentLoading = activeLoadingFragRef.current;
+              if (currentLoading && currentLoading.sn === data.frag.sn) {
+                activeLoadingFragRef.current = null;
+              }
+            }
 
             if (
               data.frag &&
@@ -1718,12 +1812,25 @@ export function EpisodePlayer({
             ) {
               return;
             }
+            if (
+              isMywallpaperSource &&
+              data.frag &&
+              !activeSeekTargetRef.current &&
+              lastCompletedSeekRef.current &&
+              performance.now() - lastCompletedSeekRef.current.completedAtMs < 5000 &&
+              isFragmentStaleForSeek(data.frag, lastCompletedSeekRef.current.targetTime)
+            ) {
+              return;
+            }
 
             const safeResponseHeaders: Record<string, string | null> = {};
             const netDetails = data.networkDetails as
-              | { getResponseHeader?: (name: string) => string | null }
+              | {
+                  getResponseHeader?: (name: string) => string | null;
+                  headers?: { get?: (name: string) => string | null };
+                }
               | undefined;
-            if (netDetails && typeof netDetails.getResponseHeader === 'function') {
+            if (netDetails) {
               for (const headerName of [
                 'cf-ray',
                 'cf-mitigated',
@@ -1733,7 +1840,13 @@ export function EpisodePlayer({
                 'x-hikari-provider',
               ]) {
                 try {
-                  safeResponseHeaders[headerName] = netDetails.getResponseHeader(headerName);
+                  if (typeof netDetails.getResponseHeader === 'function') {
+                    safeResponseHeaders[headerName] = netDetails.getResponseHeader(headerName);
+                  } else if (typeof netDetails.headers?.get === 'function') {
+                    safeResponseHeaders[headerName] = netDetails.headers.get(headerName);
+                  } else {
+                    safeResponseHeaders[headerName] = null;
+                  }
                 } catch {
                   safeResponseHeaders[headerName] = null;
                 }
@@ -1747,6 +1860,7 @@ export function EpisodePlayer({
               responseText: typeof data.response?.text === 'string' ? data.response.text : null,
               responseHeaders: safeResponseHeaders,
               provider: activeSourceRef.current?.provider ?? null,
+              ...(data.frag ? { frag: data.frag } : {}),
             };
             const diagnostic = classifyHlsError(errorInput);
 
@@ -1953,14 +2067,30 @@ export function EpisodePlayer({
       const clamped = Math.max(0, Math.min(validDuration, targetTime));
       const nowPerf = performance.now();
 
+      const isMywallpaperProvider = activeSourceRef.current?.provider === 'mywallpaper';
+      const seekId = ++seekGenerationRef.current;
+
       // Cancela qualquer retry agendado da posição anterior para não interferir no novo seek
       hlsRecoveryControllerRef.current?.cancelPendingRetry();
-      seekStallRecoveryRef.current?.arm('seek', clamped);
+      const alreadyBuffered = isTimeInBufferedRanges(
+        video.buffered,
+        clamped,
+        Number.isFinite(video.duration) ? video.duration : undefined
+      );
+      if (isMywallpaperProvider) {
+        if (alreadyBuffered) {
+          seekStallRecoveryRef.current?.reset();
+        } else {
+          seekStallRecoveryRef.current?.arm('seek', clamped);
+        }
+      } else {
+        seekStallRecoveryRef.current?.arm('seek', clamped);
+      }
       if (
         activeSourceRef.current?.provider === 'bcdn' ||
-        activeSourceRef.current?.provider === 'mywallpaper'
+        isMywallpaperProvider
       ) {
-        const tag = activeSourceRef.current.provider === 'bcdn' ? 'B-CDN' : 'MyWallpaper';
+        const tag = isMywallpaperProvider ? 'MyWallpaper' : 'B-CDN';
         const bufferBeforeSeek = getForwardBufferSeconds(video.buffered, video.currentTime);
         bcdnPostSeekMonitorRef.current = {
           targetTime: clamped,
@@ -1969,8 +2099,10 @@ export function EpisodePlayer({
           logged15s: false,
         };
         console.info(`[Hikari Player Telemetry][${tag}] Seek iniciado`, {
+          seekId,
           fromTime: Number(video.currentTime.toFixed(2)),
           targetTime: Number(clamped.toFixed(2)),
+          alreadyBuffered,
           forwardBufferBeforeSec: Number(bufferBeforeSeek.toFixed(2)),
         });
       } else if (activeSourceRef.current?.provider === 'remote_control') {
@@ -2008,16 +2140,14 @@ export function EpisodePlayer({
       seekStartTimeRef.current = nowPerf;
       seekFragLoadTimeRef.current = null;
       activeSeekTargetRef.current = {
+        seekId,
         targetTime: clamped,
         startedAtMs: nowPerf,
         firstFragLogged: false,
       };
-
-      const alreadyBuffered = isTimeInBufferedRanges(
-        video.buffered,
-        clamped,
-        Number.isFinite(video.duration) ? video.duration : undefined
-      );
+      if (isMywallpaperProvider) {
+        lastCompletedSeekRef.current = null;
+      }
 
       const hls = hlsInstanceRef.current;
       const lastSeek = lastIssuedSeekRef.current;
@@ -2026,6 +2156,39 @@ export function EpisodePlayer({
         lastSeek !== null &&
         Math.abs(lastSeek.targetTime - clamped) < 0.25 &&
         nowPerf - lastSeek.issuedAtMs < 80;
+
+      if (isMywallpaperProvider) {
+        const currentLoading = activeLoadingFragRef.current;
+        const shouldRestart =
+          Boolean(hls && typeof hls.startLoad === 'function') &&
+          shouldRestartHlsLoadOnSeek({
+            alreadyBuffered,
+            isRedundantRapidSeek,
+            currentLoadingFrag: currentLoading,
+            targetTime: clamped,
+          });
+        if (shouldRestart) {
+          activeLoadingFragRef.current = null;
+        }
+        // Atualiza currentTime primeiro para que onMediaSeeking nativo do HLS.js veja imediatamente o novo destino.
+        video.currentTime = clamped;
+        setCurrentTime(clamped);
+        syncBufferedSegments(video);
+        reportActivity();
+        // Chama startLoad() apenas uma vez (sem stopLoad() duplo antes), pois StreamController.startLoad()
+        // já aborta o fragmento anterior de forma atômica sem reiniciar o manifesto inteiro.
+        if (shouldRestart && hls && typeof hls.startLoad === 'function') {
+          lastIssuedSeekRef.current = { targetTime: clamped, issuedAtMs: nowPerf };
+          try {
+            hls.startLoad(clamped, true);
+          } catch {
+            try {
+              hls.startLoad(clamped);
+            } catch {}
+          }
+        }
+        return;
+      }
 
       if (!alreadyBuffered && hls && !isRedundantRapidSeek) {
         if (typeof hls.stopLoad === 'function') {
@@ -3248,6 +3411,7 @@ export function EpisodePlayer({
               onPause={(e) => {
                 setIsPlaying(false);
                 setControlsVisible(true);
+                seekStallRecoveryRef.current?.reset();
                 if (
                   resolvedRuntime.mode === 'video' &&
                   runtimeSource?.provider === 'remote_control'
@@ -3258,6 +3422,7 @@ export function EpisodePlayer({
               onEnded={(e) => {
                 setIsPlaying(false);
                 setControlsVisible(true);
+                seekStallRecoveryRef.current?.reset();
                 if (
                   resolvedRuntime.mode === 'video' &&
                   runtimeSource?.provider === 'remote_control'
@@ -3367,12 +3532,60 @@ export function EpisodePlayer({
                 syncBufferedSegments(v);
               }}
               onSeeking={(e) => {
-                syncBufferedSegments(e.currentTarget);
+                const v = e.currentTarget;
+                syncBufferedSegments(v);
+                if (activeSourceRef.current?.provider === 'mywallpaper') {
+                  const activeSeek = activeSeekTargetRef.current;
+                  const target = Number.isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
+                  const matchesActiveSeek =
+                    activeSeek !== null && Math.abs(activeSeek.targetTime - target) < 0.75;
+                  if (!matchesActiveSeek) {
+                    const seekId = ++seekGenerationRef.current;
+                    hlsRecoveryControllerRef.current?.cancelPendingRetry();
+                    const bufferedHere = isTimeInBufferedRanges(
+                      v.buffered,
+                      target,
+                      Number.isFinite(v.duration) ? v.duration : undefined
+                    );
+                    activeSeekTargetRef.current = {
+                      seekId,
+                      targetTime: target,
+                      startedAtMs: performance.now(),
+                      firstFragLogged: false,
+                    };
+                    lastCompletedSeekRef.current = null;
+                    segmentTelemetryRef.current?.onSeek();
+                    if (bufferedHere) {
+                      seekStallRecoveryRef.current?.reset();
+                    } else if (!v.paused) {
+                      seekStallRecoveryRef.current?.arm('seek', target);
+                      const hls = hlsInstanceRef.current;
+                      if (
+                        hls &&
+                        typeof hls.startLoad === 'function' &&
+                        shouldRestartHlsLoadOnSeek({
+                          alreadyBuffered: false,
+                          isRedundantRapidSeek: false,
+                          currentLoadingFrag: activeLoadingFragRef.current,
+                          targetTime: target,
+                        })
+                      ) {
+                        activeLoadingFragRef.current = null;
+                        try {
+                          hls.startLoad(target, true);
+                        } catch {
+                          try {
+                            hls.startLoad(target);
+                          } catch {}
+                        }
+                      }
+                    }
+                  }
+                }
                 if (
                   resolvedRuntime.mode === 'video' &&
                   runtimeSource?.provider === 'remote_control'
                 ) {
-                  const v = e.currentTarget;
                   rcDiagCollectorRef.current.recordEvent('seeking', v);
                   const nowPerf = performance.now();
                   if (
@@ -3405,6 +3618,14 @@ export function EpisodePlayer({
                 const v = e.currentTarget;
                 setCurrentTime(v.currentTime);
                 syncBufferedSegments(v);
+                if (
+                  activeSourceRef.current?.provider === 'mywallpaper' &&
+                  !v.paused &&
+                  v.readyState >= 3 &&
+                  getForwardBufferSeconds(v.buffered, v.currentTime) > 0.5
+                ) {
+                  seekStallRecoveryRef.current?.reset();
+                }
                 if (
                   resolvedRuntime.mode === 'video' &&
                   runtimeSource?.provider === 'remote_control'

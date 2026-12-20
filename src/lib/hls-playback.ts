@@ -1807,6 +1807,34 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
   };
 }
 
+export interface SeekRestartDecisionInput {
+  alreadyBuffered: boolean;
+  isRedundantRapidSeek: boolean;
+  currentLoadingFrag: FragmentTimeRange | null | undefined;
+  targetTime: number;
+  toleranceSeconds?: number;
+}
+
+/**
+ * Decide se performSeek precisa invocar hls.startLoad(targetTime, true).
+ * - Se o destino já está no buffer, não reinicia carga.
+ * - Se é um seek rápido redundante no mesmo ponto, não aborta a carga recém-iniciada.
+ * - Se já existe um fragmento em carregamento cobrindo targetTime, evita abortá-lo e reiniciar do byte 0.
+ * - Caso contrário (carga obsoleta de outra posição, busca para trás ou estado parado), reinicia direto no destino.
+ */
+export function shouldRestartHlsLoadOnSeek(input: SeekRestartDecisionInput): boolean {
+  if (input.alreadyBuffered || input.isRedundantRapidSeek) {
+    return false;
+  }
+  if (
+    input.currentLoadingFrag &&
+    doesFragmentCoverTime(input.currentLoadingFrag, input.targetTime, input.toleranceSeconds ?? 1.5)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export interface SeekStallRecoveryOptions {
   hls: {
     startLoad: (startPosition?: number, skipSeek?: boolean) => void;
@@ -1814,13 +1842,22 @@ export interface SeekStallRecoveryOptions {
   };
   getCurrentTime: () => number;
   isPaused?: () => boolean;
+  hasActiveTargetLoad?: (targetTime: number) => boolean;
   maxAttempts?: number;
   delaysMs?: readonly number[];
-  onRecovery?: (info: { attempt: number; maxAttempts: number; targetTime: number; reason: string }) => void;
+  maxDeferredByActiveLoad?: number;
+  onRecovery?: (info: {
+    attempt: number;
+    maxAttempts: number;
+    targetTime: number;
+    reason: string;
+    seekId: number;
+  }) => void;
   timers?: HlsTimerApi;
 }
 
-export const DEFAULT_SEEK_STALL_DELAYS_MS = [1500, 3000] as const;
+// Janelas realistas para evitar abortar um segmento válido antes mesmo do TTFB (5.5s) do provedor MyWallpaper.
+export const DEFAULT_SEEK_STALL_DELAYS_MS = [4500, 7500] as const;
 
 export function createSeekStallRecoveryController(options: SeekStallRecoveryOptions) {
   const timers: HlsTimerApi = options.timers ?? {
@@ -1829,47 +1866,67 @@ export function createSeekStallRecoveryController(options: SeekStallRecoveryOpti
   };
   const delays = options.delaysMs ?? DEFAULT_SEEK_STALL_DELAYS_MS;
   const maxAttempts = options.maxAttempts ?? delays.length;
+  const maxDeferred = options.maxDeferredByActiveLoad ?? 2;
 
   let disposed = false;
   let attempts = 0;
+  let deferredCount = 0;
+  let seekId = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastReason = 'stall';
   let armedTargetTime: number | null = null;
+  let lastProgressAtMs = 0;
+  let timerArmedForSeekId: number | null = null;
 
   const clearTimer = () => {
     if (timer !== null) {
       timers.clearTimeout(timer);
       timer = null;
     }
+    timerArmedForSeekId = null;
   };
 
-  const scheduleNext = (reason: string, targetTime?: number) => {
-    if (disposed || options.isPaused?.() || attempts >= maxAttempts) return;
+  const scheduleNext = (reason: string, targetTime?: number, expectedSeekId = seekId) => {
+    if (disposed || expectedSeekId !== seekId || options.isPaused?.() || attempts >= maxAttempts) {
+      return;
+    }
     if (typeof targetTime === 'number' && Number.isFinite(targetTime) && targetTime >= 0) {
       armedTargetTime = targetTime;
     }
     lastReason = reason;
     clearTimer();
-    const delayMs = delays[Math.min(attempts, delays.length - 1)] ?? 1500;
+    const delayMs = delays[Math.min(attempts, delays.length - 1)] ?? DEFAULT_SEEK_STALL_DELAYS_MS[0];
+    timerArmedForSeekId = expectedSeekId;
     timer = timers.setTimeout(() => {
       timer = null;
-      if (disposed || options.isPaused?.() || attempts >= maxAttempts) return;
-      attempts += 1;
+      timerArmedForSeekId = null;
+      if (disposed || expectedSeekId !== seekId || options.isPaused?.() || attempts >= maxAttempts) {
+        return;
+      }
       const resumePos =
         armedTargetTime !== null && Number.isFinite(armedTargetTime) && armedTargetTime >= 0
           ? armedTargetTime
           : options.getCurrentTime();
+
+      // Se o segmento do destino ainda está carregando ativamente e não excedemos o adiamento,
+      // não abortamos a requisição saudável para evitar loop de download do byte 0.
+      if (options.hasActiveTargetLoad?.(resumePos) && deferredCount < maxDeferred) {
+        deferredCount += 1;
+        scheduleNext(lastReason, resumePos, expectedSeekId);
+        return;
+      }
+
+      deferredCount = 0;
+      attempts += 1;
       options.onRecovery?.({
         attempt: attempts,
         maxAttempts,
         targetTime: resumePos,
         reason: lastReason,
+        seekId: expectedSeekId,
       });
-      try {
-        options.hls.stopLoad?.();
-      } catch {
-        // Ignora erro ao abortar requisição antiga
-      }
+      // Não chamamos hls.stopLoad() separadamente porque StreamController.startLoad()
+      // já interrompe a carga anterior de forma atômica antes de buscar resumePos.
       try {
         options.hls.startLoad(resumePos, true);
       } catch {
@@ -1879,8 +1936,8 @@ export function createSeekStallRecoveryController(options: SeekStallRecoveryOpti
           // Ignora erro caso instância HLS tenha sido encerrada
         }
       }
-      if (attempts < maxAttempts) {
-        scheduleNext(lastReason, resumePos);
+      if (attempts < maxAttempts && expectedSeekId === seekId) {
+        scheduleNext(lastReason, resumePos, expectedSeekId);
       }
     }, delayMs);
   };
@@ -1888,27 +1945,59 @@ export function createSeekStallRecoveryController(options: SeekStallRecoveryOpti
   const reset = () => {
     clearTimer();
     attempts = 0;
+    deferredCount = 0;
     armedTargetTime = null;
   };
 
   const arm = (reason: string, targetTime?: number) => {
     if (disposed) return;
     if (reason === 'seek') {
+      // Novo seek invalida imediatamente qualquer tentativa/timer anterior.
+      seekId += 1;
       reset();
+      lastProgressAtMs = Date.now();
+      scheduleNext(reason, targetTime, seekId);
+      return;
     }
-    scheduleNext(reason, targetTime);
+    // Eventos 'waiting' repetidos durante o mesmo seek não devem reiniciar o timer nem abortar progresso.
+    if (timer !== null && timerArmedForSeekId === seekId) {
+      if (typeof targetTime === 'number' && Number.isFinite(targetTime) && targetTime >= 0) {
+        if (armedTargetTime === null || Math.abs(armedTargetTime - targetTime) > 1.5) {
+          armedTargetTime = targetTime;
+        }
+      }
+      return;
+    }
+    scheduleNext(reason, targetTime, seekId);
+  };
+
+  const markProgress = (targetTime?: number) => {
+    if (disposed) return;
+    lastProgressAtMs = Date.now();
+    deferredCount = 0;
+    if (timer !== null && timerArmedForSeekId === seekId) {
+      const nextTarget =
+        typeof targetTime === 'number' && Number.isFinite(targetTime) && targetTime >= 0
+          ? targetTime
+          : (armedTargetTime ?? undefined);
+      scheduleNext(lastReason, nextTarget, seekId);
+    }
   };
 
   const dispose = () => {
     disposed = true;
+    seekId += 1;
     reset();
   };
 
   return {
     arm,
+    markProgress,
     reset,
     dispose,
     isArmed: () => timer !== null,
     getAttempts: () => attempts,
+    getSeekId: () => seekId,
+    getLastProgressAtMs: () => lastProgressAtMs,
   };
 }

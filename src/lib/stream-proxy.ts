@@ -1048,7 +1048,8 @@ async function handleInspectedUpstreamResponse(
   detectExpirable: (input: string) => boolean = hasExpirableHlsTokens,
   propagatedOrigin?: string | null,
   propagatedUserAgent?: string | null,
-  onCancel?: () => void
+  onCancel?: () => void,
+  abortSignal?: AbortSignal | null
 ): Promise<Response> {
   const finalParsed = new URL(finalUrl);
   const visitedPlaylistUrls = new Set<string>([sourceTargetUrl, finalUrl]);
@@ -1255,41 +1256,94 @@ async function handleInspectedUpstreamResponse(
     detectExpirable
   );
   let chunkIndex = 0;
+  let streamClosed = false;
+
+  const cancelUpstreamReader = async () => {
+    if (streamClosed) return;
+    streamClosed = true;
+    if (abortSignal) {
+      abortSignal.removeEventListener('abort', onClientAbort);
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignorar erro de cancelamento do stream
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignorar erro ao liberar reader
+      }
+      onCancel?.();
+    }
+  };
+
+  const onClientAbort = () => {
+    void cancelUpstreamReader();
+  };
+
+  if (abortSignal) {
+    if (abortSignal.aborted) {
+      void cancelUpstreamReader();
+    } else {
+      abortSignal.addEventListener('abort', onClientAbort, { once: true });
+    }
+  }
 
   const passthroughStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      if (streamClosed || abortSignal?.aborted) {
+        await cancelUpstreamReader();
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       if (chunkIndex < bufferedChunks.length) {
         controller.enqueue(bufferedChunks[chunkIndex]);
         chunkIndex++;
         return;
       }
       if (streamEnded) {
+        streamClosed = true;
+        if (abortSignal) {
+          abortSignal.removeEventListener('abort', onClientAbort);
+        }
         controller.close();
         return;
       }
-      const { done, value } = await reader.read();
-      if (done) {
-        streamEnded = true;
-        controller.close();
-        return;
-      }
-      if (value && value.byteLength > 0) {
-        controller.enqueue(value);
+      try {
+        const { done, value } = await reader.read();
+        if (streamClosed) {
+          return;
+        }
+        if (done) {
+          streamEnded = true;
+          streamClosed = true;
+          if (abortSignal) {
+            abortSignal.removeEventListener('abort', onClientAbort);
+          }
+          controller.close();
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        if (!streamClosed) {
+          await cancelUpstreamReader();
+          try {
+            controller.error(err);
+          } catch {
+            // ignore
+          }
+        }
       }
     },
     async cancel() {
-      try {
-        await reader.cancel();
-      } catch {
-        // Ignorar erro de cancelamento do stream
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // Ignorar erro ao liberar reader
-        }
-        onCancel?.();
-      }
+      await cancelUpstreamReader();
     },
   });
 
@@ -2124,7 +2178,10 @@ export async function handleProxyStreamRequest(
                 activeRemoteControlProxyStreams.delete(inspectedStreamId);
               }
             }
-          : undefined
+          : undefined,
+        shouldForwardClientAbortForTarget(finalParsed, depthCheck.fromPlaylist)
+          ? request.signal
+          : null
       );
       if (isRemoteControlTarget && inspectedBridge && !inspectedResponse.body) {
         inspectedBridge.cleanup();
