@@ -2812,13 +2812,15 @@ export function EpisodePlayer({
             })}
           </div>
 
-          {activeSource && activeSource.kind !== 'iframe' && (
-            <div className="flex items-center gap-2.5">
-              <span className="text-xs text-slate-400 font-mono tabular-nums">
-                {activeSource.formatLabel}
-              </span>
-            </div>
-          )}
+          {activeSource &&
+            activeSource.kind !== 'iframe' &&
+            activeSource.formatLabel !== 'Stream · HLS' && (
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs text-slate-400 font-mono tabular-nums">
+                  {activeSource.formatLabel}
+                </span>
+              </div>
+            )}
         </div>
       )}
 
