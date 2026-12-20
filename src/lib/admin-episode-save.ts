@@ -21,11 +21,13 @@ export interface AdminEpisodeFormValues {
   opening_end: string;
   poster_url: string;
   video_url: string;
+  video_url_2?: string;
   video_url_480p?: string;
   video_url_720p?: string;
   video_url_1080p?: string;
   audio_url?: string;
   source_kind: ExplicitSourceKind | '';
+  source_kind_2?: ExplicitSourceKind | '';
   source_referer: string;
   force_proxy: boolean;
 }
@@ -139,6 +141,9 @@ export async function executeAdminEpisodeSave(
     }
   }
 
+  const trimmedVideoUrl2 =
+    form.video_url_2 !== undefined ? form.video_url_2.trim() : undefined;
+
   const basePayload: EpisodeFormPayload = {
     anime_name: sanitizeAnimeName(form.anime_name),
     episode_number: sanitizeEpisodeNumber(form.episode_number),
@@ -147,6 +152,12 @@ export async function executeAdminEpisodeSave(
     title: form.title.trim(),
     poster_url: resolvedPosterUrl,
     video_url: form.video_url.trim(),
+    ...(trimmedVideoUrl2 !== undefined
+      ? {
+          video_url_2: trimmedVideoUrl2 || null,
+          source_kind_2: trimmedVideoUrl2 ? (form.source_kind_2 ?? '') : null,
+        }
+      : {}),
     video_url_480p: (form.video_url_480p ?? '').trim() || null,
     video_url_720p: (form.video_url_720p ?? '').trim() || null,
     video_url_1080p: (form.video_url_1080p ?? '').trim() || null,

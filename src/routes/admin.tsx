@@ -198,11 +198,13 @@ interface SinglePlayerFormState {
   opening_end: string;
   poster_url: string;
   video_url: string;
+  video_url_2: string;
   video_url_480p: string;
   video_url_720p: string;
   video_url_1080p: string;
   audio_url: string;
   source_kind: ExplicitSourceKind | '';
+  source_kind_2: ExplicitSourceKind | '';
   source_referer: string;
   force_proxy: boolean;
 }
@@ -215,11 +217,13 @@ const EMPTY_FORM: SinglePlayerFormState = {
   opening_end: '',
   poster_url: '',
   video_url: '',
+  video_url_2: '',
   video_url_480p: '',
   video_url_720p: '',
   video_url_1080p: '',
   audio_url: '',
   source_kind: '',
+  source_kind_2: '',
   source_referer: '',
   force_proxy: true,
 };
@@ -1163,6 +1167,20 @@ function AdminPage() {
     };
   }, [form.video_url, form.audio_url, form.source_kind]);
 
+  const secondarySourceInfo = useMemo(() => {
+    const trimmed = form.video_url_2.trim();
+    if (!trimmed) return null;
+    const check = validateVideoSourceUrl(trimmed, MAX_VIDEO_SOURCE_URL_LENGTH);
+    const normalized = check.valid
+      ? normalizeVideoSource(trimmed, 2, form.source_kind_2 || null)
+      : null;
+    return {
+      trimmed,
+      check,
+      normalized,
+    };
+  }, [form.video_url_2, form.source_kind_2]);
+
   const copyLink = async (id: string, url: string) => {
     try {
       await navigator.clipboard.writeText(url);
@@ -1635,11 +1653,13 @@ function AdminPage() {
       opening_end: formatOpeningTimestamp(ep.opening_end_seconds),
       poster_url: ep.poster_url,
       video_url: ep.video_url,
+      video_url_2: ep.video_url_2 ?? '',
       video_url_480p: ep.video_url_480p ?? '',
       video_url_720p: ep.video_url_720p ?? '',
       video_url_1080p: ep.video_url_1080p ?? '',
       audio_url: ep.audio_url ?? '',
       source_kind: ep.source_kind ?? '',
+      source_kind_2: ep.source_kind_2 ?? '',
       source_referer: ep.source_referer ?? '',
       force_proxy: ep.force_proxy !== false,
     });
@@ -1851,11 +1871,13 @@ function AdminPage() {
           opening_end: formatOpeningTimestamp(editingEpisode.opening_end_seconds),
           poster_url: editingEpisode.poster_url,
           video_url: editingEpisode.video_url,
+          video_url_2: editingEpisode.video_url_2 ?? '',
           video_url_480p: editingEpisode.video_url_480p ?? '',
           video_url_720p: editingEpisode.video_url_720p ?? '',
           video_url_1080p: editingEpisode.video_url_1080p ?? '',
           audio_url: editingEpisode.audio_url ?? '',
           source_kind: editingEpisode.source_kind ?? '',
+          source_kind_2: editingEpisode.source_kind_2 ?? '',
           source_referer: editingEpisode.source_referer ?? '',
           force_proxy: editingEpisode.force_proxy !== false,
         });
@@ -2028,6 +2050,13 @@ function AdminPage() {
       return;
     }
 
+    if (secondarySourceInfo && !secondarySourceInfo.check.valid) {
+      setFormError(
+        `Player 2 inválido: ${secondarySourceInfo.check.error ?? 'URL da fonte inválida.'}`
+      );
+      return;
+    }
+
     let openingRange: { opening_start_seconds: number | null; opening_end_seconds: number | null };
     try {
       openingRange = parseOpeningRange(form.opening_start, form.opening_end);
@@ -2043,13 +2072,27 @@ function AdminPage() {
         ? lockedFolderAnimeName
         : (resolveCanonicalAnimeName(form.anime_name, animeGroups) ?? '');
 
+      const player2Changed = editingId
+        ? form.video_url_2.trim() !== (editingEpisode?.video_url_2 ?? '').trim() ||
+          (form.video_url_2.trim()
+            ? (form.source_kind_2 || '') !== (editingEpisode?.source_kind_2 ?? '')
+            : false)
+        : Boolean(form.video_url_2.trim());
+
       const saveOutcome = await executeAdminEpisodeSave(
         {
           editingId,
-          form: {
-            ...form,
-            anime_name: normalizedAnimeName,
-          },
+          form: player2Changed
+            ? {
+                ...form,
+                anime_name: normalizedAnimeName,
+              }
+            : {
+                ...form,
+                anime_name: normalizedAnimeName,
+                video_url_2: undefined,
+                source_kind_2: undefined,
+              },
           openingRange,
           selectedThumbnail,
           pendingUploadedThumb,
@@ -3782,6 +3825,77 @@ function AdminPage() {
                       {primarySourceInfo && !primarySourceInfo.check.valid && (
                         <p className="text-xs text-rose-400" role="alert">
                           {primarySourceInfo.check.error}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Optional Player 2 source */}
+                    <div className="space-y-2 p-3.5 rounded-xl bg-[#090B10] border border-white/10">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-300">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <label htmlFor="admin-video-url-2">
+                            Player 2{' '}
+                            <span className="text-slate-500 font-normal">(opcional)</span>
+                          </label>
+                          {secondarySourceInfo?.normalized && (
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-slate-300">
+                              {secondarySourceInfo.normalized.formatLabel}
+                            </span>
+                          )}
+                        </div>
+                        {form.video_url_2.trim() && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setForm((prev) => ({
+                                ...prev,
+                                video_url_2: '',
+                                source_kind_2: '',
+                              }))
+                            }
+                            className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
+                          >
+                            Remover Player 2
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input
+                          id="admin-video-url-2"
+                          type="url"
+                          value={form.video_url_2}
+                          onChange={(e) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              video_url_2: e.target.value,
+                            }))
+                          }
+                          placeholder="https://... (opcional)"
+                          className="sm:col-span-9 h-10 px-3 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500/20"
+                        />
+                        <select
+                          aria-label="Tipo de fonte do Player 2"
+                          value={form.source_kind_2}
+                          onChange={(e) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              source_kind_2: e.target.value as ExplicitSourceKind | '',
+                            }))
+                          }
+                          className="sm:col-span-3 h-10 px-2.5 rounded-lg bg-[#11151E] border border-white/15 text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
+                        >
+                          <option value="">auto</option>
+                          <option value="iframe">iframe</option>
+                          <option value="hls">hls</option>
+                          <option value="mp4">mp4</option>
+                        </select>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Deixe vazio se o episódio tiver apenas o Player 1.
+                      </p>
+                      {secondarySourceInfo && !secondarySourceInfo.check.valid && (
+                        <p className="text-xs text-rose-400" role="alert">
+                          {secondarySourceInfo.check.error}
                         </p>
                       )}
                     </div>

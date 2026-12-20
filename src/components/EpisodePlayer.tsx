@@ -2526,6 +2526,17 @@ export function EpisodePlayer({
     const target = sources[index];
     if (!target) return;
     clearIframeLoadTimer();
+    cleanupHls();
+    const currentVideo = videoRef.current;
+    if (currentVideo) {
+      try {
+        currentVideo.pause();
+        currentVideo.removeAttribute('src');
+        currentVideo.load();
+      } catch {
+        // Ignore media reset errors during rapid source switching
+      }
+    }
     attemptedDirectSlotsRef.current.delete(target.slot);
     attemptedProxySlotsRef.current.delete(target.slot);
     if (activeSource && activeSource.slot !== target.slot) {
@@ -2540,6 +2551,11 @@ export function EpisodePlayer({
     }
     playClickedAtRef.current = Date.now();
     sourceLoadStartedAtRef.current = Date.now();
+    hasInitialLoadRecordedRef.current = false;
+    hasPlaybackStartedRef.current = false;
+    hasCompletedRunRef.current = false;
+    isBufferingRef.current = false;
+    pendingHlsRecoveryRef.current = null;
     setFailedSlots((prev) => {
       const next = new Set(prev);
       next.delete(target.slot);
@@ -2554,6 +2570,12 @@ export function EpisodePlayer({
     setSelectedQuality(null);
     setSettingsMenuOpen(false);
     setSettingsSubmenu('main');
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlaying(false);
+    setBufferedSegments([]);
+    setIsLoadingSource(true);
+    setResolvedRuntime(null);
     setIframeLoadStatus('loading');
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(index);
@@ -2893,6 +2915,12 @@ export function EpisodePlayer({
                 src={enhancedIframe.url}
                 title={title}
                 onLoad={() => {
+                  if (
+                    activeSourceRef.current?.slot !== resolvedRuntime.slot ||
+                    iframeLoadingControllerRef.current?.getUrl() !== enhancedIframe.url
+                  ) {
+                    return;
+                  }
                   const now = Date.now();
                   if (!hasInitialLoadRecordedRef.current) {
                     hasInitialLoadRecordedRef.current = true;
@@ -2911,6 +2939,12 @@ export function EpisodePlayer({
                   iframeLoadingControllerRef.current?.handleLoad();
                 }}
                 onError={() => {
+                  if (
+                    activeSourceRef.current?.slot !== resolvedRuntime.slot ||
+                    iframeLoadingControllerRef.current?.getUrl() !== enhancedIframe.url
+                  ) {
+                    return;
+                  }
                   iframeLoadingControllerRef.current?.handleError();
                   setIsLoadingSource(false);
                   emitDiagnostic({
@@ -3051,6 +3085,7 @@ export function EpisodePlayer({
                 }
               }}
               onCanPlay={(e) => {
+                if (activeSourceRef.current?.slot !== resolvedRuntime.slot) return;
                 setIsLoadingSource(false);
                 syncBufferedSegments(e.currentTarget);
                 emitRemoteControlVideoDiagnostic('canplay', e.currentTarget, false);
@@ -3094,6 +3129,7 @@ export function EpisodePlayer({
                 syncBufferedSegments(e.currentTarget);
               }}
               onPlaying={(e) => {
+                if (activeSourceRef.current?.slot !== resolvedRuntime.slot) return;
                 setIsPlaying(true);
                 setIsLoadingSource(false);
                 isBufferingRef.current = false;
@@ -3395,6 +3431,7 @@ export function EpisodePlayer({
                 setIsMuted(v.muted);
               }}
               onError={(e) => {
+                if (activeSourceRef.current?.slot !== resolvedRuntime.slot) return;
                 const isRemoteControlVideo =
                   resolvedRuntime?.mode === 'video' &&
                   runtimeSource?.provider === 'remote_control';

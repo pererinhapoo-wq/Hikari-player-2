@@ -1613,6 +1613,28 @@ export async function updateEpisode(
     resolvedRaw.video_url_480p === undefined ||
     resolvedRaw.video_url_720p === undefined ||
     resolvedRaw.video_url_1080p === undefined;
+  const hasOmittedAdditionalField =
+    !preserveAdditionalSources &&
+    (resolvedRaw.video_url_2 === undefined ||
+      resolvedRaw.video_url_3 === undefined ||
+      resolvedRaw.video_url_4 === undefined ||
+      resolvedRaw.video_url_5 === undefined ||
+      resolvedRaw.source_kind_2 === undefined ||
+      resolvedRaw.source_kind_3 === undefined ||
+      resolvedRaw.source_kind_4 === undefined ||
+      resolvedRaw.source_kind_5 === undefined ||
+      resolvedRaw.force_proxy_2 === undefined ||
+      resolvedRaw.force_proxy_3 === undefined ||
+      resolvedRaw.force_proxy_4 === undefined ||
+      resolvedRaw.force_proxy_5 === undefined ||
+      resolvedRaw.source_referer_2 === undefined ||
+      resolvedRaw.source_referer_3 === undefined ||
+      resolvedRaw.source_referer_4 === undefined ||
+      resolvedRaw.source_referer_5 === undefined ||
+      resolvedRaw.audio_url_2 === undefined ||
+      resolvedRaw.audio_url_3 === undefined ||
+      resolvedRaw.audio_url_4 === undefined ||
+      resolvedRaw.audio_url_5 === undefined);
   if (!primaryTrimmed && preserveAdditionalSources) {
     existingEpisode = await getEpisodeById(cleanId, sql);
     if (!existingEpisode) {
@@ -1630,11 +1652,7 @@ export async function updateEpisode(
   } else if (
     resolvedRaw.audio_url === undefined ||
     hasOmittedQualityField ||
-    (!preserveAdditionalSources &&
-      (resolvedRaw.audio_url_2 === undefined ||
-        resolvedRaw.audio_url_3 === undefined ||
-        resolvedRaw.audio_url_4 === undefined ||
-        resolvedRaw.audio_url_5 === undefined))
+    hasOmittedAdditionalField
   ) {
     existingEpisode = await getEpisodeById(cleanId, sql);
     if (!existingEpisode) {
@@ -1657,9 +1675,37 @@ export async function updateEpisode(
       input.video_url_1080p = existingEpisode.video_url_1080p ?? null;
     }
     if (!preserveAdditionalSources) {
-      if (input.audio_url_2 === undefined) input.audio_url_2 = existingEpisode.audio_url_2 ?? null;
+      const slot2Cleared = input.video_url_2 === null;
+      if (input.video_url_2 === undefined) input.video_url_2 = existingEpisode.video_url_2 ?? null;
+      if (input.source_kind_2 === undefined) {
+        input.source_kind_2 = slot2Cleared ? null : (existingEpisode.source_kind_2 ?? null);
+      }
+      if (input.force_proxy_2 === undefined) {
+        input.force_proxy_2 = slot2Cleared ? true : (existingEpisode.force_proxy_2 ?? true);
+      }
+      if (input.source_referer_2 === undefined) {
+        input.source_referer_2 = slot2Cleared ? null : (existingEpisode.source_referer_2 ?? null);
+      }
+      if (input.audio_url_2 === undefined) {
+        input.audio_url_2 = slot2Cleared ? null : (existingEpisode.audio_url_2 ?? null);
+      }
+
+      if (input.video_url_3 === undefined) input.video_url_3 = existingEpisode.video_url_3 ?? null;
+      if (input.source_kind_3 === undefined) input.source_kind_3 = existingEpisode.source_kind_3 ?? null;
+      if (input.force_proxy_3 === undefined) input.force_proxy_3 = existingEpisode.force_proxy_3 ?? true;
+      if (input.source_referer_3 === undefined) input.source_referer_3 = existingEpisode.source_referer_3 ?? null;
       if (input.audio_url_3 === undefined) input.audio_url_3 = existingEpisode.audio_url_3 ?? null;
+
+      if (input.video_url_4 === undefined) input.video_url_4 = existingEpisode.video_url_4 ?? null;
+      if (input.source_kind_4 === undefined) input.source_kind_4 = existingEpisode.source_kind_4 ?? null;
+      if (input.force_proxy_4 === undefined) input.force_proxy_4 = existingEpisode.force_proxy_4 ?? true;
+      if (input.source_referer_4 === undefined) input.source_referer_4 = existingEpisode.source_referer_4 ?? null;
       if (input.audio_url_4 === undefined) input.audio_url_4 = existingEpisode.audio_url_4 ?? null;
+
+      if (input.video_url_5 === undefined) input.video_url_5 = existingEpisode.video_url_5 ?? null;
+      if (input.source_kind_5 === undefined) input.source_kind_5 = existingEpisode.source_kind_5 ?? null;
+      if (input.force_proxy_5 === undefined) input.force_proxy_5 = existingEpisode.force_proxy_5 ?? true;
+      if (input.source_referer_5 === undefined) input.source_referer_5 = existingEpisode.source_referer_5 ?? null;
       if (input.audio_url_5 === undefined) input.audio_url_5 = existingEpisode.audio_url_5 ?? null;
     }
   }
