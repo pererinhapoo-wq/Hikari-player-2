@@ -133,6 +133,7 @@ function PublicEpisodePage() {
           posterUrl={episode.poster_url}
           sources={episode.sources}
           qualities={episode.qualities}
+          subtitles={episode.subtitles}
           openingStartSeconds={episode.opening_start_seconds}
           openingEndSeconds={episode.opening_end_seconds}
         />

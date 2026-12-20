@@ -3785,5 +3785,375 @@ export async function saveGumletMirrorToEpisodeDb(
   return { episode: updatedEpisode, slot: targetSlot };
 }
 
+export interface EpisodeSubtitleMeta {
+  id: string;
+  episode_id: string;
+  lang: string;
+  label: string;
+  source_type: 'upload' | 'external_url';
+  external_url: string | null;
+  size_bytes: number;
+  is_default: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
 
+export interface EpisodeSubtitleRecord {
+  id: string;
+  episode_id: string;
+  lang: string;
+  label: string;
+  vtt_content: string;
+  size_bytes: number;
+  is_default: boolean;
+  sort_order: number;
+  updated_at: string;
+}
 
+export function generateSubtitleId(): string {
+  return `sub_${crypto.randomBytes(12).toString('base64url')}`;
+}
+
+function mapSubtitleMetaRow(row: any): EpisodeSubtitleMeta {
+  return {
+    id: String(row.id),
+    episode_id: String(row.episode_id),
+    lang: String(row.lang),
+    label: String(row.label),
+    source_type: row.source_type === 'external_url' ? 'external_url' : 'upload',
+    external_url: row.external_url ? String(row.external_url) : null,
+    size_bytes: Number(row.size_bytes ?? 0),
+    is_default: Boolean(row.is_default),
+    sort_order: Number(row.sort_order ?? 0),
+    created_at:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? ''),
+    updated_at:
+      row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at ?? ''),
+  };
+}
+
+export async function listEpisodeSubtitles(episodeId: string): Promise<EpisodeSubtitleMeta[]> {
+  const cleanEpisodeId = String(episodeId ?? '').trim();
+  if (!cleanEpisodeId) return [];
+  const sql = getSql();
+  const rows = await sql`
+    SELECT
+      id,
+      episode_id,
+      lang,
+      label,
+      source_type,
+      external_url,
+      size_bytes,
+      is_default,
+      sort_order,
+      created_at,
+      updated_at
+    FROM public.player_episode_subtitles
+    WHERE episode_id = ${cleanEpisodeId}
+    ORDER BY sort_order ASC, created_at ASC
+  `;
+  return (Array.isArray(rows) ? rows : []).map(mapSubtitleMetaRow);
+}
+
+export async function getEpisodeSubtitleMetaById(
+  subtitleId: string
+): Promise<EpisodeSubtitleMeta | null> {
+  const cleanId = String(subtitleId ?? '').trim();
+  if (!cleanId) return null;
+  const sql = getSql();
+  const rows = await sql`
+    SELECT
+      id,
+      episode_id,
+      lang,
+      label,
+      source_type,
+      external_url,
+      size_bytes,
+      is_default,
+      sort_order,
+      created_at,
+      updated_at
+    FROM public.player_episode_subtitles
+    WHERE id = ${cleanId}
+    LIMIT 1
+  `;
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return mapSubtitleMetaRow(rows[0]);
+}
+
+export async function getSubtitleById(subtitleId: string): Promise<EpisodeSubtitleRecord | null> {
+  const cleanId = String(subtitleId ?? '').trim();
+  if (!cleanId) return null;
+  const sql = getSql();
+  const rows = await sql`
+    SELECT
+      id,
+      episode_id,
+      lang,
+      label,
+      vtt_content,
+      size_bytes,
+      is_default,
+      sort_order,
+      updated_at
+    FROM public.player_episode_subtitles
+    WHERE id = ${cleanId}
+    LIMIT 1
+  `;
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const row = rows[0] as any;
+  return {
+    id: String(row.id),
+    episode_id: String(row.episode_id),
+    lang: String(row.lang),
+    label: String(row.label),
+    vtt_content: String(row.vtt_content),
+    size_bytes: Number(row.size_bytes ?? 0),
+    is_default: Boolean(row.is_default),
+    sort_order: Number(row.sort_order ?? 0),
+    updated_at:
+      row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at ?? ''),
+  };
+}
+
+export async function createEpisodeSubtitle(input: {
+  id?: string;
+  episode_id: string;
+  lang: string;
+  label: string;
+  source_type: 'upload' | 'external_url';
+  external_url?: string | null;
+  vtt_content: string;
+  size_bytes: number;
+  is_default?: boolean;
+  sort_order?: number;
+}): Promise<EpisodeSubtitleMeta> {
+  const sql = getSql() as ReturnType<typeof getSql> & {
+    transaction?: (queries: any[]) => Promise<any[]>;
+  };
+  const id = input.id?.trim() || generateSubtitleId();
+  const isDefault = Boolean(input.is_default);
+  const externalUrl = input.source_type === 'external_url' ? (input.external_url?.trim() || null) : null;
+
+  let sortOrder = typeof input.sort_order === 'number' && Number.isFinite(input.sort_order)
+    ? Math.max(0, Math.floor(input.sort_order))
+    : -1;
+
+  if (sortOrder < 0) {
+    const orderRows = await sql`
+      SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order
+      FROM public.player_episode_subtitles
+      WHERE episode_id = ${input.episode_id}
+    `;
+    const nextOrder = Number((orderRows as any[])?.[0]?.next_order ?? 0);
+    sortOrder = Number.isFinite(nextOrder) && nextOrder >= 0 ? Math.floor(nextOrder) : 0;
+  }
+
+  if (isDefault && typeof sql.transaction === 'function') {
+    const results = await sql.transaction([
+      sql`
+        UPDATE public.player_episode_subtitles
+        SET is_default = false, updated_at = NOW()
+        WHERE episode_id = ${input.episode_id} AND is_default = true
+      `,
+      sql`
+        INSERT INTO public.player_episode_subtitles (
+          id, episode_id, lang, label, source_type, external_url,
+          vtt_content, size_bytes, is_default, sort_order, created_at, updated_at
+        ) VALUES (
+          ${id},
+          ${input.episode_id},
+          ${input.lang},
+          ${input.label},
+          ${input.source_type},
+          ${externalUrl},
+          ${input.vtt_content},
+          ${input.size_bytes},
+          true,
+          ${sortOrder},
+          NOW(),
+          NOW()
+        )
+        RETURNING
+          id, episode_id, lang, label, source_type, external_url,
+          size_bytes, is_default, sort_order, created_at, updated_at
+      `,
+    ]);
+    const insertedRows = results?.[1];
+    return mapSubtitleMetaRow((insertedRows as any[])[0]);
+  }
+
+  if (isDefault) {
+    await sql`
+      UPDATE public.player_episode_subtitles
+      SET is_default = false, updated_at = NOW()
+      WHERE episode_id = ${input.episode_id} AND is_default = true
+    `;
+  }
+
+  const rows = await sql`
+    INSERT INTO public.player_episode_subtitles (
+      id, episode_id, lang, label, source_type, external_url,
+      vtt_content, size_bytes, is_default, sort_order, created_at, updated_at
+    ) VALUES (
+      ${id},
+      ${input.episode_id},
+      ${input.lang},
+      ${input.label},
+      ${input.source_type},
+      ${externalUrl},
+      ${input.vtt_content},
+      ${input.size_bytes},
+      ${isDefault},
+      ${sortOrder},
+      NOW(),
+      NOW()
+    )
+    RETURNING
+      id, episode_id, lang, label, source_type, external_url,
+      size_bytes, is_default, sort_order, created_at, updated_at
+  `;
+
+  return mapSubtitleMetaRow((rows as any[])[0]);
+}
+
+export async function updateEpisodeSubtitle(
+  subtitleId: string,
+  patch: {
+    lang?: string;
+    label?: string;
+    is_default?: boolean;
+    sort_order?: number;
+    source_type?: 'upload' | 'external_url';
+    external_url?: string | null;
+    vtt_content?: string;
+    size_bytes?: number;
+  }
+): Promise<EpisodeSubtitleMeta | null> {
+  const existing = await getEpisodeSubtitleMetaById(subtitleId);
+  if (!existing) return null;
+
+  const sql = getSql() as ReturnType<typeof getSql> & {
+    transaction?: (queries: any[]) => Promise<any[]>;
+  };
+
+  const nextLang = patch.lang ?? existing.lang;
+  const nextLabel = patch.label ?? existing.label;
+  const nextIsDefault = patch.is_default !== undefined ? Boolean(patch.is_default) : existing.is_default;
+  const nextSortOrder =
+    typeof patch.sort_order === 'number' && Number.isFinite(patch.sort_order)
+      ? Math.max(0, Math.floor(patch.sort_order))
+      : existing.sort_order;
+  const nextSourceType = patch.source_type ?? existing.source_type;
+  const nextExternalUrl =
+    patch.external_url !== undefined
+      ? nextSourceType === 'external_url'
+        ? patch.external_url?.trim() || null
+        : null
+      : existing.external_url;
+
+  const replaceContent = typeof patch.vtt_content === 'string' && typeof patch.size_bytes === 'number';
+
+  if (nextIsDefault && !existing.is_default && typeof sql.transaction === 'function') {
+    const updateQuery = replaceContent
+      ? sql`
+          UPDATE public.player_episode_subtitles
+          SET
+            lang = ${nextLang},
+            label = ${nextLabel},
+            is_default = true,
+            sort_order = ${nextSortOrder},
+            source_type = ${nextSourceType},
+            external_url = ${nextExternalUrl},
+            vtt_content = ${patch.vtt_content!},
+            size_bytes = ${patch.size_bytes!},
+            updated_at = NOW()
+          WHERE id = ${subtitleId}
+          RETURNING
+            id, episode_id, lang, label, source_type, external_url,
+            size_bytes, is_default, sort_order, created_at, updated_at
+        `
+      : sql`
+          UPDATE public.player_episode_subtitles
+          SET
+            lang = ${nextLang},
+            label = ${nextLabel},
+            is_default = true,
+            sort_order = ${nextSortOrder},
+            updated_at = NOW()
+          WHERE id = ${subtitleId}
+          RETURNING
+            id, episode_id, lang, label, source_type, external_url,
+            size_bytes, is_default, sort_order, created_at, updated_at
+        `;
+    const results = await sql.transaction([
+      sql`
+        UPDATE public.player_episode_subtitles
+        SET is_default = false, updated_at = NOW()
+        WHERE episode_id = ${existing.episode_id} AND id <> ${subtitleId} AND is_default = true
+      `,
+      updateQuery,
+    ]);
+    const updatedRows = results?.[1];
+    if (!Array.isArray(updatedRows) || updatedRows.length === 0) return null;
+    return mapSubtitleMetaRow(updatedRows[0]);
+  }
+
+  if (nextIsDefault && !existing.is_default) {
+    await sql`
+      UPDATE public.player_episode_subtitles
+      SET is_default = false, updated_at = NOW()
+      WHERE episode_id = ${existing.episode_id} AND id <> ${subtitleId} AND is_default = true
+    `;
+  }
+
+  const rows = replaceContent
+    ? await sql`
+        UPDATE public.player_episode_subtitles
+        SET
+          lang = ${nextLang},
+          label = ${nextLabel},
+          is_default = ${nextIsDefault},
+          sort_order = ${nextSortOrder},
+          source_type = ${nextSourceType},
+          external_url = ${nextExternalUrl},
+          vtt_content = ${patch.vtt_content!},
+          size_bytes = ${patch.size_bytes!},
+          updated_at = NOW()
+        WHERE id = ${subtitleId}
+        RETURNING
+          id, episode_id, lang, label, source_type, external_url,
+          size_bytes, is_default, sort_order, created_at, updated_at
+      `
+    : await sql`
+        UPDATE public.player_episode_subtitles
+        SET
+          lang = ${nextLang},
+          label = ${nextLabel},
+          is_default = ${nextIsDefault},
+          sort_order = ${nextSortOrder},
+          updated_at = NOW()
+        WHERE id = ${subtitleId}
+        RETURNING
+          id, episode_id, lang, label, source_type, external_url,
+          size_bytes, is_default, sort_order, created_at, updated_at
+      `;
+
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return mapSubtitleMetaRow(rows[0]);
+}
+
+export async function deleteEpisodeSubtitle(subtitleId: string): Promise<boolean> {
+  const cleanId = String(subtitleId ?? '').trim();
+  if (!cleanId) return false;
+  const sql = getSql();
+  const rows = await sql`
+    DELETE FROM public.player_episode_subtitles
+    WHERE id = ${cleanId}
+    RETURNING id
+  `;
+  return Array.isArray(rows) && rows.length > 0;
+}

@@ -146,6 +146,23 @@ export interface EpisodeFormPayload {
   source_referer_5?: string | null;
 }
 
+export interface PublicSubtitleTrack {
+  id: string;
+  lang: string;
+  label: string;
+  isDefault: boolean;
+  sortOrder: number;
+}
+
+export interface AdminSubtitleTrack extends PublicSubtitleTrack {
+  episodeId: string;
+  sourceType: 'upload' | 'external_url';
+  externalUrl: string | null;
+  sizeBytes: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type PublicEpisodeResult =
   | {
       status: 'ok';
@@ -160,6 +177,7 @@ export type PublicEpisodeResult =
         opening_end_seconds: number | null;
         sources: PublicPlayableSource[];
         qualities?: PublicQualitySource[];
+        subtitles?: PublicSubtitleTrack[];
       };
     }
   | { status: 'not_found' }

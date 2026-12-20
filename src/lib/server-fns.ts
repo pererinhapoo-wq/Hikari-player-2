@@ -50,6 +50,7 @@ import {
   getMuxMirrorJobByIdDb,
   isDatabaseConfigured,
   listEpisodes,
+  listEpisodeSubtitles,
   type PlayerEpisode,
   sanitizeDiagnosticError,
   updateEpisode,
@@ -104,6 +105,7 @@ import type {
   InternalPlayableSource,
   PublicEpisodeResult,
   PublicPlayableSource,
+  PublicSubtitleTrack,
   SourceTestReport,
 } from '@/lib/types';
 import { resolveThumbnailSourceForAdmin } from '@/lib/thumbnails';
@@ -315,10 +317,28 @@ export const getPublicEpisodeFn = createServerFn({ method: 'GET' })
       return { status: 'not_found' };
     }
 
-    return buildPublicEpisodeResult(episode);
+    let subtitles: PublicSubtitleTrack[] = [];
+    try {
+      const subtitleRows = await listEpisodeSubtitles(episode.id);
+      subtitles = subtitleRows.map((row) => ({
+        id: row.id,
+        lang: row.lang,
+        label: row.label,
+        isDefault: row.is_default,
+        sortOrder: row.sort_order,
+      }));
+    } catch {
+      // Compatibilidade: se a migration 0016 ainda não foi aplicada, mantém reprodução normal sem legendas.
+      subtitles = [];
+    }
+
+    return buildPublicEpisodeResult(episode, subtitles);
   });
 
-export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeResult {
+export function buildPublicEpisodeResult(
+  episode: PlayerEpisode,
+  subtitles: PublicSubtitleTrack[] = []
+): PublicEpisodeResult {
   const forceProxyBySlot: Record<1 | 2 | 3 | 4 | 5, boolean | null> = {
     1: episode.force_proxy,
     2: episode.force_proxy_2,
@@ -506,6 +526,7 @@ export function buildPublicEpisodeResult(episode: PlayerEpisode): PublicEpisodeR
       opening_end_seconds: episode.opening_end_seconds,
       sources: effectiveSources,
       qualities,
+      ...(subtitles.length > 0 ? { subtitles } : {}),
     },
   };
 }

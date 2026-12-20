@@ -133,6 +133,11 @@ import {
   executeAdminEpisodeSave,
   type ReservedCreateEpisodeState,
 } from '@/lib/admin-episode-save';
+import {
+  AdminSubtitlesSection,
+  commitStagedSubtitles,
+  type StagedSubtitleItem,
+} from '@/components/AdminSubtitlesSection';
 import type {
   GeneratedThumbnailCandidate,
   PendingThumbnailUpload,
@@ -1338,6 +1343,21 @@ function AdminPage() {
     };
   }, []);
 
+  const [stagedSubtitles, setStagedSubtitles] = useState<StagedSubtitleItem[]>([]);
+
+  const ensureSubtitleReservation = useCallback(async () => {
+    if (reservedCreateEpisode) return reservedCreateEpisode;
+    try {
+      const res = await adminReserveEpisodeIdFn();
+      if (!res.ok) return null;
+      const next = { episodeId: res.episodeId, reservationToken: res.reservationToken };
+      setReservedCreateEpisode(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, [reservedCreateEpisode]);
+
   const resetFormTestState = useCallback(() => {
     setFormError(null);
     setPosterPreviewError(false);
@@ -1348,6 +1368,7 @@ function AdminPage() {
     setR2ResolveResult(null);
     setR2ResolveError(null);
     setR2AppliedNotice(null);
+    setStagedSubtitles([]);
     resetThumbnailState();
   }, [resetThumbnailState]);
 
@@ -2151,6 +2172,13 @@ function AdminPage() {
       if (!saveOutcome.ok) {
         setFormError(saveOutcome.error);
         return;
+      }
+
+      if (saveOutcome.action === 'created' && stagedSubtitles.length > 0) {
+        const subCommit = await commitStagedSubtitles(saveOutcome.episode.id, stagedSubtitles);
+        if (!subCommit.ok) {
+          setFormError(`Episódio criado, mas houve erro ao salvar legendas: ${subCommit.error}`);
+        }
       }
 
       setSavedBanner({
@@ -4561,6 +4589,16 @@ function AdminPage() {
                       )
                     )}
                   </div>
+
+                  <AdminSubtitlesSection
+                    episodeId={editingId}
+                    reservedEpisodeId={reservedCreateEpisode?.episodeId ?? null}
+                    reservationToken={reservedCreateEpisode?.reservationToken ?? null}
+                    databaseConfigured={initialState.databaseConfigured}
+                    stagedSubtitles={stagedSubtitles}
+                    onStagedSubtitlesChange={setStagedSubtitles}
+                    onEnsureReservation={ensureSubtitleReservation}
+                  />
 
                   {formError && (
                     <p className="text-sm text-rose-400" role="alert">

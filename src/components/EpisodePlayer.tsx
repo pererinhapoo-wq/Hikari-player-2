@@ -63,7 +63,7 @@ import {
 import { createRemoteControlDiagCollector } from '@/lib/remote-control-diagnostics';
 import { isOpeningSkipVisible } from '@/lib/opening-skip';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
-import type { PlayableSource } from '@/lib/types';
+import type { PlayableSource, PublicSubtitleTrack } from '@/lib/types';
 import {
   areBufferedSegmentsEqual,
   extractBufferedSegments,
@@ -113,6 +113,7 @@ interface EpisodePlayerProps {
   posterUrl: string;
   sources: PlayableSource[];
   qualities?: PublicQualitySource[];
+  subtitles?: PublicSubtitleTrack[];
   openingStartSeconds?: number | null;
   openingEndSeconds?: number | null;
   /**
@@ -140,6 +141,7 @@ export function EpisodePlayer({
   posterUrl,
   sources,
   qualities = [],
+  subtitles = [],
   openingStartSeconds = null,
   openingEndSeconds = null,
   iframeStabilizationDelayMs = DEFAULT_IFRAME_STABILIZATION_DELAY_MS,
@@ -277,7 +279,84 @@ export function EpisodePlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
-  const [settingsSubmenu, setSettingsSubmenu] = useState<'main' | 'quality' | 'speed'>('main');
+  const [settingsSubmenu, setSettingsSubmenu] = useState<'main' | 'quality' | 'speed' | 'subtitles'>('main');
+
+  const safeSubtitles = useMemo(
+    () => (Array.isArray(subtitles) ? subtitles.filter((s) => s && typeof s.id === 'string' && s.id.trim().length > 0) : []),
+    [subtitles]
+  );
+  const hasSubtitles = safeSubtitles.length > 0;
+  const [selectedSubtitleId, setSelectedSubtitleId] = useState<string>(() => {
+    const defaultTrack = Array.isArray(subtitles)
+      ? subtitles.find((s) => s && s.isDefault && typeof s.id === 'string')
+      : undefined;
+    return defaultTrack ? defaultTrack.id : 'off';
+  });
+  const subtitleTrackElsRef = useRef<Map<string, HTMLTrackElement>>(new Map());
+  const selectedSubtitleLabel = useMemo(() => {
+    if (selectedSubtitleId === 'off') return 'Desativadas';
+    return safeSubtitles.find((s) => s.id === selectedSubtitleId)?.label ?? 'Desativadas';
+  }, [safeSubtitles, selectedSubtitleId]);
+
+  const syncSubtitleTrackModes = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    const managedTracks = new Set<TextTrack>();
+    for (const track of safeSubtitles) {
+      const trackEl = subtitleTrackElsRef.current.get(track.id);
+      if (!trackEl?.track) continue;
+      managedTracks.add(trackEl.track);
+      const nextMode: TextTrackMode = track.id === selectedSubtitleId ? 'showing' : 'disabled';
+      if (trackEl.track.mode !== nextMode) {
+        try {
+          trackEl.track.mode = nextMode;
+        } catch {
+          // ignora se o navegador restringir transição imediata
+        }
+      }
+    }
+    // Garante que nenhuma faixa residual fique sobreposta no elemento nativo
+    const nativeTracks = videoEl.textTracks;
+    if (nativeTracks) {
+      for (let i = 0; i < nativeTracks.length; i++) {
+        const nativeTrack = nativeTracks[i];
+        if (nativeTrack && !managedTracks.has(nativeTrack) && selectedSubtitleId !== 'off') {
+          if (nativeTrack.mode === 'showing') {
+            try {
+              nativeTrack.mode = 'disabled';
+            } catch {
+              // ignora
+            }
+          }
+        }
+      }
+    }
+  }, [safeSubtitles, selectedSubtitleId]);
+
+  useEffect(() => {
+    if (!hasSubtitles) {
+      if (selectedSubtitleId !== 'off') {
+        setSelectedSubtitleId('off');
+      }
+      return;
+    }
+    if (
+      selectedSubtitleId !== 'off' &&
+      !safeSubtitles.some((s) => s.id === selectedSubtitleId)
+    ) {
+      const defaultTrack = safeSubtitles.find((s) => s.isDefault);
+      setSelectedSubtitleId(defaultTrack ? defaultTrack.id : 'off');
+    }
+  }, [hasSubtitles, safeSubtitles, selectedSubtitleId]);
+
+  useEffect(() => {
+    if (!hasSubtitles || !hasStarted || !resolvedRuntime || resolvedRuntime.mode === 'iframe') {
+      return;
+    }
+    syncSubtitleTrackModes();
+    const timer = window.setTimeout(syncSubtitleTrackModes, 150);
+    return () => window.clearTimeout(timer);
+  }, [hasSubtitles, hasStarted, resolvedRuntime, selectedSubtitleId, syncSubtitleTrackModes]);
 
   const selectableQualities = useMemo(
     () => getSelectableQualities(qualities),
@@ -3907,7 +3986,30 @@ export function EpisodePlayer({
                 }
               }}
               className="w-full h-full object-contain bg-black"
-            />
+            >
+              {hasSubtitles &&
+                safeSubtitles.map((track) => (
+                  <track
+                    key={track.id}
+                    ref={(el) => {
+                      if (el) {
+                        subtitleTrackElsRef.current.set(track.id, el);
+                      } else {
+                        subtitleTrackElsRef.current.delete(track.id);
+                      }
+                    }}
+                    kind="subtitles"
+                    src={`/api/subtitles/${encodeURIComponent(track.id)}.vtt`}
+                    srcLang={track.lang}
+                    label={track.label}
+                    default={track.id === selectedSubtitleId}
+                    onLoad={syncSubtitleTrackModes}
+                    onError={() => {
+                      // Falha na legenda nunca interrompe a reprodução do vídeo.
+                    }}
+                  />
+                ))}
+            </video>
 
             {/* Interactive gesture layer (tap/click = toggle controls visibility; double-tap = seek/fullscreen) */}
             <div
@@ -4288,6 +4390,21 @@ export function EpisodePlayer({
                               </button>
                             )}
 
+                            {hasSubtitles && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => setSettingsSubmenu('subtitles')}
+                                className="w-full text-left px-2.5 py-2 rounded-lg text-slate-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer flex items-center justify-between group"
+                              >
+                                <span className="font-medium">Legendas</span>
+                                <div className="flex items-center gap-1.5 text-slate-400 group-hover:text-white text-[11px]">
+                                  <span className="truncate max-w-[84px]">{selectedSubtitleLabel}</span>
+                                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                </div>
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               role="menuitem"
@@ -4332,6 +4449,57 @@ export function EpisodePlayer({
                                 >
                                   <span>{entry.label}</span>
                                   {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {settingsSubmenu === 'subtitles' && hasSubtitles && (
+                          <div className="space-y-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setSettingsSubmenu('main')}
+                              className="w-full text-left px-2 py-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center gap-1.5 text-[11px] font-medium border-b border-white/10 mb-1 pb-1"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Legendas</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setSelectedSubtitleId('off');
+                                setSettingsSubmenu('main');
+                              }}
+                              className={`w-full text-left px-2.5 py-1.5 rounded-md transition-colors cursor-pointer flex items-center justify-between ${
+                                selectedSubtitleId === 'off'
+                                  ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                              }`}
+                            >
+                              <span>Desativadas</span>
+                              {selectedSubtitleId === 'off' && <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0" />}
+                            </button>
+                            {safeSubtitles.map((track) => {
+                              const isSelected = selectedSubtitleId === track.id;
+                              return (
+                                <button
+                                  key={track.id}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setSelectedSubtitleId(track.id);
+                                    setSettingsSubmenu('main');
+                                  }}
+                                  className={`w-full text-left px-2.5 py-1.5 rounded-md transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                                    isSelected
+                                      ? 'bg-[#a855f7] text-white font-semibold shadow-sm'
+                                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                  }`}
+                                >
+                                  <span className="truncate">{track.label}</span>
+                                  {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white shrink-0" />}
                                 </button>
                               );
                             })}
