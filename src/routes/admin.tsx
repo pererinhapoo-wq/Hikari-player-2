@@ -4820,6 +4820,21 @@ function AdminPage() {
                                   );
 
                                   const languageVariant = detectEpisodeLanguageVariant(ep);
+                                  const bodyHeadingText = hasTitle
+                                    ? ep.title.trim()
+                                    : ep.episode_number
+                                      ? `Episódio ${ep.episode_number}`
+                                      : epLabel;
+                                  const normalizeCardLabel = (value: string) =>
+                                    value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('pt-BR');
+                                  const isHeadingDuplicatedInHeader =
+                                    normalizeCardLabel(bodyHeadingText) ===
+                                    normalizeCardLabel(epGroup.episodeNumberLabel);
+                                  const showHeadingRow =
+                                    languageVariant === 'dublado' ||
+                                    languageVariant === 'legendado' ||
+                                    Boolean(ep.episode_number) ||
+                                    !isHeadingDuplicatedInHeader;
 
                                   return (
                                     <li
@@ -4829,39 +4844,39 @@ function AdminPage() {
                                       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                                         {/* Episode info */}
                                         <div className="min-w-0 flex-1 space-y-1.5">
-                                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                            {languageVariant === 'dublado' && (
-                                              <span
-                                                className="inline-flex items-center px-2 py-0.5 rounded-md border border-[#a855f7]/35 bg-[#a855f7]/15 text-[#a855f7] text-xs font-semibold shrink-0"
-                                                style={{ color: '#a855f7' }}
-                                              >
-                                                Dublado
-                                              </span>
-                                            )}
-                                            {languageVariant === 'legendado' && (
-                                              <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-white/15 bg-white/[0.06] text-xs font-semibold text-slate-200 shrink-0">
-                                                Legendado
-                                              </span>
-                                            )}
-                                            {ep.episode_number && (
-                                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/10 text-xs font-mono text-slate-300 shrink-0 tabular-nums">
-                                                Ep. {ep.episode_number}
-                                              </span>
-                                            )}
-                                            {hasTitle ? (
-                                              <h3 className="text-sm font-medium text-white truncate min-w-0">
-                                                {ep.title}
-                                              </h3>
-                                            ) : ep.episode_number ? (
-                                              <h3 className="text-sm font-medium text-slate-300 truncate min-w-0">
-                                                Episódio {ep.episode_number}
-                                              </h3>
-                                            ) : (
-                                              <h3 className="text-sm font-medium text-slate-300 truncate min-w-0">
-                                                {epLabel}
-                                              </h3>
-                                            )}
-                                          </div>
+                                          {showHeadingRow && (
+                                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                              {languageVariant === 'dublado' && (
+                                                <span
+                                                  className="inline-flex items-center px-2 py-0.5 rounded-md border border-[#a855f7]/35 bg-[#a855f7]/15 text-[#a855f7] text-xs font-semibold shrink-0"
+                                                  style={{ color: '#a855f7' }}
+                                                >
+                                                  Dublado
+                                                </span>
+                                              )}
+                                              {languageVariant === 'legendado' && (
+                                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-white/15 bg-white/[0.06] text-xs font-semibold text-slate-200 shrink-0">
+                                                  Legendado
+                                                </span>
+                                              )}
+                                              {ep.episode_number && (
+                                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/10 text-xs font-mono text-slate-300 shrink-0 tabular-nums">
+                                                  Ep. {ep.episode_number}
+                                                </span>
+                                              )}
+                                              {!isHeadingDuplicatedInHeader && (
+                                                hasTitle ? (
+                                                  <h3 className="text-sm font-medium text-white truncate min-w-0">
+                                                    {ep.title}
+                                                  </h3>
+                                                ) : (
+                                                  <h3 className="text-sm font-medium text-slate-300 truncate min-w-0">
+                                                    {bodyHeadingText}
+                                                  </h3>
+                                                )
+                                              )}
+                                            </div>
+                                          )}
 
                                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 tabular-nums">
                                             <span>
