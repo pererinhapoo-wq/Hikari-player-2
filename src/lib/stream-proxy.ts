@@ -21,15 +21,17 @@ import {
   isLatencywriterUplinkHost,
   isLatencywriterUplinkUrl,
   isMaximaimgHost,
+  isMywallpaperHost,
   isRemoteControlMp4Url,
   isR2StorageHost,
   isR2StorageUrl,
   validateHttpUrl,
 } from '@/lib/video-sources';
 
-export { DIRECT_MEDIA_HOSTS, isDirectMediaHost };
+export { DIRECT_MEDIA_HOSTS, isDirectMediaHost, isMywallpaperHost };
 const MAX_PROXY_URL_LENGTH = 8192;
 const BCDN_PROXY_UPSTREAM_TIMEOUT_MS = 12000;
+const MYWALLPAPER_PROXY_UPSTREAM_TIMEOUT_MS = 12000;
 
 export const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -245,10 +247,7 @@ function createMemoryLearnedRefererStore(nowMs: () => number): LearnedRefererSto
   };
 }
 
-export function isMywallpaperHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/\.+$/, '');
-  return lower === 'mywallpaper-4k-image.net' || lower.endsWith('.mywallpaper-4k-image.net');
-}
+// isMywallpaperHost re-exportado de @/lib/video-sources
 
 export function isCdnSubdomainHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '');
@@ -1614,7 +1613,12 @@ async function fetchAnidriveWith403Fallback(
 
 function shouldForwardClientAbortForTarget(targetUrl: URL, fromPlaylist: boolean): boolean {
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
-  if (isRemoteControlMp4Url(targetUrl) || isBCdnHost(hostname) || isAnidriveHost(hostname)) {
+  if (
+    isRemoteControlMp4Url(targetUrl) ||
+    isBCdnHost(hostname) ||
+    isMywallpaperHost(hostname) ||
+    isAnidriveHost(hostname)
+  ) {
     return true;
   }
   if (fromPlaylist) {
@@ -1712,13 +1716,18 @@ async function fetchWith403RefererFallback(
   );
 
   const isBCdnTarget = isBCdnHost(hostname);
+  const isMywallpaperTarget = isMywallpaperHost(hostname);
   const isRemoteControlTarget = isRemoteControlMp4Url(targetUrl);
   const shouldForwardClientAbort =
     isRemoteControlTarget || shouldForwardClientAbortForTarget(targetUrl, fromPlaylist);
   const effectiveAbortSignal = shouldForwardClientAbort
     ? (externalAbortSignal ?? incomingRequest.signal ?? null)
     : null;
-  const upstreamTimeoutMs = isBCdnTarget ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS : 30000;
+  const upstreamTimeoutMs = isBCdnTarget
+    ? BCDN_PROXY_UPSTREAM_TIMEOUT_MS
+    : isMywallpaperTarget
+      ? MYWALLPAPER_PROXY_UPSTREAM_TIMEOUT_MS
+      : 30000;
   let lastResult: { response: Response; finalUrl: string } | null = null;
 
   for (let i = 0; i < refererCandidates.length; i++) {
@@ -1790,7 +1799,9 @@ async function fetchWith403RefererFallback(
         ? 'Requisição MP4 remote_control cancelada pelo cliente.'
         : isBCdnTarget
           ? 'Requisição BunnyCDN cancelada pelo cliente.'
-          : 'Requisição HLS cancelada pelo cliente.'
+          : isMywallpaperTarget
+            ? 'Requisição MyWallpaper cancelada pelo cliente.'
+            : 'Requisição HLS cancelada pelo cliente.'
     );
   }
 

@@ -172,7 +172,7 @@ describe('Otimização global de carregamento HLS e seek', () => {
     const now = Math.floor(Date.now() / 1000);
     const segProxyPath = buildSignedProxyPath(REF_SEG_URL, undefined, now, 1);
 
-    // AbortSignal encaminhado para host não-B-CDN (mywallpaper-4k-image.net) com timeout padrão de 30s
+    // AbortSignal encaminhado para host não-B-CDN (mywallpaper-4k-image.net) com timeout otimizado de 12s
     const activeAc = new AbortController();
     let seenInit: (RequestInit & { timeoutMs?: number }) | undefined;
     const chunk1 = new Uint8Array([0x47, 0x40, 0x00, 0x10]);
@@ -213,7 +213,7 @@ describe('Otimização global de carregamento HLS e seek', () => {
 
     expect(segRes.status).toBe(206);
     expect(segRes.headers.get('content-range')).toBe('bytes 0-7/1024');
-    expect(seenInit?.timeoutMs).toBe(30000);
+    expect(seenInit?.timeoutMs).toBe(12000);
     expect(seenInit?.signal).toBeDefined();
 
     // Streaming progressivo: primeiro chunk chega antes do segundo ser liberado

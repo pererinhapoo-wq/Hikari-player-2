@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ANISTREAM_MAX_RECOVERY_RETRIES,
   BCDN_MAX_RECOVERY_RETRIES,
+  MYWALLPAPER_MAX_RECOVERY_RETRIES,
   MAX_HLS_NETWORK_RETRIES,
   canUseDirectMaximaimgFallback,
   canUseProxyFallback,
@@ -28,6 +29,7 @@ import {
   createBCdnStartupTracker,
   createHlsMasterPlaylistBlobUrl,
   createHlsRecoveryController,
+  createSeekStallRecoveryController,
   createSegmentTelemetryTracker,
   doesFragmentCoverTime,
   getForwardBufferSeconds,
@@ -149,6 +151,9 @@ export function EpisodePlayer({
     null
   );
   const hlsRecoveryCleanupRef = useRef<(() => void) | null>(null);
+  const seekStallRecoveryRef = useRef<ReturnType<typeof createSeekStallRecoveryController> | null>(
+    null
+  );
   const segmentTelemetryRef = useRef<ReturnType<typeof createSegmentTelemetryTracker> | null>(
     null
   );
@@ -345,6 +350,14 @@ export function EpisodePlayer({
       hlsRecoveryCleanupRef.current = null;
     }
     hlsRecoveryControllerRef.current = null;
+    if (seekStallRecoveryRef.current) {
+      try {
+        seekStallRecoveryRef.current.dispose();
+      } catch {
+        // Ignore cleanup errors
+      }
+      seekStallRecoveryRef.current = null;
+    }
     segmentTelemetryRef.current = null;
     bcdnStartupTrackerRef.current = null;
     bcdnPostSeekMonitorRef.current = null;
@@ -1144,7 +1157,15 @@ export function EpisodePlayer({
 
           const isAniStreamSource = activeSourceRef.current?.provider === 'anistream';
           const isBCdnSource = activeSourceRef.current?.provider === 'bcdn';
-          const isFastStartupSource = isAniStreamSource || isBCdnSource;
+          const isMywallpaperSource = activeSourceRef.current?.provider === 'mywallpaper';
+          const isTrackedHlsSource = isBCdnSource || isMywallpaperSource;
+          const telemetryTag = isBCdnSource
+            ? 'B-CDN'
+            : isMywallpaperSource
+              ? 'MyWallpaper'
+              : 'AniStream';
+          const isFastStartupSource =
+            isAniStreamSource || isBCdnSource || isMywallpaperSource;
           const segmentTelemetry = isFastStartupSource
             ? createSegmentTelemetryTracker({
                 playStartedAtMs: playStartedPerfMsRef.current,
@@ -1152,7 +1173,7 @@ export function EpisodePlayer({
               })
             : null;
           segmentTelemetryRef.current = segmentTelemetry;
-          const bcdnStartupTracker = isBCdnSource
+          const bcdnStartupTracker = isTrackedHlsSource
             ? createBCdnStartupTracker(playStartedPerfMsRef.current)
             : null;
           bcdnStartupTrackerRef.current = bcdnStartupTracker;
@@ -1349,7 +1370,9 @@ export function EpisodePlayer({
               ? ANISTREAM_MAX_RECOVERY_RETRIES
               : isBCdnSource
                 ? BCDN_MAX_RECOVERY_RETRIES
-                : MAX_HLS_NETWORK_RETRIES,
+                : isMywallpaperSource
+                  ? MYWALLPAPER_MAX_RECOVERY_RETRIES
+                  : MAX_HLS_NETWORK_RETRIES,
             getRetryStartPosition: () => {
               const current = videoRef.current?.currentTime;
               return typeof current === 'number' && Number.isFinite(current) && current >= 0
@@ -1452,6 +1475,19 @@ export function EpisodePlayer({
           });
           hlsRecoveryControllerRef.current = recoveryController;
           hlsRecoveryCleanupRef.current = recoveryController.dispose;
+          seekStallRecoveryRef.current = isMywallpaperSource
+            ? createSeekStallRecoveryController({
+                hls,
+                getCurrentTime: () => videoRef.current?.currentTime ?? 0,
+                isPaused: () => Boolean(videoRef.current?.paused),
+                onRecovery: ({ attempt, maxAttempts, targetTime, reason }) => {
+                  pendingHlsRecoveryRef.current = 'network';
+                  console.warn(
+                    `[Hikari Player Telemetry][MyWallpaper] Recuperação de stall pós-seek (${attempt}/${maxAttempts}, motivo=${reason}, tempo=${targetTime.toFixed(2)}s).`
+                  );
+                },
+              })
+            : null;
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (cancelled) return;
@@ -1519,11 +1555,11 @@ export function EpisodePlayer({
             if (isFastStartupSource) {
               setIsLoadingSource(false);
             }
-            if (isBCdnSource) {
+            if (isTrackedHlsSource) {
               const fwd = getForwardBufferSeconds(el.buffered, el.currentTime);
               const afterSeek = segmentTelemetry?.getSnapshot().loadedAfterSeekCount ?? 0;
               if (afterSeek > 0 && afterSeek <= 3) {
-                console.info('[Hikari Player Telemetry][B-CDN] Buffer pós-seek', {
+                console.info(`[Hikari Player Telemetry][${telemetryTag}] Buffer pós-seek`, {
                   currentTime: Number(el.currentTime.toFixed(2)),
                   forwardBufferSec: Number(fwd.toFixed(2)),
                   loadedAfterSeek: afterSeek,
@@ -1553,8 +1589,7 @@ export function EpisodePlayer({
                 url: data.frag?.url,
               });
               if (isFirst || rec.isDuplicate || rec.isRetry) {
-                const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
-                console.info(`[Hikari Player Telemetry][${tag}] Segmento iniciando`, {
+                console.info(`[Hikari Player Telemetry][${telemetryTag}] Segmento iniciando`, {
                   key: rec.key,
                   origin: rec.origin,
                   mode: rec.deliveryMode,
@@ -1611,7 +1646,7 @@ export function EpisodePlayer({
                 url: data.frag?.url,
                 bytes: fragBytes,
               });
-              if (isBCdnSource) {
+              if (isTrackedHlsSource) {
                 bcdnFragLoadedCountRef.current += 1;
                 const snap = segmentTelemetry.getSnapshot();
                 const shouldLog =
@@ -1620,7 +1655,7 @@ export function EpisodePlayer({
                   (rec.durationMs !== null && rec.durationMs > 1500) ||
                   rec.isRetry;
                 if (shouldLog) {
-                  console.info('[Hikari Player Telemetry][B-CDN] Segmento carregado', {
+                  console.info(`[Hikari Player Telemetry][${telemetryTag}] Segmento carregado`, {
                     key: rec.key,
                     origin: rec.origin,
                     mode: rec.deliveryMode,
@@ -1726,8 +1761,7 @@ export function EpisodePlayer({
                 isTimeout,
                 httpStatus: diagnostic.httpCode,
               });
-              const tag = isBCdnSource ? 'B-CDN' : 'AniStream';
-              console.warn(`[Hikari Player Telemetry][${tag}] Erro de segmento`, {
+              console.warn(`[Hikari Player Telemetry][${telemetryTag}] Erro de segmento`, {
                 key: rec.key,
                 origin: rec.origin,
                 mode: rec.deliveryMode,
@@ -1739,8 +1773,8 @@ export function EpisodePlayer({
             }
 
             if (!data.fatal) {
-              if (isBCdnSource) {
-                console.warn('[Hikari Player Telemetry][B-CDN] Erro não fatal HLS.js', {
+              if (isTrackedHlsSource) {
+                console.warn(`[Hikari Player Telemetry][${telemetryTag}] Erro não fatal HLS.js`, {
                   category: diagnostic.category,
                   type: diagnostic.type,
                   details: diagnostic.details,
@@ -1921,7 +1955,12 @@ export function EpisodePlayer({
 
       // Cancela qualquer retry agendado da posição anterior para não interferir no novo seek
       hlsRecoveryControllerRef.current?.cancelPendingRetry();
-      if (activeSourceRef.current?.provider === 'bcdn') {
+      seekStallRecoveryRef.current?.arm('seek', clamped);
+      if (
+        activeSourceRef.current?.provider === 'bcdn' ||
+        activeSourceRef.current?.provider === 'mywallpaper'
+      ) {
+        const tag = activeSourceRef.current.provider === 'bcdn' ? 'B-CDN' : 'MyWallpaper';
         const bufferBeforeSeek = getForwardBufferSeconds(video.buffered, video.currentTime);
         bcdnPostSeekMonitorRef.current = {
           targetTime: clamped,
@@ -1929,7 +1968,7 @@ export function EpisodePlayer({
           stalled: false,
           logged15s: false,
         };
-        console.info('[Hikari Player Telemetry][B-CDN] Seek iniciado', {
+        console.info(`[Hikari Player Telemetry][${tag}] Seek iniciado`, {
           fromTime: Number(video.currentTime.toFixed(2)),
           targetTime: Number(clamped.toFixed(2)),
           forwardBufferBeforeSec: Number(bufferBeforeSeek.toFixed(2)),
@@ -3137,15 +3176,20 @@ export function EpisodePlayer({
                 isBufferingRef.current = false;
                 syncBufferedSegments(e.currentTarget);
                 emitRemoteControlVideoDiagnostic('playing', e.currentTarget, false);
+                seekStallRecoveryRef.current?.reset();
                 if (seekStartTimeRef.current !== null) {
                   const seekToPlayingMs = performance.now() - seekStartTimeRef.current;
-                  if (activeSourceRef.current?.provider === 'bcdn') {
+                  if (
+                    activeSourceRef.current?.provider === 'bcdn' ||
+                    activeSourceRef.current?.provider === 'mywallpaper'
+                  ) {
+                    const tag = activeSourceRef.current.provider === 'bcdn' ? 'B-CDN' : 'MyWallpaper';
                     const segSnap = segmentTelemetryRef.current?.getSnapshot();
                     const monitor = bcdnPostSeekMonitorRef.current;
                     if (monitor && monitor.resumedAtTime === null) {
                       monitor.resumedAtTime = e.currentTarget.currentTime;
                     }
-                    console.info('[Hikari Player Telemetry][B-CDN] Seek', {
+                    console.info(`[Hikari Player Telemetry][${tag}] Seek`, {
                       seekToPlayingMs: Math.round(seekToPlayingMs),
                       forwardBufferSec: Number(
                         getForwardBufferSeconds(
@@ -3166,9 +3210,11 @@ export function EpisodePlayer({
                 if (!hasPlaybackStartedRef.current) {
                   hasPlaybackStartedRef.current = true;
                   if (bcdnStartupTrackerRef.current) {
+                    const tag =
+                      activeSourceRef.current?.provider === 'mywallpaper' ? 'MyWallpaper' : 'B-CDN';
                     bcdnStartupTrackerRef.current.markPlaybackStarted(performance.now());
                     const segSnap = segmentTelemetryRef.current?.getSnapshot();
-                    console.info('[Hikari Player Telemetry][B-CDN] Startup', {
+                    console.info(`[Hikari Player Telemetry][${tag}] Startup`, {
                       ...bcdnStartupTrackerRef.current.getSnapshot(),
                       retryCount: segSnap?.retryCount ?? 0,
                       timeoutCount: segSnap?.timeoutCount ?? 0,
@@ -3231,14 +3277,21 @@ export function EpisodePlayer({
               onWaiting={(e) => {
                 setIsLoadingSource(true);
                 syncBufferedSegments(e.currentTarget);
-                if (activeSourceRef.current?.provider === 'bcdn') {
+                if (
+                  activeSourceRef.current?.provider === 'bcdn' ||
+                  activeSourceRef.current?.provider === 'mywallpaper'
+                ) {
+                  const tag = activeSourceRef.current.provider === 'bcdn' ? 'B-CDN' : 'MyWallpaper';
                   const v = e.currentTarget;
                   const hls = hlsInstanceRef.current;
                   const segSnap = segmentTelemetryRef.current?.getSnapshot();
                   if (bcdnPostSeekMonitorRef.current) {
                     bcdnPostSeekMonitorRef.current.stalled = true;
                   }
-                  console.warn('[Hikari Player Telemetry][B-CDN] Waiting/Stall', {
+                  if (activeSourceRef.current.provider === 'mywallpaper' && !v.paused) {
+                    seekStallRecoveryRef.current?.arm('waiting', v.currentTime);
+                  }
+                  console.warn(`[Hikari Player Telemetry][${tag}] Waiting/Stall`, {
                     currentTime: Number(v.currentTime.toFixed(2)),
                     forwardBufferSec: Number(
                       getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)
@@ -3279,7 +3332,14 @@ export function EpisodePlayer({
                 if (!v.paused && !isPlaying) {
                   setIsPlaying(true);
                 }
-                if (activeSourceRef.current?.provider === 'bcdn') {
+                if (!v.paused && seekStallRecoveryRef.current?.isArmed() && v.readyState >= 3) {
+                  seekStallRecoveryRef.current.reset();
+                }
+                if (
+                  activeSourceRef.current?.provider === 'bcdn' ||
+                  activeSourceRef.current?.provider === 'mywallpaper'
+                ) {
+                  const tag = activeSourceRef.current.provider === 'bcdn' ? 'B-CDN' : 'MyWallpaper';
                   const monitor = bcdnPostSeekMonitorRef.current;
                   if (
                     monitor &&
@@ -3289,7 +3349,7 @@ export function EpisodePlayer({
                   ) {
                     monitor.logged15s = true;
                     const segSnap = segmentTelemetryRef.current?.getSnapshot();
-                    console.info('[Hikari Player Telemetry][B-CDN] Post-seek 15s', {
+                    console.info(`[Hikari Player Telemetry][${tag}] Post-seek 15s`, {
                       continuousWithoutStall: !monitor.stalled,
                       forwardBufferSec: Number(
                         getForwardBufferSeconds(v.buffered, v.currentTime).toFixed(2)

@@ -351,6 +351,24 @@ export function isBCdnHost(hostname: string): boolean {
   return lower.endsWith('.b-cdn.net') && lower.length > '.b-cdn.net'.length;
 }
 
+export function isMywallpaperHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!lower) return false;
+  return lower === 'mywallpaper-4k-image.net' || lower.endsWith('.mywallpaper-4k-image.net');
+}
+
+export function isMywallpaperUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const { cleanUrl } = parseSourceUrlWithPipes(rawUrl);
+    const parsed = new URL(cleanUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return isMywallpaperHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function isBCdnUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
   try {
@@ -938,6 +956,11 @@ export function normalizeVideoSource(
       provider = 'bcdn';
       formatLabel = 'B-CDN · HLS';
       needsProxy = hasCustomPipeHeaders;
+      requiresServerResolve = false;
+    } else if (isMywallpaperHost(host) && kind === 'hls') {
+      provider = 'mywallpaper';
+      formatLabel = 'Stream · HLS';
+      needsProxy = true;
       requiresServerResolve = false;
     } else if (kind === 'hls') {
       provider = 'hls';

@@ -5,6 +5,7 @@ import {
   isDirectMediaUrl,
   isLatencywriterUplinkUrl,
   isMaximaimgHost,
+  isMywallpaperHost,
   resolveLatencywriterAuthorizedUrl,
   validateHttpUrl,
 } from '@/lib/video-sources';
@@ -85,6 +86,19 @@ export function isDirectBCdnHlsSource(
   }
 }
 
+export function isMywallpaperHlsSource(
+  source: AniStreamSourceCandidate | null | undefined
+): boolean {
+  if (!source) return false;
+  return (
+    source.provider === 'mywallpaper' &&
+    source.kind === 'hls' &&
+    !source.requiresServerResolve &&
+    Boolean(source.playUrl?.trim()) &&
+    !hasDirectMediaCandidate(source)
+  );
+}
+
 export function getActiveSourcePreconnectLinks(
   sources: readonly AniStreamSourceCandidate[] | null | undefined
 ): ResourceHintLink[] {
@@ -95,13 +109,16 @@ export function getActiveSourcePreconnectLinks(
       { rel: 'dns-prefetch', href: ANISTREAM_ORIGIN },
     ];
   }
-  if (isDirectBCdnHlsSource(active) && active) {
+  if ((isDirectBCdnHlsSource(active) || (isMywallpaperHlsSource(active) && !active?.needsProxy)) && active) {
     try {
       const origin = new URL(active.playUrl).origin;
-      return [
-        { rel: 'preconnect', href: origin, crossOrigin: 'anonymous' },
-        { rel: 'dns-prefetch', href: origin },
-      ];
+      if (isBCdnHost(new URL(active.playUrl).hostname) || isMywallpaperHost(new URL(active.playUrl).hostname)) {
+        return [
+          { rel: 'preconnect', href: origin, crossOrigin: 'anonymous' },
+          { rel: 'dns-prefetch', href: origin },
+        ];
+      }
+      return [];
     } catch {
       return [];
     }
@@ -295,6 +312,83 @@ export const BCDN_HLS_CONFIG = {
 
 export const BCDN_MAX_RECOVERY_RETRIES = 1;
 
+// Políticas explícitas do HLS.js v1.7.x para *.mywallpaper-4k-image.net.
+// Priorizam TTFB baixo em manifesto/playlist (4.5s), falha rápida em segmentos travados (5.5s TTFB / 18s carga)
+// e retries curtos para 429/5xx/timeouts sem ultrapassar dezenas de segundos em seeks.
+export const MYWALLPAPER_HLS_LOAD_POLICIES: AniStreamHlsLoadPolicies = {
+  manifestLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 4500,
+      maxLoadTimeMs: 9000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 2,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 800,
+      },
+    },
+  },
+  playlistLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 4500,
+      maxLoadTimeMs: 9000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 2,
+        retryDelayMs: 250,
+        maxRetryDelayMs: 800,
+      },
+    },
+  },
+  fragLoadPolicy: {
+    default: {
+      maxTimeToFirstByteMs: 5500,
+      maxLoadTimeMs: 18000,
+      timeoutRetry: {
+        maxNumRetry: 1,
+        retryDelayMs: 200,
+        maxRetryDelayMs: 200,
+      },
+      errorRetry: {
+        maxNumRetry: 2,
+        retryDelayMs: 300,
+        maxRetryDelayMs: 1200,
+      },
+    },
+  },
+};
+
+export const MYWALLPAPER_HLS_CONFIG = {
+  testBandwidth: false,
+  capLevelToPlayerSize: true,
+  startFragPrefetch: true,
+  progressive: true,
+  backBufferLength: 15,
+  maxBufferLength: 18,
+  maxMaxBufferLength: 36,
+  maxBufferSize: 30 * 1000 * 1000,
+  maxBufferHole: 0.5,
+  maxFragLookUpTolerance: 0.25,
+  maxLoadingDelay: 2,
+  maxStarvationDelay: 2,
+  highBufferWatchdogPeriod: 2,
+  abrEwmaDefaultEstimate: 8e5,
+  abrBandWidthFactor: 0.85,
+  abrBandWidthUpFactor: 0.7,
+  nudgeOffset: 0.1,
+  nudgeMaxRetry: 5,
+} as const;
+
+export const MYWALLPAPER_MAX_RECOVERY_RETRIES = 2;
+
 // Políticas globais explícitas do HLS.js v1.7.x para todas as fontes HLS sem perfil dedicado
 // (substituem opções legadas *LoadingTimeOut ignoradas pelo HLS.js v1.7.x).
 // Evita defaults excessivos (manifest TTFB Infinity, frag maxLoadTime 120s, 4 timeout + 6 error retries).
@@ -397,6 +491,14 @@ export function getHlsConfigForProvider(
       ...BCDN_HLS_LOAD_POLICIES,
     };
   }
+  if (provider === 'mywallpaper') {
+    return {
+      ...DEFAULT_HLS_CONFIG,
+      ...startPos,
+      ...MYWALLPAPER_HLS_CONFIG,
+      ...MYWALLPAPER_HLS_LOAD_POLICIES,
+    };
+  }
   return {
     ...DEFAULT_HLS_CONFIG,
     ...startPos,
@@ -483,6 +585,8 @@ export function createBCdnStartupTracker(playStartedAtMs: number | null) {
     },
   };
 }
+
+export const createHlsStartupTracker = createBCdnStartupTracker;
 
 export function getSafeRequestOrigin(rawUrl: string | undefined | null): string {
   if (!rawUrl) return 'unknown';
@@ -782,6 +886,7 @@ export type HlsErrorCategory =
   | 'auth_forbidden'
   | 'waf_blocked'
   | 'not_found'
+  | 'rate_limited'
   | 'server_error'
   | 'timeout'
   | 'manifest_load_error'
@@ -1101,6 +1206,15 @@ export function classifyHlsError(input: HlsErrorInput): HlsDiagnosticInfo {
     };
   }
 
+  if (httpCode === 429) {
+    return {
+      ...baseMeta,
+      category: 'rate_limited',
+      errorCode: 'http_429',
+      userMessage: 'O servidor da fonte limitou temporariamente as requisições (HTTP 429).',
+    };
+  }
+
   if (httpCode !== null && httpCode >= 500) {
     return {
       ...baseMeta,
@@ -1368,6 +1482,7 @@ export function createHlsMasterPlaylistBlobUrl(
 function shouldFallbackToDirectOnCategory(category: HlsErrorCategory): boolean {
   return (
     category === 'auth_forbidden' ||
+    category === 'rate_limited' ||
     category === 'server_error' ||
     category === 'timeout' ||
     category === 'manifest_load_error' ||
@@ -1480,6 +1595,7 @@ export function decideHlsErrorAction(params: {
     diagnostic.category === 'key_load_error' ||
     diagnostic.category === 'segment_load_error' ||
     diagnostic.category === 'timeout' ||
+    diagnostic.category === 'rate_limited' ||
     diagnostic.category === 'server_error';
 
   if (isRetryableTransient && networkRetriesUsed < maxNetworkRetries) {
@@ -1688,5 +1804,111 @@ export function createHlsRecoveryController(options: CreateHlsRecoveryController
       mediaRecoveriesUsed,
       hasPendingRetry: pendingRetryTimer !== null,
     }),
+  };
+}
+
+export interface SeekStallRecoveryOptions {
+  hls: {
+    startLoad: (startPosition?: number, skipSeek?: boolean) => void;
+    stopLoad?: () => void;
+  };
+  getCurrentTime: () => number;
+  isPaused?: () => boolean;
+  maxAttempts?: number;
+  delaysMs?: readonly number[];
+  onRecovery?: (info: { attempt: number; maxAttempts: number; targetTime: number; reason: string }) => void;
+  timers?: HlsTimerApi;
+}
+
+export const DEFAULT_SEEK_STALL_DELAYS_MS = [1500, 3000] as const;
+
+export function createSeekStallRecoveryController(options: SeekStallRecoveryOptions) {
+  const timers: HlsTimerApi = options.timers ?? {
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+  };
+  const delays = options.delaysMs ?? DEFAULT_SEEK_STALL_DELAYS_MS;
+  const maxAttempts = options.maxAttempts ?? delays.length;
+
+  let disposed = false;
+  let attempts = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastReason = 'stall';
+  let armedTargetTime: number | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      timers.clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = (reason: string, targetTime?: number) => {
+    if (disposed || options.isPaused?.() || attempts >= maxAttempts) return;
+    if (typeof targetTime === 'number' && Number.isFinite(targetTime) && targetTime >= 0) {
+      armedTargetTime = targetTime;
+    }
+    lastReason = reason;
+    clearTimer();
+    const delayMs = delays[Math.min(attempts, delays.length - 1)] ?? 1500;
+    timer = timers.setTimeout(() => {
+      timer = null;
+      if (disposed || options.isPaused?.() || attempts >= maxAttempts) return;
+      attempts += 1;
+      const resumePos =
+        armedTargetTime !== null && Number.isFinite(armedTargetTime) && armedTargetTime >= 0
+          ? armedTargetTime
+          : options.getCurrentTime();
+      options.onRecovery?.({
+        attempt: attempts,
+        maxAttempts,
+        targetTime: resumePos,
+        reason: lastReason,
+      });
+      try {
+        options.hls.stopLoad?.();
+      } catch {
+        // Ignora erro ao abortar requisição antiga
+      }
+      try {
+        options.hls.startLoad(resumePos, true);
+      } catch {
+        try {
+          options.hls.startLoad(resumePos);
+        } catch {
+          // Ignora erro caso instância HLS tenha sido encerrada
+        }
+      }
+      if (attempts < maxAttempts) {
+        scheduleNext(lastReason, resumePos);
+      }
+    }, delayMs);
+  };
+
+  const reset = () => {
+    clearTimer();
+    attempts = 0;
+    armedTargetTime = null;
+  };
+
+  const arm = (reason: string, targetTime?: number) => {
+    if (disposed) return;
+    if (reason === 'seek') {
+      reset();
+    }
+    scheduleNext(reason, targetTime);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    reset();
+  };
+
+  return {
+    arm,
+    reset,
+    dispose,
+    isArmed: () => timer !== null,
+    getAttempts: () => attempts,
   };
 }
