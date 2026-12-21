@@ -362,4 +362,3 @@ export function verifyAdminRequest(request: Request): {
   const authenticated = Boolean(verifySessionToken(token));
   return { authenticated, sameOrigin };
 }
-
