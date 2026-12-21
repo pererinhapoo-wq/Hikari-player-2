@@ -217,6 +217,7 @@ function normalizeVercelHostOrigin(rawHost: string | null | undefined): string |
 }
 
 export const CANONICAL_PUBLIC_ORIGIN = 'https://hikariplayer.cc.cd';
+export const CLOUDFLARE_WORKER_ORIGIN = 'https://hikari-player-2.nexaweeb.workers.dev';
 
 export function getCanonicalAllowedOrigins(): string[] {
   const origins = new Set<string>();
@@ -231,9 +232,8 @@ export function getCanonicalAllowedOrigins(): string[] {
     origins.add(configuredAppOrigin);
   }
 
-  // O domínio canônico de produção deve permanecer permitido mesmo quando
-  // PLAYER_PUBLIC_BASE_URL não está definido ou aponta para o domínio padrão da Vercel.
   origins.add(CANONICAL_PUBLIC_ORIGIN);
+  origins.add(CLOUDFLARE_WORKER_ORIGIN);
 
   const vercelEnv = process.env.VERCEL_ENV?.trim().toLowerCase();
   const hasExplicitConfiguredOrigin = Boolean(configuredPublicOrigin || configuredAppOrigin);
