@@ -176,6 +176,11 @@ import {
   extractPrefixFromPlayerricasName,
   isR2SignedUrl,
 } from '@/lib/r2-resolver';
+import {
+  ADMIN_POLL_INTERVAL_MS,
+  ADMIN_POLL_MAX_BACKOFF_MS,
+  createVisibilityAwarePoller,
+} from '@/lib/admin-polling';
 
 export const Route = createFileRoute('/admin')({
   validateSearch: parseAdminSearch,
@@ -548,7 +553,6 @@ function AdminPage() {
   const [muxBusy, setMuxBusy] = useState(false);
   const [muxError, setMuxError] = useState<string | null>(null);
   const [muxCopiedKey, setMuxCopiedKey] = useState<string | null>(null);
-  const muxPollTimerRef = useRef<number | null>(null);
 
   // Gumlet Import state
   const [gumletModalOpen, setGumletModalOpen] = useState(false);
@@ -559,38 +563,41 @@ function AdminPage() {
   const [gumletBusy, setGumletBusy] = useState(false);
   const [gumletError, setGumletError] = useState<string | null>(null);
 
+  const isGumletModalTerminal =
+    gumletStatus === 'ready' || gumletStatus === 'errored' || gumletStatus === 'failed';
+
   useEffect(() => {
-    if (!gumletAssetId || gumletStatus === 'ready' || gumletStatus === 'errored' || gumletStatus === 'failed') {
+    if (!gumletAssetId || isGumletModalTerminal) {
       return;
     }
-    let active = true;
-    const poll = async () => {
-      try {
+
+    const poller = createVisibilityAwarePoller({
+      immediate: false,
+      intervalMs: ADMIN_POLL_INTERVAL_MS,
+      maxBackoffMs: ADMIN_POLL_MAX_BACKOFF_MS,
+      task: async ({ isActive }) => {
         const res = await adminGetGumletAssetStatusFn({ data: { assetId: gumletAssetId } });
-        if (!active) return;
-        if (res.ok && res.status) {
+        if (!isActive()) return { ok: true, done: true };
+        if (!res.ok) return { ok: false };
+        if (res.status) {
           setGumletStatus(res.status);
           if (res.playbackUrl) {
             setGumletPlaybackUrl(res.playbackUrl);
           }
           if (res.status === 'ready' || res.status === 'errored' || res.status === 'failed') {
             setGumletBusy(false);
-            return;
+            return { ok: true, done: true };
           }
         }
-      } catch {}
+        return { ok: true };
+      },
+    });
 
-      if (active) {
-        window.setTimeout(poll, 4000);
-      }
-    };
-
-    const timer = window.setTimeout(poll, 4000);
+    poller.start();
     return () => {
-      active = false;
-      window.clearTimeout(timer);
+      poller.stop();
     };
-  }, [gumletAssetId, gumletStatus]);
+  }, [gumletAssetId, isGumletModalTerminal]);
 
   const handleStartGumletImport = async () => {
     setGumletError(null);
@@ -643,10 +650,30 @@ function AdminPage() {
     >
   >({});
 
+  const gumletMirrorJobsRef = useRef(gumletMirrorJobs);
+  gumletMirrorJobsRef.current = gumletMirrorJobs;
+  const checkedGumletStatusRef = useRef<Set<string>>(new Set());
+
+  const activeGumletJobKey = useMemo(() => {
+    return Object.entries(gumletMirrorJobs)
+      .filter(
+        ([, job]) =>
+          job.busy &&
+          job.assetId &&
+          job.status !== 'ready' &&
+          job.status !== 'errored' &&
+          job.status !== 'failed'
+      )
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([epId, job]) => `${epId}:${job.assetId}`)
+      .join('|');
+  }, [gumletMirrorJobs]);
+
   const handleStartEpisodeGumletImport = async (ep: EpisodeDto) => {
     const url = (gumletMirrorInputs[ep.id] ?? '').trim();
     if (!url) return;
 
+    checkedGumletStatusRef.current.add(ep.id);
     setGumletMirrorJobs((prev) => ({
       ...prev,
       [ep.id]: { assetId: '', status: 'queued', busy: true, progressPercent: 0 },
@@ -674,16 +701,21 @@ function AdminPage() {
     }
   };
 
-  // Restaura status salvo da Gumlet quando o painel de Espelho do episódio é aberto
+  // Restaura status salvo da Gumlet uma única vez por episódio quando o painel de Espelho é aberto
   useEffect(() => {
     if (!openMirrorEpisodeId) return;
     const epId = openMirrorEpisodeId;
-    if (gumletMirrorJobs[epId]) return;
+    if (gumletMirrorJobsRef.current[epId] || checkedGumletStatusRef.current.has(epId)) return;
 
+    checkedGumletStatusRef.current.add(epId);
     let active = true;
     void adminGetEpisodeGumletStatusFn({ data: { episodeId: epId } })
       .then((res) => {
-        if (!active || !res.ok || !res.asset) return;
+        if (!res.ok) {
+          checkedGumletStatusRef.current.delete(epId);
+          return;
+        }
+        if (!active || !res.asset) return;
         const asset = res.asset;
         const status = String(asset.status || 'unknown');
         const isReady = status === 'ready';
@@ -706,88 +738,114 @@ function AdminPage() {
           }));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        checkedGumletStatusRef.current.delete(epId);
+      });
 
     return () => {
       active = false;
     };
-  }, [openMirrorEpisodeId, gumletMirrorJobs]);
+  }, [openMirrorEpisodeId]);
 
   useEffect(() => {
-    const activeEntries = Object.entries(gumletMirrorJobs).filter(
-      ([_, job]) => job.busy && job.assetId && job.status !== 'ready' && job.status !== 'errored' && job.status !== 'failed'
-    );
-    if (activeEntries.length === 0) return;
+    if (!activeGumletJobKey) return;
 
-    let active = true;
-    const pollAll = async () => {
-      for (const [epId, job] of activeEntries) {
-        if (!active) break;
-        try {
-          const res = await adminPollEpisodeGumletStatusFn({ data: { episodeId: epId, assetId: job.assetId } });
-          if (!active) break;
-          if (res.ok && res.status) {
-            const isReady = res.status === 'ready';
-            const isErr = res.status === 'errored' || res.status === 'failed';
-            setGumletMirrorJobs((prev) => ({
-              ...prev,
-              [epId]: {
-                assetId: job.assetId,
-                status: res.status,
-                playbackUrl: res.playbackUrl,
-                progressPercent: res.progressPercent,
-                error: isErr ? (res.error || 'Erro no processamento da Gumlet.') : undefined,
-                busy: !isReady && !isErr,
-              },
-            }));
-            if (isReady) {
-              void router.invalidate();
+    const poller = createVisibilityAwarePoller({
+      immediate: false,
+      intervalMs: ADMIN_POLL_INTERVAL_MS,
+      maxBackoffMs: ADMIN_POLL_MAX_BACKOFF_MS,
+      task: async ({ isActive }) => {
+        const activeEntries = Object.entries(gumletMirrorJobsRef.current).filter(
+          ([, job]) =>
+            job.busy &&
+            job.assetId &&
+            job.status !== 'ready' &&
+            job.status !== 'errored' &&
+            job.status !== 'failed'
+        );
+        if (activeEntries.length === 0) {
+          return { ok: true, done: true };
+        }
+
+        let anyReady = false;
+        let hadError = false;
+
+        for (const [epId, job] of activeEntries) {
+          if (!isActive()) return { ok: true, done: true };
+          try {
+            const res = await adminPollEpisodeGumletStatusFn({
+              data: { episodeId: epId, assetId: job.assetId },
+            });
+            if (!isActive()) return { ok: true, done: true };
+            if (!res.ok) {
+              hadError = true;
+              continue;
             }
+            if (res.status) {
+              const isReady = res.status === 'ready';
+              const isErr = res.status === 'errored' || res.status === 'failed';
+              setGumletMirrorJobs((prev) => ({
+                ...prev,
+                [epId]: {
+                  assetId: job.assetId,
+                  status: res.status,
+                  playbackUrl: res.playbackUrl,
+                  progressPercent: res.progressPercent,
+                  error: isErr ? (res.error || 'Erro no processamento da Gumlet.') : undefined,
+                  busy: !isReady && !isErr,
+                },
+              }));
+              if (isReady) {
+                anyReady = true;
+              }
+            }
+          } catch {
+            hadError = true;
           }
-        } catch {}
-      }
-    };
+        }
 
-    const timer = window.setTimeout(pollAll, 4000);
+        if (anyReady && isActive()) {
+          void router.invalidate();
+        }
+
+        return { ok: !hadError };
+      },
+    });
+
+    poller.start();
     return () => {
-      active = false;
-      window.clearTimeout(timer);
+      poller.stop();
     };
-  }, [gumletMirrorJobs, router]);
+  }, [activeGumletJobKey, router]);
 
   useEffect(() => {
     if (!muxJobId) return;
-    let active = true;
 
-    const poll = async () => {
-      try {
+    const poller = createVisibilityAwarePoller({
+      immediate: true,
+      intervalMs: ADMIN_POLL_INTERVAL_MS,
+      maxBackoffMs: ADMIN_POLL_MAX_BACKOFF_MS,
+      task: async ({ isActive }) => {
         const res = await adminGetMuxMirrorJobStatusFn({ data: { jobId: muxJobId } });
-        if (!active) return;
-        if (res.ok && res.job) {
+        if (!isActive()) return { ok: true, done: true };
+        if (!res.ok) return { ok: false };
+        if (res.job) {
           setMuxJobData(res.job);
           if (res.job.status === 'ready' || res.job.status === 'failed') {
             setMuxBusy(false);
             if (res.job.status === 'ready') {
               void router.invalidate();
             }
-            return;
+            return { ok: true, done: true };
           }
         }
-      } catch {}
+        return { ok: true };
+      },
+    });
 
-      if (active) {
-        muxPollTimerRef.current = window.setTimeout(poll, 4000);
-      }
-    };
-
-    void poll();
-
+    poller.start();
     return () => {
-      active = false;
-      if (muxPollTimerRef.current !== null) {
-        window.clearTimeout(muxPollTimerRef.current);
-        muxPollTimerRef.current = null;
-      }
+      poller.stop();
     };
   }, [muxJobId, router]);
 
@@ -1637,6 +1695,14 @@ function AdminPage() {
     setShowDiagnostic(false);
     setDiagnostic(null);
     setDiagnosticError(null);
+    checkedGumletStatusRef.current.clear();
+    setGumletMirrorJobs({});
+    setGumletAssetId(null);
+    setGumletStatus(null);
+    setGumletBusy(false);
+    setMuxJobId(null);
+    setMuxJobData(null);
+    setMuxBusy(false);
     if (activeView !== 'library') {
       await navigate({ to: '/admin', search: {}, replace: true });
     }

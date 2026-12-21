@@ -99,12 +99,13 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
     expect(summary.averageInitialLoadMs).toBe(180);
     expect(summary.averageStartupMs).toBe(320);
     expect(summary.topErrorCategories).toEqual([]);
-    // Enviado em lote nos marcos (playback_started e playback_completed), apenas 2 envios
-    expect(sentBatches).toHaveLength(2);
-    expect(sentBatches[0]).toHaveLength(3);
-    expect(sentBatches[1]).toHaveLength(1);
+    // Reprodução normal mantém o registro local, mas NÃO dispara envios automáticos ao Worker
+    expect(sentBatches).toHaveLength(0);
+    collector.flushCritical();
+    expect(sentBatches).toHaveLength(0);
 
     collector.dispose();
+    expect(sentBatches).toHaveLength(0);
   });
 
   it('2. identifica eventos de buffering corretamente e contabiliza por categoria de fonte', () => {
@@ -328,7 +329,12 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
   });
 
   it('5. identifica failover, troca de fonte e falha definitiva da reprodução', () => {
-    const collector = createPlaybackDiagnosticsCollector({ transport: vi.fn() });
+    const sentBatches: unknown[][] = [];
+    const collector = createPlaybackDiagnosticsCollector({
+      transport: (events) => {
+        sentBatches.push(events);
+      },
+    });
 
     collector.record({
       type: 'playback_started',
@@ -337,6 +343,8 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
       deliveryMode: 'proxy',
       durationMs: 300,
     });
+    expect(sentBatches).toHaveLength(0);
+
     collector.record({
       type: 'failover',
       slot: 1,
@@ -365,6 +373,11 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
     expect(summary.failoverCount).toBe(1);
     expect(summary.fatalFailures).toBe(1);
     expect(summary.failureRate).toBe(1);
+    // failover, source_switch (failover) e fatal_playback_failure são enviados imediatamente
+    expect(sentBatches).toHaveLength(3);
+    collector.flushCritical();
+    // Eventos já enviados não são reenviados em pagehide
+    expect(sentBatches).toHaveLength(3);
     collector.dispose();
   });
 
@@ -504,7 +517,7 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
     expect(badRes.status).toBe(400);
   });
 
-  it('9. garante envio em lote sem requisições por segmento, limite de memória e painel admin protegido', async () => {
+  it('9. elimina envio periódico, envia apenas falhas críticas em lote, respeita limite de memória e protege painel admin', async () => {
     vi.useFakeTimers();
     try {
       const transportSpy = vi.fn();
@@ -513,7 +526,7 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
         transport: transportSpy,
       });
 
-      // Eventos intermediários (ex.: buffering, retry) aguardam batch sem disparar 1 fetch por evento
+      // Eventos de reprodução normal (incluindo playback_started, buffering e source_switch manual) não criam timer nem enviam
       collector.record({
         type: 'play_clicked',
         slot: 1,
@@ -527,9 +540,6 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
         deliveryMode: 'direct',
         durationMs: 250,
       });
-      expect(transportSpy).not.toHaveBeenCalled();
-
-      // Marco playback_started dispara 1 único lote consolidado
       collector.record({
         type: 'playback_started',
         slot: 1,
@@ -537,10 +547,49 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
         deliveryMode: 'direct',
         durationMs: 310,
       });
-      expect(transportSpy).toHaveBeenCalledTimes(1);
-      expect(transportSpy.mock.calls[0][0]).toHaveLength(3);
+      collector.record({
+        type: 'source_switch',
+        slot: 2,
+        sourceCategory: 'mp4_direct',
+        deliveryMode: 'direct',
+        fromSlot: 1,
+        toSlot: 2,
+        switchReason: 'manual',
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(transportSpy).not.toHaveBeenCalled();
 
+      // pagehide/flushCritical sem eventos críticos pendentes não dispara rede
+      collector.flushCritical();
+      expect(transportSpy).not.toHaveBeenCalled();
+
+      // Falha crítica dispara 1 lote consolidado (com o contexto anterior) e não duplica em pagehide/dispose
+      collector.record({
+        type: 'fatal_playback_failure',
+        slot: 2,
+        sourceCategory: 'mp4_direct',
+        deliveryMode: 'direct',
+        errorCode: 'all_sources_failed',
+      });
+      expect(transportSpy).toHaveBeenCalledTimes(1);
+      expect(transportSpy.mock.calls[0][0]).toEqual([
+        expect.objectContaining({ type: 'fatal_playback_failure' }),
+      ]);
+
+      // Evento crítico duplicado na mesma janela é ignorado
+      collector.record({
+        type: 'fatal_playback_failure',
+        slot: 2,
+        sourceCategory: 'mp4_direct',
+        deliveryMode: 'direct',
+        errorCode: 'all_sources_failed',
+      });
+      expect(transportSpy).toHaveBeenCalledTimes(1);
+
+      collector.flushCritical();
       collector.dispose();
+      expect(transportSpy).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -575,6 +624,49 @@ describe('Hikari Player — Diagnóstico de falhas e estabilidade do streaming',
       'utf8'
     );
     expect(playerSource).toContain('createPlaybackDiagnosticsCollector');
+    expect(playerSource).toContain('flushCritical()');
     expect(playerSource).toContain('enableWorker: true');
+  });
+
+  it('10. envia source_switch de fallback e inclui contexto recente sem reenviar eventos após falha crítica', () => {
+    const sentBatches: unknown[][] = [];
+    const collector = createPlaybackDiagnosticsCollector({
+      transport: (events) => {
+        sentBatches.push(events);
+      },
+    });
+
+    collector.record({
+      type: 'play_clicked',
+      slot: 1,
+      sourceCategory: 'hls_m3u8',
+      deliveryMode: 'direct',
+    });
+    collector.record({
+      type: 'network_error',
+      slot: 1,
+      sourceCategory: 'hls_m3u8',
+      deliveryMode: 'direct',
+      errorCode: 'network_error',
+    });
+    expect(sentBatches).toHaveLength(0);
+    expect(collector.getPendingCount()).toBe(2);
+
+    collector.record({
+      type: 'source_switch',
+      slot: 1,
+      sourceCategory: 'proxy',
+      deliveryMode: 'proxy',
+      fromSlot: 1,
+      toSlot: 1,
+      switchReason: 'proxy_fallback',
+    });
+    expect(sentBatches).toHaveLength(1);
+    expect(sentBatches[0]).toHaveLength(3);
+    expect(collector.getPendingCount()).toBe(0);
+
+    collector.flushCritical();
+    collector.dispose();
+    expect(sentBatches).toHaveLength(1);
   });
 });

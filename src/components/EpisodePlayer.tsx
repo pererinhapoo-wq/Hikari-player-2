@@ -19,6 +19,11 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildBunnyResolutionCacheKey,
+  bunnyResolutionCache,
+  type BunnyResolutionPayload,
+} from '@/lib/bunny-resolution-cache';
+import {
   ANISTREAM_MAX_RECOVERY_RETRIES,
   BCDN_MAX_RECOVERY_RETRIES,
   MYWALLPAPER_MAX_RECOVERY_RETRIES,
@@ -109,6 +114,7 @@ import {
 } from '@/lib/playback-speed';
 
 interface EpisodePlayerProps {
+  episodeId?: string;
   title: string;
   posterUrl: string;
   sources: PlayableSource[];
@@ -137,6 +143,7 @@ function formatTime(seconds: number): string {
 }
 
 export function EpisodePlayer({
+  episodeId,
   title,
   posterUrl,
   sources,
@@ -255,6 +262,8 @@ export function EpisodePlayer({
 
   const attemptedDirectSlotsRef = useRef<Set<number>>(new Set());
   const attemptedProxySlotsRef = useRef<Set<number>>(new Set());
+  const bunnyCacheBypassRef = useRef(false);
+  const bunnyFallbackScopeRef = useRef(`local-${Math.random().toString(36).slice(2, 10)}`);
   const iframeLoadingControllerRef = useRef<IframeLoadingController | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -370,6 +379,7 @@ export function EpisodePlayer({
     time: number;
     wasPlaying: boolean;
   } | null>(null);
+  const hlsDeferredStartRef = useRef<{ startPosition: number } | null>(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -482,6 +492,7 @@ export function EpisodePlayer({
     activeLoadingFragRef.current = null;
     lastCompletedSeekRef.current = null;
     lastIssuedSeekRef.current = null;
+    hlsDeferredStartRef.current = null;
     if (hlsInstanceRef.current) {
       try {
         hlsInstanceRef.current.destroy();
@@ -750,7 +761,7 @@ export function EpisodePlayer({
     isMountedRef.current = true;
     const handlePageHide = () => {
       try {
-        diagnosticsCollectorRef.current?.flush();
+        diagnosticsCollectorRef.current?.flushCritical();
       } catch {
         // Ignore flush errors
       }
@@ -785,12 +796,14 @@ export function EpisodePlayer({
 
   // Dynamic preconnect & DNS prefetch for external video CDN origins (e.g. cdn-s01.mywallpaper-4k-image.net, Mux, R2, etc.)
   useEffect(() => {
+    if (!hasStarted) return;
     const url = resolvedRuntime?.url ?? activeSource?.playUrl ?? activeSource?.resolvedUrl;
     if (!url) return;
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
       const origin = parsed.origin;
+      if (typeof window !== 'undefined' && origin === window.location.origin) return;
 
       const preconnectLink = document.createElement('link');
       preconnectLink.rel = 'preconnect';
@@ -811,7 +824,7 @@ export function EpisodePlayer({
         } catch {}
       };
     } catch {}
-  }, [resolvedRuntime?.url, activeSource?.playUrl, activeSource?.resolvedUrl]);
+  }, [hasStarted, resolvedRuntime?.url, activeSource?.playUrl, activeSource?.resolvedUrl]);
 
   // Initialize Video.js for official activity detection and control management
   useEffect(() => {
@@ -834,7 +847,7 @@ export function EpisodePlayer({
         player = (videojs as any)(videoEl, {
           controls: false,
           autoplay: false,
-          preload: 'metadata',
+          preload: 'none',
           userActions: {
             click: false,
             doubleClick: false,
@@ -1103,16 +1116,28 @@ export function EpisodePlayer({
 
       if (source.kind === 'bunny' && source.requiresServerResolve) {
         const targetBunnyUrl = source.rawUrl || source.resolvedUrl || source.playUrl;
+        const shouldBypassCache = bunnyCacheBypassRef.current;
+        bunnyCacheBypassRef.current = false;
+        const cacheKey = buildBunnyResolutionCacheKey({
+          episodeId: episodeId ?? bunnyFallbackScopeRef.current,
+          slot: source.slot,
+          quality: selectedQuality ?? null,
+          url: targetBunnyUrl,
+        });
         try {
-          const res = await fetch(
-            `/api/resolve-bunny?url=${encodeURIComponent(targetBunnyUrl)}`
+          const payload = await bunnyResolutionCache.resolve(
+            cacheKey,
+            async (): Promise<BunnyResolutionPayload> => {
+              const res = await fetch(
+                `/api/resolve-bunny?url=${encodeURIComponent(targetBunnyUrl)}`
+              );
+              if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+              }
+              return (await res.json()) as BunnyResolutionPayload;
+            },
+            { bypass: shouldBypassCache, requestUrl: targetBunnyUrl }
           );
-          const payload = (await res.json()) as {
-            ok: boolean;
-            hlsUrl?: string;
-            embedUrl: string;
-            reason?: string;
-          };
           if (cancelled) return;
           if (payload.ok && payload.hlsUrl) {
             setResolvedRuntime({
@@ -1191,7 +1216,7 @@ export function EpisodePlayer({
     return () => {
       cancelled = true;
     };
-  }, [hasStarted, activeSource, iframeReloadKey, clearIframeLoadTimer, triggerFailover]);
+  }, [hasStarted, activeSource, episodeId, selectedQuality, iframeReloadKey, clearIframeLoadTimer, triggerFailover]);
 
   // Lifecycle do carregamento inteligente do iframe gerenciado após definição de enhancedIframe
 
@@ -1219,6 +1244,10 @@ export function EpisodePlayer({
     };
 
     if (resolvedRuntime.mode === 'video') {
+      const targetPreload = pendingQualityRestoreRef.current ? 'metadata' : 'none';
+      if (video.preload !== targetPreload) {
+        video.preload = targetPreload;
+      }
       if (video.getAttribute('src') !== resolvedRuntime.url) {
         video.src = resolvedRuntime.url;
         video.load();
@@ -1322,8 +1351,19 @@ export function EpisodePlayer({
             pendingQualityRestoreRef.current && pendingQualityRestoreRef.current.time > 0
               ? pendingQualityRestoreRef.current.time
               : -1;
+          const isPausedQualityRestore = Boolean(
+            pendingQualityRestoreRef.current && !pendingQualityRestoreRef.current.wasPlaying
+          );
+          if (isPausedQualityRestore) {
+            hlsDeferredStartRef.current = {
+              startPosition: Math.max(0, pendingQualityRestoreRef.current?.time ?? 0),
+            };
+          } else {
+            hlsDeferredStartRef.current = null;
+          }
           const hls = new Hls({
             ...getHlsConfigForProvider(activeSourceRef.current?.provider, pendingStartTime),
+            ...(isPausedQualityRestore ? { autoStartLoad: false } : {}),
             ...(isLatencywriterDirect
               ? {
                   xhrSetup: (xhr, url, context) => {
@@ -2150,6 +2190,10 @@ export function EpisodePlayer({
 
           hls.loadSource(finalMasterUrl);
           hls.attachMedia(el);
+          if (isPausedQualityRestore) {
+            setIsLoadingSource(false);
+            setIsPlaying(false);
+          }
           return;
         }
 
@@ -2158,6 +2202,10 @@ export function EpisodePlayer({
           console.info(
             `[Hikari Player] Usando HLS nativo do navegador (slot=${resolvedRuntime.slot}, estratégia=${resolvedRuntime.strategy}).`
           );
+          const targetPreload = pendingQualityRestoreRef.current ? 'metadata' : 'none';
+          if (el.preload !== targetPreload) {
+            el.preload = targetPreload;
+          }
           el.src = finalMasterUrl;
           el.load();
           setIsLoadingSource(false);
@@ -2337,7 +2385,14 @@ export function EpisodePlayer({
       reportActivity();
       // Chama startLoad() apenas uma vez (sem stopLoad() duplo antes), inclusive se pausado,
       // para reconstruir o buffer imediatamente à frente do novo ponto sem reiniciar o manifesto.
-      if (shouldRestart && hls && typeof hls.startLoad === 'function') {
+      const wasDeferredHls = Boolean(hlsDeferredStartRef.current);
+      if (wasDeferredHls) {
+        hlsDeferredStartRef.current = null;
+        if (pendingQualityRestoreRef.current) {
+          pendingQualityRestoreRef.current = null;
+        }
+      }
+      if ((shouldRestart || wasDeferredHls) && hls && typeof hls.startLoad === 'function') {
         lastIssuedSeekRef.current = { targetTime: clamped, issuedAtMs: nowPerf };
         try {
           hls.startLoad(clamped, true);
@@ -2358,7 +2413,19 @@ export function EpisodePlayer({
       if (video.ended) {
         performSeek(0);
       }
-      void video.play();
+      const deferred = hlsDeferredStartRef.current;
+      if (deferred && hlsInstanceRef.current) {
+        hlsDeferredStartRef.current = null;
+        pendingQualityRestoreRef.current = null;
+        setIsLoadingSource(true);
+        const startPos = deferred.startPosition > 0 ? deferred.startPosition : -1;
+        try {
+          hlsInstanceRef.current.startLoad(startPos);
+        } catch {}
+      }
+      void video.play().catch(() => {
+        setControlsVisible(true);
+      });
       setIsPlaying(true);
       reportActivity();
     } else {
@@ -2936,6 +3003,7 @@ export function EpisodePlayer({
     setFatalErrorKind(null);
     setStatusNotice(null);
     setIframeLoadStatus('loading');
+    bunnyCacheBypassRef.current = true;
     setIframeReloadKey((prev) => prev + 1);
     setHasStarted(true);
   };
@@ -2958,6 +3026,7 @@ export function EpisodePlayer({
     setFatalErrorKind(null);
     setStatusNotice(null);
     setIframeLoadStatus('loading');
+    bunnyCacheBypassRef.current = true;
     setIframeReloadKey((prev) => prev + 1);
     setActiveIndex(0);
     setResolvedRuntime(null);
@@ -3372,7 +3441,7 @@ export function EpisodePlayer({
               src={resolvedRuntime.mode === 'video' ? resolvedRuntime.url : undefined}
               poster={posterError ? undefined : posterUrl}
               playsInline
-              preload="auto"
+              preload={pendingQualityRestoreRef.current ? 'metadata' : 'none'}
               {...videoReferrerPolicyProps}
               onLoadStart={(e) => {
                 setIsLoadingSource(true);
@@ -3974,6 +4043,37 @@ export function EpisodePlayer({
                       (activeSource.audioUrl?.startsWith('/api/proxy/stream?')
                         ? activeSource.audioUrl
                         : null),
+                    strategy: 'proxy',
+                  });
+                  return;
+                }
+                if (
+                  activeSource &&
+                  activeSource.provider === 'direct' &&
+                  (activeSource.kind === 'mp4' || activeSource.kind === 'webm') &&
+                  activeSource.proxyPlayUrl &&
+                  resolvedRuntime?.mode === 'video' &&
+                  resolvedRuntime.strategy === 'direct' &&
+                  !attemptedProxySlotsRef.current.has(activeSource.slot)
+                ) {
+                  attemptedProxySlotsRef.current.add(activeSource.slot);
+                  emitDiagnostic({
+                    type: 'source_switch',
+                    slot: activeSource.slot,
+                    source: activeSource,
+                    strategy: 'proxy',
+                    fromSlot: activeSource.slot,
+                    toSlot: activeSource.slot,
+                    switchReason: 'proxy_fallback',
+                  });
+                  console.warn(
+                    `[Hikari Player] Reprodução direta ${activeSource.kind.toUpperCase()} falhou (slot=${activeSource.slot}); tentando rota proxy alternativa (tentativa única).`
+                  );
+                  setStatusNotice(null);
+                  setResolvedRuntime({
+                    slot: activeSource.slot,
+                    mode: 'video',
+                    url: activeSource.proxyPlayUrl,
                     strategy: 'proxy',
                   });
                   return;

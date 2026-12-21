@@ -96,7 +96,7 @@ import {
   type PreflightMuxSourceResult,
 } from '@/lib/mux-source-url';
 import { assertSafeExternalUrl } from '@/lib/ssrf';
-import { resolveUpstreamReferer } from '@/lib/stream-proxy';
+import { isCdnSubdomainHost, resolveUpstreamReferer } from '@/lib/stream-proxy';
 import type {
   AdminDashboardState,
   DatabaseDiagnosticResult,
@@ -335,6 +335,75 @@ export const getPublicEpisodeFn = createServerFn({ method: 'GET' })
     return buildPublicEpisodeResult(episode, subtitles);
   });
 
+const KNOWN_UPSTREAM_REFERER_HOSTS = [
+  'animeflix.blog',
+  'maximaimg.online',
+  'mywallpaper-4k-image.net',
+  'anitube22.vip',
+  'anitube.biz',
+  'anitube.zip',
+  'anitube.ninja',
+  'hinatasoul.com',
+  'anidrive.click',
+  'static.anidrive.click',
+] as const;
+
+function matchesHostSuffix(hostname: string, pattern: string): boolean {
+  if (pattern.startsWith('cdn-*.')) {
+    const suffix = pattern.slice('cdn-*.'.length);
+    return Boolean(
+      suffix &&
+        isCdnSubdomainHost(hostname) &&
+        (hostname === suffix || hostname.endsWith(`.${suffix}`))
+    );
+  }
+  return hostname === pattern || hostname.endsWith(`.${pattern}`);
+}
+
+export function requiresKnownUpstreamReferer(
+  rawUrl: string,
+  refererMapJson = process.env.PLAYER_REFERER_MAP
+): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!hostname) return true;
+
+    const rawMap = refererMapJson?.trim();
+    if (rawMap) {
+      try {
+        const parsedMap = JSON.parse(rawMap) as Record<string, unknown>;
+        if (parsedMap && typeof parsedMap === 'object' && !Array.isArray(parsedMap)) {
+          let bestLen = -1;
+          let bestValue: string | null = null;
+          for (const [rawPattern, rawRef] of Object.entries(parsedMap)) {
+            if (typeof rawRef !== 'string') continue;
+            const pattern = rawPattern.trim().toLowerCase().replace(/^\*\./, '').replace(/^\./, '');
+            if (!pattern) continue;
+            if (matchesHostSuffix(hostname, pattern) && pattern.length > bestLen) {
+              bestLen = pattern.length;
+              bestValue = rawRef.trim();
+            }
+          }
+          if (bestValue !== null) {
+            return bestValue !== '';
+          }
+        }
+      } catch {
+        // Ignora JSON inválido e mantém lista estática
+      }
+    }
+
+    if (KNOWN_UPSTREAM_REFERER_HOSTS.some((pattern) => matchesHostSuffix(hostname, pattern))) {
+      return true;
+    }
+
+    return isCdnSubdomainHost(hostname);
+  } catch {
+    return true;
+  }
+}
+
 export function buildPublicEpisodeResult(
   episode: PlayerEpisode,
   subtitles: PublicSubtitleTrack[] = []
@@ -379,6 +448,14 @@ export function buildPublicEpisodeResult(
     const hasCustomProxyHeaders = Boolean(
       customRefererForProxy || customOriginForProxy || customUserAgentForProxy
     );
+    const isGenericDirectVideo =
+      src.provider === 'direct' && (src.kind === 'mp4' || src.kind === 'webm');
+    const canPlayGenericDirect =
+      isGenericDirectVideo &&
+      forceProxyFlag !== true &&
+      !hasCustomProxyHeaders &&
+      !slotReferer &&
+      !requiresKnownUpstreamReferer(src.resolvedUrl);
     const shouldProxy =
       src.kind !== 'iframe' &&
       !src.requiresServerResolve &&
@@ -391,7 +468,9 @@ export function buildPublicEpisodeResult(
             ? Boolean(hasCustomProxyHeaders)
             : src.provider === 'remote_control'
               ? Boolean(hasCustomProxyHeaders)
-              : forceProxyFlag !== false && src.needsProxy);
+              : canPlayGenericDirect
+                ? false
+                : forceProxyFlag !== false && src.needsProxy);
     const playUrl =
       src.kind === 'iframe'
         ? buildIframePlayUrl(src.resolvedUrl)
@@ -408,8 +487,9 @@ export function buildPublicEpisodeResult(
           : src.resolvedUrl;
     const proxyPlayUrl =
       !shouldProxy &&
-      (src.provider === 'latencywriter' || src.provider === 'bcdn') &&
-      src.kind === 'hls' &&
+      (((src.provider === 'latencywriter' || src.provider === 'bcdn') &&
+        src.kind === 'hls') ||
+        canPlayGenericDirect) &&
       forceProxyFlag !== false
         ? resolveProxyPlayUrl(
             src.resolvedUrl,

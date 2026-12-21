@@ -17,6 +17,19 @@ export default defineConfig(({ command }) => {
       nitro({
         compatibilityDate: '2025-07-15',
         inlineDynamicImports: true,
+        routeRules: {
+          '/assets/**': {
+            headers: {
+              'x-content-type-options': 'nosniff',
+            },
+          },
+          '/img/**': {
+            headers: {
+              'cache-control': 'public, max-age=86400',
+              'x-content-type-options': 'nosniff',
+            },
+          },
+        },
       }),
       react(),
     ],

@@ -428,10 +428,8 @@ export async function resolveThumbnailSourceForAdmin(
     };
   }
 
-  const signProxy =
-    deps.signProxyUrl ??
-    ((url: string, opts?: ThumbnailProxySignOptions) =>
-      resolveProxyUrlWithOptionalWorker(url, undefined, undefined, opts));
+  const DIRECT_CAPTURE_CUSTOM_HEADERS_MESSAGE =
+    'Esta fonte exige headers personalizados (Referer, Origin ou User-Agent) não suportados na captura direta pelo navegador. Cadastre a thumbnail manualmente.';
 
   let customRefererForProxy = picked.customReferer ?? null;
   if (customRefererForProxy && !picked.rawUrl.includes('|')) {
@@ -449,25 +447,33 @@ export async function resolveThumbnailSourceForAdmin(
   const hasCustomProxyHeaders = Boolean(
     customRefererForProxy || customOriginForProxy || customUserAgentForProxy
   );
-  const proxySignOptions = (targetUrl: string, forceExpirable = false): ThumbnailProxySignOptions => ({
-    customReferer: customRefererForProxy,
-    customOrigin: customOriginForProxy,
-    customUserAgent: customUserAgentForProxy,
-    expirable:
-      forceExpirable ||
-      Boolean(picked.isExpirable) ||
-      isR2StorageUrl(targetUrl) ||
-      isGoogleVideoUrl(targetUrl) ||
-      isLatencywriterUplinkUrl(targetUrl) ||
-      hasExpirableHlsTokens(targetUrl),
-  });
+  const isExpirableTarget = (targetUrl: string, forceExpirable = false): boolean =>
+    forceExpirable ||
+    Boolean(picked.isExpirable) ||
+    isR2StorageUrl(targetUrl) ||
+    isGoogleVideoUrl(targetUrl) ||
+    isLatencywriterUplinkUrl(targetUrl) ||
+    hasExpirableHlsTokens(targetUrl);
 
   if (picked.kind === 'bunny' && picked.requiresServerResolve) {
     const resolveBunny = deps.resolveBunny ?? resolveBunnyStreamSource;
     try {
       const bunnyRes = await resolveBunny(picked.rawUrl);
       if (bunnyRes.ok && bunnyRes.hlsUrl) {
-        const bunnyOpts = proxySignOptions(bunnyRes.hlsUrl, hasExpirableHlsTokens(bunnyRes.hlsUrl));
+        if (hasCustomProxyHeaders) {
+          return {
+            ok: false,
+            mode: 'incompatible',
+            sourceKind: 'hls',
+            sourceLabel: 'Bunny Stream · HLS',
+            sourceUrl: bunnyRes.hlsUrl,
+            directUrl: null,
+            proxyUrl: null,
+            blobPreferred: false,
+            preferDirect: false,
+            reason: DIRECT_CAPTURE_CUSTOM_HEADERS_MESSAGE,
+          };
+        }
         return {
           ok: true,
           mode: 'hls',
@@ -475,10 +481,13 @@ export async function resolveThumbnailSourceForAdmin(
           sourceLabel: 'Bunny Stream · HLS',
           sourceUrl: bunnyRes.hlsUrl,
           directUrl: bunnyRes.hlsUrl,
-          proxyUrl: signProxy(bunnyRes.hlsUrl, bunnyOpts),
+          proxyUrl: null,
           blobPreferred: false,
-          preferDirect: !hasCustomProxyHeaders,
-          isExpirable: bunnyOpts.expirable,
+          preferDirect: true,
+          isExpirable: isExpirableTarget(
+            bunnyRes.hlsUrl,
+            hasExpirableHlsTokens(bunnyRes.hlsUrl)
+          ),
         };
       }
       return {
@@ -529,19 +538,24 @@ export async function resolveThumbnailSourceForAdmin(
     };
   }
 
-  if (picked.kind === 'hls') {
-    const isMux = picked.resolvedUrl.includes('mux.com');
-    const signOpts = proxySignOptions(picked.resolvedUrl);
-    const isDirectFirstProvider =
-      picked.provider === 'anistream' ||
-      picked.provider === 'bcdn' ||
-      picked.provider === 'latencywriter';
-    const preferDirect =
-      isMux ||
-      picked.isBlob ||
-      (isDirectFirstProvider && !hasCustomProxyHeaders) ||
-      picked.forceProxy === false;
+  if (hasCustomProxyHeaders) {
+    return {
+      ok: false,
+      mode: 'incompatible',
+      sourceKind: picked.kind,
+      sourceLabel: picked.formatLabel,
+      sourceUrl: picked.resolvedUrl,
+      directUrl: null,
+      proxyUrl: null,
+      blobPreferred: picked.isBlob,
+      preferDirect: false,
+      reason: DIRECT_CAPTURE_CUSTOM_HEADERS_MESSAGE,
+    };
+  }
 
+  if (picked.kind === 'hls') {
+    // Captura direta apenas (inclui Gumlet, Mux, AniStream, BCDN, Latencywriter e demais HLS sem headers personalizados),
+    // desacoplada de force_proxy para não consumir requisições do Worker de vídeo.
     return {
       ok: true,
       mode: 'hls',
@@ -549,19 +563,14 @@ export async function resolveThumbnailSourceForAdmin(
       sourceLabel: picked.formatLabel,
       sourceUrl: picked.resolvedUrl,
       directUrl: picked.resolvedUrl,
-      proxyUrl: isMux ? null : signProxy(picked.resolvedUrl, signOpts),
+      proxyUrl: null,
       blobPreferred: picked.isBlob,
-      preferDirect,
-      isExpirable: signOpts.expirable,
+      preferDirect: true,
+      isExpirable: isExpirableTarget(picked.resolvedUrl),
     };
   }
 
-  // mp4 or webm
-  const directOpts = proxySignOptions(picked.resolvedUrl);
-  const preferDirect =
-    picked.isBlob ||
-    (picked.provider === 'remote_control' && !hasCustomProxyHeaders) ||
-    picked.forceProxy === false;
+  // mp4 or webm — captura direta apenas, desacoplada de force_proxy.
   return {
     ok: true,
     mode: 'direct',
@@ -569,10 +578,10 @@ export async function resolveThumbnailSourceForAdmin(
     sourceLabel: picked.formatLabel,
     sourceUrl: picked.resolvedUrl,
     directUrl: picked.resolvedUrl,
-    proxyUrl: signProxy(picked.resolvedUrl, directOpts),
+    proxyUrl: null,
     blobPreferred: picked.isBlob,
-    preferDirect,
-    isExpirable: directOpts.expirable,
+    preferDirect: true,
+    isExpirable: isExpirableTarget(picked.resolvedUrl),
   };
 }
 

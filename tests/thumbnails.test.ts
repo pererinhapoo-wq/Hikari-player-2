@@ -1299,7 +1299,9 @@ describe('M3U8 / HLS thumbnail resolution, proxy handling & error classification
     expect(autoPlan.ok).toBe(true);
     expect(autoPlan.mode).toBe('hls');
     expect(autoPlan.sourceKind).toBe('hls');
-    expect(autoPlan.proxyUrl).toContain('/api/proxy/stream?');
+    expect(autoPlan.directUrl).toBe(reportedM3u8);
+    expect(autoPlan.proxyUrl).toBeNull();
+    expect(autoPlan.preferDirect).toBe(true);
 
     const mislabeledPlan = await resolveThumbnailSourceForAdmin(
       { videoUrl: reportedM3u8, sourceKind: 'mp4' },
@@ -1308,6 +1310,8 @@ describe('M3U8 / HLS thumbnail resolution, proxy handling & error classification
     expect(mislabeledPlan.ok).toBe(true);
     expect(mislabeledPlan.mode).toBe('hls');
     expect(mislabeledPlan.sourceKind).toBe('hls');
+    expect(mislabeledPlan.proxyUrl).toBeNull();
+    expect(mislabeledPlan.preferDirect).toBe(true);
   });
 
   it('garante que URL M3U8 atual no formulário prevalece sobre MP4 no Blob, e Blob é usado como fallback quando form é iframe', async () => {

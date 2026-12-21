@@ -4,7 +4,6 @@ import {
   CanvasTaintedError,
   captureVideoFrameBlob,
   extractVideoThumbnails,
-  PROXY_TRANSIENT_RETRY_DELAY_MS,
   seekVideoTo,
   ThumbnailCaptureError,
   waitForDecodedFrame,
@@ -207,8 +206,8 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     expect(config.startLevel).toBe(2);
   });
 
-  // 3. Propagação de source_referer, force_proxy, pipe headers, expirable e WORKER_BASE
-  it('3. propagates source_referer, force_proxy, pipe headers, expirable and WORKER_BASE into proxy signing', async () => {
+  // 3. Helper de assinatura preservado, mas resolução de thumbnails desacoplada de force_proxy e sem proxy
+  it('3. preserves proxy signing helper while forcing direct-only thumbnail plans decoupled from force_proxy', async () => {
     const customUrl =
       'https://cdn.example.org/videos/ep05.m3u8?token=abc&expires=9999999999|Referer=https://custom-ref.example/watch&Origin=https://custom-ref.example&User-Agent=CustomUA/1.0';
 
@@ -221,11 +220,35 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     expect(picked?.customUserAgent).toBe('CustomUA/1.0');
     expect(picked?.forceProxy).toBe(true);
 
+    // Helper de assinatura continua disponível e preservado para o fluxo de proxy existente
+    const signedByHelper = resolveProxyUrlWithOptionalWorker(
+      customUrl,
+      'https://worker.hikari.test',
+      1_700_000_000,
+      {
+        customReferer: 'https://custom-ref.example/watch',
+        customOrigin: 'https://custom-ref.example',
+        customUserAgent: 'CustomUA/1.0',
+        expirable: true,
+      }
+    );
+    const parsedProxy = new URL(signedByHelper);
+    expect(signedByHelper).toContain('https://worker.hikari.test/api/proxy/stream?');
+    expect(parsedProxy.searchParams.get('ref')).toBe('https://custom-ref.example/watch');
+    expect(parsedProxy.searchParams.get('rsig')).toBeTruthy();
+    expect(parsedProxy.searchParams.get('orig')).toBe('https://custom-ref.example');
+    expect(parsedProxy.searchParams.get('osig')).toBeTruthy();
+    expect(parsedProxy.searchParams.get('ua')).toBe('CustomUA/1.0');
+    expect(parsedProxy.searchParams.get('uasig')).toBeTruthy();
+    expect(parsedProxy.searchParams.get('ex')).toBe('1');
+    expect(parsedProxy.searchParams.get('xsig')).toBeTruthy();
+
     const signSpy = vi.fn((url: string, opts?: Record<string, unknown>) =>
       resolveProxyUrlWithOptionalWorker(url, 'https://worker.hikari.test', 1_700_000_000, opts)
     );
 
-    const plan = await resolveThumbnailSourceForAdmin(
+    // Fonte com headers personalizados é rejeitada sem acionar proxy e orienta cadastro manual
+    const customHeadersPlan = await resolveThumbnailSourceForAdmin(
       {
         videoUrl: customUrl,
         sourceKind: 'hls',
@@ -236,44 +259,87 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
         signProxyUrl: signSpy,
       }
     );
+    expect(customHeadersPlan.ok).toBe(false);
+    expect(customHeadersPlan.mode).toBe('incompatible');
+    expect(customHeadersPlan.proxyUrl).toBeNull();
+    expect(customHeadersPlan.reason).toMatch(/manualmente/i);
+    expect(signSpy).not.toHaveBeenCalled();
 
-    expect(plan.ok).toBe(true);
-    expect(plan.mode).toBe('hls');
-    expect(plan.preferDirect).toBe(false);
-    expect(plan.isExpirable).toBe(true);
-    expect(signSpy).toHaveBeenCalledTimes(1);
-    expect(plan.proxyUrl).toContain('https://worker.hikari.test/api/proxy/stream?');
-
-    const parsedProxy = new URL(plan.proxyUrl!);
-    expect(parsedProxy.searchParams.get('ref')).toBe('https://custom-ref.example/watch');
-    expect(parsedProxy.searchParams.get('rsig')).toBeTruthy();
-    expect(parsedProxy.searchParams.get('orig')).toBe('https://custom-ref.example');
-    expect(parsedProxy.searchParams.get('osig')).toBeTruthy();
-    expect(parsedProxy.searchParams.get('ua')).toBe('CustomUA/1.0');
-    expect(parsedProxy.searchParams.get('uasig')).toBeTruthy();
-    expect(parsedProxy.searchParams.get('ex')).toBe('1');
-    expect(parsedProxy.searchParams.get('xsig')).toBeTruthy();
-
-    // Também herda source_referer e force_proxy=false do episódio quando formulário não informa explicitamente
+    // Fonte HLS padrão com force_proxy=true continua usando captura direta (desacoplada do player)
     const ep = makeBaseEpisode({
-      source_referer: 'https://player-origin.example/',
-      force_proxy: false,
+      force_proxy: true,
     });
     const epPlan = await resolveThumbnailSourceForAdmin(
-      { episodeId: ep.id, videoUrl: ep.video_url, sourceKind: 'hls' },
+      { episodeId: ep.id, videoUrl: ep.video_url, sourceKind: 'hls', forceProxy: true },
       {
         isDbConfigured: () => true,
         getEpisodeById: async () => ep,
         signProxyUrl: signSpy,
       }
     );
+    expect(epPlan.ok).toBe(true);
+    expect(epPlan.mode).toBe('hls');
     expect(epPlan.preferDirect).toBe(true);
-    const parsedEpProxy = new URL(epPlan.proxyUrl!);
-    expect(parsedEpProxy.searchParams.get('ref')).toBe('https://player-origin.example/');
+    expect(epPlan.directUrl).toBe(ep.video_url);
+    expect(epPlan.proxyUrl).toBeNull();
+    expect(signSpy).not.toHaveBeenCalled();
+
+    // Gumlet sem headers personalizados é elegível para captura direta
+    const gumletUrl = 'https://video.gumlet.io/65ab1234/65ab5678/main.m3u8';
+    const gumletPlan = await resolveThumbnailSourceForAdmin(
+      { videoUrl: gumletUrl, sourceKind: 'hls', forceProxy: true },
+      {
+        isDbConfigured: () => false,
+        signProxyUrl: signSpy,
+      }
+    );
+    expect(gumletPlan.ok).toBe(true);
+    expect(gumletPlan.mode).toBe('hls');
+    expect(gumletPlan.preferDirect).toBe(true);
+    expect(gumletPlan.directUrl).toBe(gumletUrl);
+    expect(gumletPlan.proxyUrl).toBeNull();
+    expect(signSpy).not.toHaveBeenCalled();
+
+    // Gumlet com headers personalizados não usa proxy e orienta cadastro manual
+    const gumletCustomPlan = await resolveThumbnailSourceForAdmin(
+      {
+        videoUrl: `${gumletUrl}|Referer=https://blocked-ref.example/`,
+        sourceKind: 'hls',
+        forceProxy: true,
+      },
+      {
+        isDbConfigured: () => false,
+        signProxyUrl: signSpy,
+      }
+    );
+    expect(gumletCustomPlan.ok).toBe(false);
+    expect(gumletCustomPlan.mode).toBe('incompatible');
+    expect(gumletCustomPlan.proxyUrl).toBeNull();
+    expect(gumletCustomPlan.reason).toMatch(/manualmente/i);
+    expect(signSpy).not.toHaveBeenCalled();
+
+    // Bunny server-side resolve continua funcionando e retorna HLS direto sem proxy
+    const bunnyPlan = await resolveThumbnailSourceForAdmin(
+      { videoUrl: 'https://player.mediadelivery.net/embed/12345/abcdef' },
+      {
+        isDbConfigured: () => false,
+        resolveBunny: async () => ({
+          ok: true,
+          hlsUrl: 'https://vz-abc.b-cdn.net/abcdef/playlist.m3u8',
+        }),
+        signProxyUrl: signSpy,
+      }
+    );
+    expect(bunnyPlan.ok).toBe(true);
+    expect(bunnyPlan.mode).toBe('hls');
+    expect(bunnyPlan.directUrl).toBe('https://vz-abc.b-cdn.net/abcdef/playlist.m3u8');
+    expect(bunnyPlan.proxyUrl).toBeNull();
+    expect(bunnyPlan.preferDirect).toBe(true);
+    expect(signSpy).not.toHaveBeenCalled();
   });
 
-  // 4. Retry no proxy com backoff antes do fallback direto
-  it('4. retries primary proxy attempt once with backoff before succeeding without falling back to direct', async () => {
+  // 4. Nunca usa proxy mesmo quando proxyUrl e preferDirect=false estão presentes no plano
+  it('4. executes only direct capture and never invokes proxy even if proxyUrl is provided in a plan', async () => {
     const plan: ThumbnailSourcePlan = {
       ok: true,
       mode: 'hls',
@@ -297,32 +363,20 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
         },
         runAttempt: async (params) => {
           calls.push({ url: params.sourceUrl, viaProxy: params.viaProxy });
-          if (calls.length === 1) {
-            throw new ThumbnailCaptureError('Servidor retornou HTTP 502', {
-              stage: 'manifest',
-              viaProxy: true,
-              category: 'http',
-              httpCode: 502,
-              retryable: true,
-            });
-          }
           return [makeCandidate('ok-1', 10)];
         },
       }
     );
 
     expect(result.ok).toBe(true);
-    expect(result.usedProxy).toBe(true);
+    expect(result.usedProxy).toBe(false);
     expect(result.candidates).toHaveLength(1);
-    expect(calls).toEqual([
-      { url: plan.proxyUrl, viaProxy: true },
-      { url: plan.proxyUrl, viaProxy: true },
-    ]);
-    expect(sleeps).toEqual([PROXY_TRANSIENT_RETRY_DELAY_MS]);
+    expect(calls).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(sleeps).toEqual([]);
   });
 
-  // 5. Preservar erro original do proxy quando fallback direto falha com CORS/403
-  it('5. preserves the original proxy error when direct fallback fails with CORS or HTTP 403', async () => {
+  // 5. Falha direta (CORS ou 403) nunca recorre ao proxy e orienta cadastro manual
+  it('5. does not fall back to proxy on CORS or HTTP 403 and instructs manual thumbnail entry', async () => {
     const plan: ThumbnailSourcePlan = {
       ok: true,
       mode: 'hls',
@@ -335,45 +389,32 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       preferDirect: false,
     };
 
-    const proxyErrMessage = 'Erro no servidor externo ou proxy ao carregar a playlist M3U8 (HTTP 503).';
+    const corsCalls: Array<{ url: string; viaProxy: boolean }> = [];
     const resCors = await extractVideoThumbnails(
       { plan },
       {
         sleep: async () => {},
-        runAttempt: async ({ viaProxy }) => {
-          if (viaProxy) {
-            throw new ThumbnailCaptureError(proxyErrMessage, {
-              stage: 'manifest',
-              viaProxy: true,
-              category: 'http',
-              httpCode: 503,
-              retryable: true,
-            });
-          }
+        runAttempt: async ({ sourceUrl, viaProxy }) => {
+          corsCalls.push({ url: sourceUrl, viaProxy });
           throw new CanvasTaintedError(false);
         },
       }
     );
 
     expect(resCors.ok).toBe(false);
-    expect(resCors.error).toBe(proxyErrMessage);
-    expect(resCors.diagnostic?.viaProxy).toBe(true);
-    expect(resCors.diagnostic?.httpCode).toBe(503);
+    expect(resCors.usedProxy).toBe(false);
+    expect(corsCalls).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(resCors.error).toMatch(/manualmente/i);
+    expect(resCors.diagnostic?.viaProxy).toBe(false);
+    expect(resCors.diagnostic?.category).toBe('cors');
 
+    const calls403: Array<{ url: string; viaProxy: boolean }> = [];
     const res403 = await extractVideoThumbnails(
       { plan },
       {
         sleep: async () => {},
-        runAttempt: async ({ viaProxy }) => {
-          if (viaProxy) {
-            throw new ThumbnailCaptureError(proxyErrMessage, {
-              stage: 'segments',
-              viaProxy: true,
-              category: 'timeout',
-              httpCode: null,
-              retryable: true,
-            });
-          }
+        runAttempt: async ({ sourceUrl, viaProxy }) => {
+          calls403.push({ url: sourceUrl, viaProxy });
           throw new ThumbnailCaptureError('Acesso negado (HTTP 403).', {
             stage: 'manifest',
             viaProxy: false,
@@ -386,9 +427,12 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     );
 
     expect(res403.ok).toBe(false);
-    expect(res403.error).toBe(proxyErrMessage);
-    expect(res403.diagnostic?.stage).toBe('segments');
-    expect(res403.diagnostic?.category).toBe('timeout');
+    expect(res403.usedProxy).toBe(false);
+    expect(calls403).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(res403.error).toMatch(/403/);
+    expect(res403.error).toMatch(/manualmente/i);
+    expect(res403.diagnostic?.viaProxy).toBe(false);
+    expect(res403.diagnostic?.httpCode).toBe(403);
   });
 
   // 6. Tratamento de HTTP 429, 5xx e timeout como transitórios vs 401/403/404/410/451 e parsing como não transitórios
@@ -729,7 +773,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
         runAttempt: async () => {
           throw new ThumbnailCaptureError('Falha HTTP 404', {
             stage: 'manifest',
-            viaProxy: true,
+            viaProxy: false,
             category: 'http',
             httpCode: 404,
             retryable: false,
@@ -738,7 +782,9 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       }
     );
     expect(failResult.ok).toBe(false);
+    expect(failResult.usedProxy).toBe(false);
     expect(failResult.diagnostic?.httpCode).toBe(404);
+    expect(failResult.diagnostic?.viaProxy).toBe(false);
 
     const okResult = await extractVideoThumbnails(
       { plan },
@@ -748,29 +794,35 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       }
     );
     expect(okResult.ok).toBe(true);
+    expect(okResult.usedProxy).toBe(false);
     expect(okResult.candidates.map((c) => c.id)).toEqual(['fresh-1', 'fresh-2']);
     expect(okResult.diagnostic).toBeUndefined();
   });
 
-  // 12. Compatibilidade preservada para MP4 e WebM
-  it('12. preserves MP4 and WebM direct/proxy resolution and capture ordering', async () => {
-    const signProxy = (url: string) => `/api/proxy/stream?url=${encodeURIComponent(url)}&sig=ok`;
+  // 12. Compatibilidade preservada para MP4 e WebM (captura direta sem proxy)
+  it('12. preserves MP4 and WebM resolution using direct capture without proxy', async () => {
+    const signProxy = vi.fn((url: string) => `/api/proxy/stream?url=${encodeURIComponent(url)}&sig=ok`);
 
     const mp4Plan = await resolveThumbnailSourceForAdmin(
-      { videoUrl: 'https://cdn.example.org/video.mp4', sourceKind: 'mp4' },
+      { videoUrl: 'https://cdn.example.org/video.mp4', sourceKind: 'mp4', forceProxy: true },
       { isDbConfigured: () => false, signProxyUrl: signProxy }
     );
     expect(mp4Plan.ok).toBe(true);
     expect(mp4Plan.mode).toBe('direct');
     expect(mp4Plan.sourceKind).toBe('mp4');
+    expect(mp4Plan.proxyUrl).toBeNull();
+    expect(mp4Plan.preferDirect).toBe(true);
 
     const webmPlan = await resolveThumbnailSourceForAdmin(
-      { videoUrl: 'https://cdn.example.org/video.webm', sourceKind: 'webm' },
+      { videoUrl: 'https://cdn.example.org/video.webm', sourceKind: 'webm', forceProxy: true },
       { isDbConfigured: () => false, signProxyUrl: signProxy }
     );
     expect(webmPlan.ok).toBe(true);
     expect(webmPlan.mode).toBe('direct');
     expect(webmPlan.sourceKind).toBe('webm');
+    expect(webmPlan.proxyUrl).toBeNull();
+    expect(webmPlan.preferDirect).toBe(true);
+    expect(signProxy).not.toHaveBeenCalled();
 
     const seenModes: Array<{ mode: string; viaProxy: boolean }> = [];
     const mp4Res = await extractVideoThumbnails(
@@ -784,7 +836,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       }
     );
     expect(mp4Res.ok).toBe(true);
-    expect(mp4Res.usedProxy).toBe(true);
-    expect(seenModes).toEqual([{ mode: 'direct', viaProxy: true }]);
+    expect(mp4Res.usedProxy).toBe(false);
+    expect(seenModes).toEqual([{ mode: 'direct', viaProxy: false }]);
   });
 });

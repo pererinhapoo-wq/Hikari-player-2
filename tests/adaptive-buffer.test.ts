@@ -570,7 +570,9 @@ describe('Sistema global de buffer adaptativo e reprodução contínua', () => {
     expect(playerSource).toContain('adaptiveBufferRef.current?.onSeek');
     expect(playerSource).toContain('adaptiveBufferRef.current?.onError');
     expect(playerSource).toContain('adaptiveBufferRef.current.dispose()');
-    expect(playerSource).toContain('preload="auto"');
+    expect(playerSource).toContain(
+      "preload={pendingQualityRestoreRef.current ? 'metadata' : 'none'}"
+    );
     expect(playerSource).toContain('setInterval');
     expect(playerSource).toContain('syncBufferedSegments');
 

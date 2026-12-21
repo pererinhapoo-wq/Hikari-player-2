@@ -129,6 +129,7 @@ function PublicEpisodePage() {
         </header>
 
         <EpisodePlayer
+          episodeId={episode.id}
           title={episode.title}
           posterUrl={episode.poster_url}
           sources={episode.sources}

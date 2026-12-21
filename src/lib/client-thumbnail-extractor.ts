@@ -178,28 +178,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    throwIfAborted(signal);
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(createAbortError());
-      return;
-    }
-    const timer = globalThis.setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      globalThis.clearTimeout(timer);
-      reject(createAbortError());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 function nextAnimationFrame(signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -1270,26 +1248,18 @@ async function runSingleCaptureAttempt(
   }
 }
 
-function shouldRetryProxyAttempt(err: unknown): boolean {
-  if (isAbortError(err) || err instanceof CanvasTaintedError) return false;
-  if (err instanceof ThumbnailCaptureError) {
-    if (!err.retryable) return false;
-    return isTransientThumbnailError({
-      httpCode: err.httpCode,
-      category: err.category,
-    });
-  }
-  return false;
-}
+export const MANUAL_THUMBNAIL_FALLBACK_MESSAGE =
+  'Esta fonte não permite captura direta de thumbnails no navegador. Cadastre a capa manualmente.';
 
-function shouldPreserveProxyErrorOverDirect(directErr: unknown, directDiag: ThumbnailDiagnosticInfo): boolean {
-  if (directErr instanceof CanvasTaintedError) return true;
-  if (directDiag.category === 'cors') return true;
-  if (directDiag.httpCode === 401 || directDiag.httpCode === 403 || directDiag.httpCode === 451) {
-    return true;
+function withManualThumbnailGuidance(errMessage: string): string {
+  const normalized = errMessage.trim();
+  if (!normalized) {
+    return MANUAL_THUMBNAIL_FALLBACK_MESSAGE;
   }
-  if (directDiag.category === 'network') return true;
-  return false;
+  if (/manualmente/i.test(normalized)) {
+    return normalized;
+  }
+  return `${normalized} Esta fonte não permite captura direta de thumbnails no navegador; cadastre a capa manualmente.`;
 }
 
 export async function extractVideoThumbnails(
@@ -1304,16 +1274,13 @@ export async function extractVideoThumbnails(
     onProgress,
   } = options;
   const runAttempt = deps.runAttempt ?? runSingleCaptureAttempt;
-  const sleep = deps.sleep ?? abortableSleep;
 
   if (!plan.ok || plan.mode === 'incompatible') {
     return {
       ok: false,
       candidates: [],
       usedProxy: false,
-      error:
-        plan.reason ||
-        'Esta fonte não permite extração de thumbnails no navegador. Preencha a capa manualmente.',
+      error: plan.reason || MANUAL_THUMBNAIL_FALLBACK_MESSAGE,
       diagnostic: {
         stage: 'source_resolution',
         viaProxy: false,
@@ -1324,122 +1291,61 @@ export async function extractVideoThumbnails(
     };
   }
 
-  const attempts: Array<{ url: string; viaProxy: boolean }> = [];
-  if (plan.mode === 'hls') {
-    // Para HLS externo, prioriza o proxy assinado (exceto Mux ou provedores preferDirect que exigem acesso direto).
-    const isMux = plan.sourceUrl.includes('mux.com');
-    if (plan.preferDirect || isMux) {
-      if (plan.directUrl) {
-        attempts.push({ url: plan.directUrl, viaProxy: false });
-      }
-      if (!isMux && plan.proxyUrl && plan.proxyUrl !== plan.directUrl) {
-        attempts.push({ url: plan.proxyUrl, viaProxy: true });
-      }
-    } else {
-      if (plan.proxyUrl) {
-        attempts.push({ url: plan.proxyUrl, viaProxy: true });
-      }
-      if (plan.directUrl && plan.directUrl !== plan.proxyUrl) {
-        attempts.push({ url: plan.directUrl, viaProxy: false });
-      }
-    }
-  } else if (plan.blobPreferred || plan.preferDirect) {
-    // Vercel Blob e fontes diretas: tenta URL direta primeiro; fallback para proxy interno se faltar CORS.
-    if (plan.directUrl) attempts.push({ url: plan.directUrl, viaProxy: false });
-    if (plan.proxyUrl && plan.proxyUrl !== plan.directUrl) {
-      attempts.push({ url: plan.proxyUrl, viaProxy: true });
-    }
-  } else {
-    // MP4/WebM externos normalmente exigem proxy para headers CORS/Referer.
-    if (plan.proxyUrl) attempts.push({ url: plan.proxyUrl, viaProxy: true });
-    if (plan.directUrl && plan.directUrl !== plan.proxyUrl) {
-      attempts.push({ url: plan.directUrl, viaProxy: false });
-    }
+  // Captura automática nunca utiliza o proxy de vídeo (/api/proxy/stream),
+  // mesmo que um plano legado ou customizado informe proxyUrl.
+  if (!plan.directUrl) {
+    return {
+      ok: false,
+      candidates: [],
+      usedProxy: false,
+      error: MANUAL_THUMBNAIL_FALLBACK_MESSAGE,
+      diagnostic: {
+        stage: 'source_resolution',
+        viaProxy: false,
+        category: 'incompatible',
+        httpCode: null,
+        reason: plan.reason ?? 'direct_url_missing',
+      },
+    };
   }
 
-  let lastError = 'Não foi possível capturar frames deste vídeo.';
-  let lastDiagnostic: ThumbnailDiagnosticInfo | undefined;
-  let preservedProxyFailure: { error: string; diagnostic: ThumbnailDiagnosticInfo } | null = null;
-
-  for (let i = 0; i < attempts.length; i++) {
-    const attempt = attempts[i];
-    const maxTries = attempt.viaProxy && i === 0 ? 2 : 1;
-
-    for (let tryIdx = 0; tryIdx < maxTries; tryIdx++) {
-      try {
-        throwIfAborted(signal);
-        const candidates = await runAttempt({
-          sourceUrl: attempt.url,
-          mode: plan.mode,
-          viaProxy: attempt.viaProxy,
-          count,
-          maxWidth,
-          signal,
-          onProgress,
-        });
-        return {
-          ok: true,
-          candidates,
-          usedProxy: attempt.viaProxy,
-        };
-      } catch (err) {
-        if (isAbortError(err)) {
-          return {
-            ok: false,
-            candidates: [],
-            usedProxy: attempt.viaProxy,
-            error: 'Geração de thumbnails cancelada.',
-          };
-        }
-
-        const errMessage = err instanceof Error ? err.message : 'Falha ao extrair frames do vídeo.';
-        const diagnostic = toThumbnailDiagnostic(err, attempt.viaProxy, 'manifest');
-
-        if (tryIdx + 1 < maxTries && shouldRetryProxyAttempt(err)) {
-          logThumbnailFailureDiagnostic({
-            stage: diagnostic.stage,
-            viaProxy: true,
-            category: diagnostic.category,
-            httpCode: diagnostic.httpCode,
-            retry: tryIdx + 1,
-          });
-          try {
-            await sleep(PROXY_TRANSIENT_RETRY_DELAY_MS, signal);
-            continue;
-          } catch (sleepErr) {
-            if (isAbortError(sleepErr)) {
-              return {
-                ok: false,
-                candidates: [],
-                usedProxy: attempt.viaProxy,
-                error: 'Geração de thumbnails cancelada.',
-              };
-            }
-          }
-        }
-
-        if (attempt.viaProxy) {
-          preservedProxyFailure = { error: errMessage, diagnostic };
-          lastError = errMessage;
-          lastDiagnostic = diagnostic;
-        } else if (preservedProxyFailure && shouldPreserveProxyErrorOverDirect(err, diagnostic)) {
-          // Mantém o erro original do proxy para não mascarar falha transitória como CORS/403 do fallback direto.
-          lastError = preservedProxyFailure.error;
-          lastDiagnostic = preservedProxyFailure.diagnostic;
-        } else {
-          lastError = errMessage;
-          lastDiagnostic = diagnostic;
-        }
-        break;
-      }
+  try {
+    throwIfAborted(signal);
+    const candidates = await runAttempt({
+      sourceUrl: plan.directUrl,
+      mode: plan.mode,
+      viaProxy: false,
+      count,
+      maxWidth,
+      signal,
+      onProgress,
+    });
+    return {
+      ok: true,
+      candidates,
+      usedProxy: false,
+    };
+  } catch (err) {
+    if (isAbortError(err)) {
+      return {
+        ok: false,
+        candidates: [],
+        usedProxy: false,
+        error: 'Geração de thumbnails cancelada.',
+      };
     }
-  }
 
-  return {
-    ok: false,
-    candidates: [],
-    usedProxy: false,
-    error: lastError,
-    diagnostic: lastDiagnostic,
-  };
+    const errMessage = err instanceof Error ? err.message : 'Falha ao extrair frames do vídeo.';
+    const diagnostic = toThumbnailDiagnostic(err, false, 'manifest');
+    return {
+      ok: false,
+      candidates: [],
+      usedProxy: false,
+      error: withManualThumbnailGuidance(errMessage),
+      diagnostic: {
+        ...diagnostic,
+        viaProxy: false,
+      },
+    };
+  }
 }

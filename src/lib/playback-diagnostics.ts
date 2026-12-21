@@ -721,12 +721,23 @@ export interface PlaybackDiagnosticsCollectorOptions {
   transport?: DiagnosticsTransport;
 }
 
-const MILESTONE_FLUSH_TYPES = new Set<PlaybackDiagnosticEventType>([
-  'playback_started',
+const CRITICAL_FLUSH_TYPES = new Set<PlaybackDiagnosticEventType>([
   'failover',
   'fatal_playback_failure',
-  'playback_completed',
 ]);
+
+export function isCriticalDiagnosticEvent(event: PlaybackDiagnosticEvent): boolean {
+  if (CRITICAL_FLUSH_TYPES.has(event.type)) {
+    return true;
+  }
+  if (event.type === 'source_switch') {
+    return event.switchReason !== 'manual';
+  }
+  if (event.type === 'video_lifecycle') {
+    return event.mediaEvent === 'error';
+  }
+  return false;
+}
 
 const DEDUPLICATED_TYPES = new Set<PlaybackDiagnosticEventType>([
   'playback_started',
@@ -780,25 +791,30 @@ export function createPlaybackDiagnosticsCollector(
   const sessionId = sanitizeSessionId(options.sessionId) ?? generateEphemeralSessionId();
   const maxEvents = Math.max(1, options.maxSessionEvents ?? MAX_SESSION_DIAGNOSTIC_EVENTS);
   const dedupWindowMs = Math.max(0, options.dedupWindowMs ?? DIAGNOSTIC_DEDUP_WINDOW_MS);
-  const flushIntervalMs = Math.max(1000, options.flushIntervalMs ?? DIAGNOSTIC_FLUSH_INTERVAL_MS);
   const nowMs = options.nowMs ?? (() => Date.now());
   const transport = options.transport ?? defaultDiagnosticsTransport;
 
   const sessionEvents: PlaybackDiagnosticEvent[] = [];
   let pendingQueue: PlaybackDiagnosticEvent[] = [];
   const lastEventAtByKey = new Map<string, number>();
-  let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
-  const clearFlushTimer = () => {
-    if (flushTimer !== null) {
-      globalThis.clearTimeout(flushTimer);
-      flushTimer = null;
+  const trimPendingQueue = () => {
+    if (pendingQueue.length <= MAX_DIAGNOSTIC_BATCH_SIZE) return;
+    // Mantém eventos críticos pendentes e descarta apenas os não-críticos mais antigos
+    while (pendingQueue.length > MAX_DIAGNOSTIC_BATCH_SIZE) {
+      const oldestNonCriticalIdx = pendingQueue.findIndex((ev) => !isCriticalDiagnosticEvent(ev));
+      if (oldestNonCriticalIdx >= 0) {
+        pendingQueue.splice(oldestNonCriticalIdx, 1);
+      } else {
+        pendingQueue.shift();
+      }
     }
   };
 
+  const hasPendingCritical = () => pendingQueue.some(isCriticalDiagnosticEvent);
+
   const flush = () => {
-    clearFlushTimer();
     if (pendingQueue.length === 0) return;
 
     const batch = pendingQueue.slice(0, MAX_DIAGNOSTIC_BATCH_SIZE);
@@ -812,21 +828,14 @@ export function createPlaybackDiagnosticsCollector(
     } catch {
       // Fail-open: nunca quebra o player
     }
-
-    if (!disposed && pendingQueue.length > 0) {
-      flushTimer = globalThis.setTimeout(() => {
-        flushTimer = null;
-        flush();
-      }, flushIntervalMs);
-    }
   };
 
-  const scheduleFlushIfNeeded = () => {
-    if (disposed || flushTimer !== null || pendingQueue.length === 0) return;
-    flushTimer = globalThis.setTimeout(() => {
-      flushTimer = null;
-      flush();
-    }, flushIntervalMs);
+  const flushCritical = () => {
+    if (!hasPendingCritical()) {
+      pendingQueue = [];
+      return;
+    }
+    flush();
   };
 
   const record = (
@@ -854,24 +863,11 @@ export function createPlaybackDiagnosticsCollector(
 
     sessionEvents.push(sanitized);
     pendingQueue.push(sanitized);
+    trimPendingQueue();
 
-    const shouldFlushLifecycle =
-      sanitized.type === 'video_lifecycle' &&
-      (sanitized.mediaEvent === 'loadstart' ||
-        sanitized.mediaEvent === 'canplay' ||
-        sanitized.mediaEvent === 'playing' ||
-        sanitized.mediaEvent === 'stalled' ||
-        sanitized.mediaEvent === 'abort' ||
-        sanitized.mediaEvent === 'error');
-
-    if (
-      MILESTONE_FLUSH_TYPES.has(sanitized.type) ||
-      shouldFlushLifecycle ||
-      pendingQueue.length >= MAX_DIAGNOSTIC_BATCH_SIZE
-    ) {
+    // Envia automaticamente somente em falhas críticas (sem timer periódico em reprodução normal).
+    if (isCriticalDiagnosticEvent(sanitized)) {
       flush();
-    } else {
-      scheduleFlushIfNeeded();
     }
 
     return sanitized;
@@ -879,9 +875,8 @@ export function createPlaybackDiagnosticsCollector(
 
   const dispose = () => {
     if (disposed) return;
-    flush();
+    flushCritical();
     disposed = true;
-    clearFlushTimer();
     lastEventAtByKey.clear();
   };
 
@@ -889,6 +884,8 @@ export function createPlaybackDiagnosticsCollector(
     sessionId,
     record,
     flush,
+    flushCritical,
+    hasPendingCritical,
     dispose,
     getEvents: (): readonly PlaybackDiagnosticEvent[] => sessionEvents,
     getPendingCount: () => pendingQueue.length,
