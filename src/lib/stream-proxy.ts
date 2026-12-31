@@ -482,6 +482,14 @@ export function shouldInspectForHlsManifest(
 ): boolean {
   const lowerCt = contentType.toLowerCase();
   const lowerPath = targetUrl.pathname.toLowerCase();
+  // Exceção estrita: este endpoint B-CDN usa extensão .m para entregar um manifesto HLS.
+  // Não tratar outros arquivos .m como playlists.
+  if (
+    targetUrl.hostname.toLowerCase().replace(/\\.+$/, '') === 'doce-de-leite-vegano.b-cdn.net' &&
+    lowerPath === '/sbt/f-cdn/google/node/playready/fast/da46fc1c-cd8a-4fac-a5ae-78ffdef43331/cdn_stream.m'
+  ) {
+    return true;
+  }
   if (lowerCt.includes('mpegurl') || lowerCt.includes('m3u8')) {
     return true;
   }
