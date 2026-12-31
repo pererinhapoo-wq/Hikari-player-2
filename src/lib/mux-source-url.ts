@@ -431,15 +431,16 @@ export function parseSanitizedXmlOriginError(rawBody: string): SanitizedOriginXm
 
   const looksLikeXml =
     /^<\?xml/i.test(sample) ||
-    /<Error[\s>]/i.test(sample) ||
-    (/<Code[\s>]/i.test(sample) && /<Message[\s>]/i.test(sample));
+    /<(?:[\w.-]+:)?(?:Error|ErrorResponse|Response|html|body)(?:\s|>)/i.test(sample) ||
+    /<(?:[\w.-]+:)?Code(?:\s|>)/i.test(sample) ||
+    /<(?:[\w.-]+:)?Message(?:\s|>)/i.test(sample);
 
   if (!looksLikeXml) {
     return { isXml: false, code: null, message: null, isExpired: false };
   }
 
-  const codeMatch = sample.match(/<Code>\s*([^<]{1,120})\s*<\/Code>/i);
-  const msgMatch = sample.match(/<Message>\s*([^<]{1,600})\s*<\/Message>/i);
+  const codeMatch = sample.match(/<(?:[\w.-]+:)?Code(?:\s[^>]*)?>\s*([^<]{1,120})\s*<\/(?:[\w.-]+:)?Code\s*>/i);
+  const msgMatch = sample.match(/<(?:[\w.-]+:)?Message(?:\s[^>]*)?>\s*([^<]{1,600})\s*<\/(?:[\w.-]+:)?Message\s*>/i);
 
   const code = codeMatch?.[1] ? sanitizeOriginErrorText(codeMatch[1], 80) : null;
   const message = msgMatch?.[1] ? sanitizeOriginErrorText(msgMatch[1], 240) : null;
@@ -710,13 +711,17 @@ export async function preflightMuxSourceUrl(
       };
     }
 
+    const safeErrorDetail = sanitizeOriginErrorText(snippet, 240);
+    const isXmlResponse = Boolean(contentType?.includes('xml'));
     return {
       ok: false,
       sanitizedUrl,
-      stage: 'http_status',
+      stage: isXmlResponse ? 'http_status_xml' : 'http_status',
       httpStatus: res.status,
       contentType,
-      error: `Origem retornou HTTP ${res.status} ao validar a URL (${sanitizedUrl}). Se a URL temporária expirou ou foi recusada, informe uma nova URL válida.`,
+      error: isXmlResponse
+        ? `Origem retornou HTTP ${res.status} com XML não reconhecido pelo parser.${safeErrorDetail ? ` Detalhe sanitizado: ${safeErrorDetail}` : ''}`
+        : `Origem retornou HTTP ${res.status} ao validar a URL (${sanitizedUrl}). Se a URL temporária expirou ou foi recusada, informe uma nova URL válida.`,
     };
   }
 
