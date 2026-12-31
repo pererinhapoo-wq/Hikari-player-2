@@ -20,7 +20,7 @@ const LOCAL_POSITIVE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_NEGATIVE_TTL_MS = 5 * 60 * 1000;
 const MAX_LOCAL_ENTRIES = 256;
 const REQUEST_TIMEOUT_MS = 500;
-// PING fica restrito ao CI/deploy; o Worker nunca envia PING por requisição.
+// PING fica restrito ao CI/deploy; o Worker nunca envia PING por requisição. O L1 reduz chamadas REST por host.
 const KEY_PREFIX = 'hikari:player:proxy:referer:v1:';
 
 function normalizeBaseUrl(raw: string | undefined): string | null {
