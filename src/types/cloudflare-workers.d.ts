@@ -15,4 +15,3 @@ declare module 'cloudflare:workers' {
   };
 }
 
-export {};
