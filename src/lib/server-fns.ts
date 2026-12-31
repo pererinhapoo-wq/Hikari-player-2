@@ -404,7 +404,7 @@ export const getPublicEpisodeFn = createServerFn({ method: 'GET' })
       return { status: 'db_unconfigured' };
     }
 
-    const episode = await getEpisodeById(data.id);
+    const episode = await getPublicEpisodeWithD1Cache(data.id);
     if (!episode) {
       return { status: 'not_found' };
     }
@@ -898,6 +898,7 @@ export async function executeReservedEpisodeCreation(
   const runCreate = deps.createEp ?? createEpisode;
   try {
     const created = await runCreate(data, undefined, { reservedId });
+    await writePublicEpisodeToD1(created);
     return { ok: true, episode: toEpisodeDto(created) };
   } catch (err) {
     if (err instanceof EpisodeConflictError) {
@@ -944,6 +945,7 @@ export const adminUpdateEpisodeFn = createServerFn({ method: 'POST' })
       requireAdminSession();
       const { id, ...payload } = data;
       const updated = await updateEpisode(id, payload);
+      if (updated) await writePublicEpisodeToD1(updated);
       if (!updated) {
         return { ok: false, error: 'Episódio não encontrado.' };
       }
@@ -965,6 +967,7 @@ export const adminDeleteEpisodeFn = createServerFn({ method: 'POST' })
     try {
       requireAdminSession();
       const deleted = await deleteEpisode(data.id);
+      if (deleted) await invalidatePublicEpisodeD1Cache(data.id);
       if (!deleted) {
         return { ok: false, error: 'Episódio não encontrado.' };
       }
@@ -991,6 +994,7 @@ export const adminDuplicateEpisodeFn = createServerFn({ method: 'POST' })
       try {
         requireAdminSession();
         const duplicated = await duplicateEpisodeToDubbed(data.sourceId);
+        await writePublicEpisodeToD1(duplicated);
         return { ok: true, episode: toEpisodeDto(duplicated) };
       } catch (err) {
         if (err instanceof ServerAuthError) {
