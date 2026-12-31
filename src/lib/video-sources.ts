@@ -963,7 +963,13 @@ export function normalizeVideoSource(
       );
       provider = 'bcdn';
       formatLabel = 'B-CDN · HLS';
-      needsProxy = hasCustomPipeHeaders;
+      // Exceção de diagnóstico: este endpoint PlayReady falha na decodificação direta.
+      // Força apenas esta playlist pelo proxy HLS; outros links B-CDN mantêm a estratégia atual.
+      const isKnownPlayReadyDecodeEndpoint =
+        host === 'doce-de-leite-vegano.b-cdn.net' &&
+        parsed.pathname.toLowerCase() ===
+          '/sbt/f-cdn/google/node/playready/a-3/id/283938/1/09/cdn_stream.m3u8';
+      needsProxy = hasCustomPipeHeaders || isKnownPlayReadyDecodeEndpoint;
       requiresServerResolve = false;
     } else if (isMywallpaperHost(host) && kind === 'hls') {
       provider = 'mywallpaper';
