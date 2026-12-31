@@ -1,3 +1,9 @@
 name = "hikari-player-2"
 compatibility_date = "2025-07-15"
 keep_vars = true
+
+[[d1_databases]]
+binding = "PLAYER_DB"
+database_name = "hikari-player-data"
+database_id = "e0765493-4649-4ef1-a5fb-5fc824e10ed5"
+migrations_dir = "d1/migrations"
