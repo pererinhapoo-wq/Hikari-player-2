@@ -34,6 +34,13 @@ export default defineConfig(({ command }) => {
       }),
       react(),
     ],
+    // Cloudflare Workers provides this runtime-only module; it must remain external
+    // instead of being resolved by Vite/Rolldown during the Node-side SSR build.
+    build: {
+      rolldownOptions: {
+        external: ['cloudflare:workers'],
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, 'src'),
