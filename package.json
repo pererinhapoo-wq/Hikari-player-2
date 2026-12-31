@@ -3,9 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "engines": {
-    "node": "22.x"
-  },
+  "engines": { "node": "22.x" },
   "scripts": {
     "dev": "vite dev --port=3000 --host=0.0.0.0",
     "build": "NODE_ENV=production vite build",
@@ -31,7 +29,6 @@
     "hls.js": "^1.7.4",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
-    "nitro": "^3.0.261103-rc",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "video.js": "^10.9.0",
@@ -39,6 +36,8 @@
     "vitest": "^5.1.1"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.0.0",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -46,7 +45,6 @@
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

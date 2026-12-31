@@ -1,4 +1,5 @@
 name = "hikari-player-2"
+main = "@tanstack/react-start/server-entry"
 compatibility_date = "2025-07-15"
 keep_vars = true
 
