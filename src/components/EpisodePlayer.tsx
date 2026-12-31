@@ -106,9 +106,6 @@ import {
 } from '@/lib/iframe-loading';
 import {
   DEFAULT_PLAYBACK_RATE,
-  MAX_PLAYBACK_RATE,
-  MIN_PLAYBACK_RATE,
-  PLAYBACK_RATE_STEP,
   clampPlaybackRate,
   formatPlaybackRate,
 } from '@/lib/playback-speed';
@@ -4228,7 +4225,7 @@ export function EpisodePlayer({
                     value={playbackRate}
                     onPreview={previewPlaybackRate}
                     onCommit={changePlaybackRate}
-                  />div>
+                  />
                 </div>
               </div>
             )}
