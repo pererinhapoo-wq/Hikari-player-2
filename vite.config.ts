@@ -18,6 +18,9 @@ export default defineConfig(({ command }) => {
         preset: 'cloudflare_module',
         compatibilityDate: '2025-07-15',
         inlineDynamicImports: true,
+        rolldownConfig: {
+          external: ['cloudflare:workers'],
+        },
         routeRules: {
           '/assets/**': {
             headers: {
@@ -34,13 +37,6 @@ export default defineConfig(({ command }) => {
       }),
       react(),
     ],
-    // Cloudflare Workers provides this runtime-only module; it must remain external
-    // instead of being resolved by Vite/Rolldown during the Node-side SSR build.
-    build: {
-      rolldownOptions: {
-        external: ['cloudflare:workers'],
-      },
-    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, 'src'),
