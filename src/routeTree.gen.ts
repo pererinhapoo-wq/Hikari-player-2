@@ -93,7 +93,6 @@ export interface FileRoutesByFullPath {
   '/api/resolve-bunny': typeof ApiResolveBunnyRoute
   '/api/thumbnails': typeof ApiThumbnailsRoute
   '/api/thumbnail-proxy-url': typeof ApiThumbnailProxyUrlRoute
-  '/api/thumbnail-proxy-url': typeof ApiThumbnailProxyUrlRoute
   '/e/$id': typeof EIdRoute
   '/api/proxy/stream': typeof ApiProxyStreamRoute
   '/api/internal/episodes/$id': typeof ApiInternalEpisodesIdRoute
@@ -136,8 +135,6 @@ export interface FileRouteTypes {
     | '/api/playback-diagnostics'
     | '/api/resolve-bunny'
     | '/api/thumbnails'
-    | '/api/thumbnail-proxy-url'
-    | '/api/thumbnail-proxy-url'
     | '/api/thumbnail-proxy-url'
     | '/e/$id'
     | '/api/proxy/stream'
