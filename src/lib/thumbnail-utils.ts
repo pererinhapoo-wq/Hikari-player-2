@@ -7,7 +7,7 @@ import {
   validateVideoSourceUrl,
 } from '@/lib/video-sources';
 
-export const THUMBNAIL_DEFAULT_COUNT = 6;
+export const THUMBNAIL_DEFAULT_COUNT = 12;
 export const THUMBNAIL_MIN_COUNT = 5;
 export const MAX_THUMBNAIL_UPLOAD_BYTES = 512 * 1024; // 512 KB
 
@@ -96,9 +96,6 @@ export function resolvePendingThumbnailUrl(
   return trimmedUrl ? trimmedUrl : null;
 }
 
-const DEFAULT_RATIOS_6 = [0.1, 0.25, 0.42, 0.58, 0.75, 0.88] as const;
-const DEFAULT_RATIOS_5 = [0.12, 0.3, 0.5, 0.7, 0.88] as const;
-
 export function buildThumbnailTimestamps(
   durationSeconds: number,
   count: number = THUMBNAIL_DEFAULT_COUNT
@@ -107,8 +104,17 @@ export function buildThumbnailTimestamps(
     return [];
   }
 
-  const targetCount = Math.max(THUMBNAIL_MIN_COUNT, Math.min(THUMBNAIL_DEFAULT_COUNT, Math.round(count)));
-  const ratios = targetCount === 5 ? DEFAULT_RATIOS_5 : DEFAULT_RATIOS_6;
+  const targetCount = Math.max(
+    THUMBNAIL_MIN_COUNT,
+    Math.min(THUMBNAIL_DEFAULT_COUNT, Math.round(count))
+  );
+  // Distribute every requested capture evenly across the episode, avoiding
+  // the opening frame and the final credits.
+  const firstRatio = 0.08;
+  const lastRatio = 0.92;
+  const ratios = Array.from({ length: targetCount }, (_, index) =>
+    firstRatio + ((lastRatio - firstRatio) * index) / (targetCount - 1)
+  );
 
   // For ultra-short videos (< 1.5s), distribute safely inside (0, duration)
   const minTime = durationSeconds >= 4 ? 0.5 : Math.min(0.1, durationSeconds * 0.08);
