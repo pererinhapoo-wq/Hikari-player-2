@@ -17,6 +17,7 @@ import { Route as ApiMirrorRouteImport } from './routes/api/mirror'
 import { Route as ApiPlaybackDiagnosticsRouteImport } from './routes/api/playback-diagnostics'
 import { Route as ApiResolveBunnyRouteImport } from './routes/api/resolve-bunny'
 import { Route as ApiThumbnailsRouteImport } from './routes/api/thumbnails'
+import { Route as ApiThumbnailProxyUrlRouteImport } from './routes/api/thumbnail-proxy-url'
 import { Route as EIdRouteImport } from './routes/e/$id'
 import { Route as ApiProxyStreamRouteImport } from './routes/api/proxy/stream'
 import { Route as ApiInternalEpisodesIdRouteImport } from './routes/api/internal/episodes/$id'
@@ -61,6 +62,11 @@ const ApiThumbnailsRoute = ApiThumbnailsRouteImport.update({
   path: '/api/thumbnails',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiThumbnailProxyUrlRoute = ApiThumbnailProxyUrlRouteImport.update({
+  id: '/api/thumbnail-proxy-url',
+  path: '/api/thumbnail-proxy-url',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const EIdRoute = EIdRouteImport.update({
   id: '/e/$id',
   path: '/e/$id',
@@ -86,6 +92,8 @@ export interface FileRoutesByFullPath {
   '/api/playback-diagnostics': typeof ApiPlaybackDiagnosticsRoute
   '/api/resolve-bunny': typeof ApiResolveBunnyRoute
   '/api/thumbnails': typeof ApiThumbnailsRoute
+  '/api/thumbnail-proxy-url': typeof ApiThumbnailProxyUrlRoute
+  '/api/thumbnail-proxy-url': typeof ApiThumbnailProxyUrlRoute
   '/e/$id': typeof EIdRoute
   '/api/proxy/stream': typeof ApiProxyStreamRoute
   '/api/internal/episodes/$id': typeof ApiInternalEpisodesIdRoute
@@ -128,6 +136,9 @@ export interface FileRouteTypes {
     | '/api/playback-diagnostics'
     | '/api/resolve-bunny'
     | '/api/thumbnails'
+    | '/api/thumbnail-proxy-url'
+    | '/api/thumbnail-proxy-url'
+    | '/api/thumbnail-proxy-url'
     | '/e/$id'
     | '/api/proxy/stream'
     | '/api/internal/episodes/$id'
@@ -168,6 +179,7 @@ export interface RootRouteChildren {
   ApiPlaybackDiagnosticsRoute: typeof ApiPlaybackDiagnosticsRoute
   ApiResolveBunnyRoute: typeof ApiResolveBunnyRoute
   ApiThumbnailsRoute: typeof ApiThumbnailsRoute
+  ApiThumbnailProxyUrlRoute: typeof ApiThumbnailProxyUrlRoute
   EIdRoute: typeof EIdRoute
   ApiProxyStreamRoute: typeof ApiProxyStreamRoute
   ApiInternalEpisodesIdRoute: typeof ApiInternalEpisodesIdRoute
@@ -231,6 +243,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiThumbnailsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/thumbnail-proxy-url': {
+      id: '/api/thumbnail-proxy-url'
+      path: '/api/thumbnail-proxy-url'
+      fullPath: '/api/thumbnail-proxy-url'
+      preLoaderRoute: typeof ApiThumbnailProxyUrlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/e/$id': {
       id: '/e/$id'
       path: '/e/$id'
@@ -264,6 +283,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPlaybackDiagnosticsRoute: ApiPlaybackDiagnosticsRoute,
   ApiResolveBunnyRoute: ApiResolveBunnyRoute,
   ApiThumbnailsRoute: ApiThumbnailsRoute,
+  ApiThumbnailProxyUrlRoute: ApiThumbnailProxyUrlRoute,
   EIdRoute: EIdRoute,
   ApiProxyStreamRoute: ApiProxyStreamRoute,
   ApiInternalEpisodesIdRoute: ApiInternalEpisodesIdRoute,
