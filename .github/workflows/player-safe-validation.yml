@@ -29,11 +29,13 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund --prefer-offline
 
+      # TanStack Start regenerates the file-route tree during the Vite build.
+      # Run it before tsc so newly added file routes are included in route types.
+      - name: Generate TanStack Start routes and production build
+        run: npm run build
+
       - name: TypeScript validation
         run: npm run lint
 
       - name: Unit tests
         run: npm test
-
-      - name: Production build
-        run: npm run build
