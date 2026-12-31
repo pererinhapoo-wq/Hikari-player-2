@@ -119,6 +119,7 @@ import {
   collectEpisodeSources,
   type ExplicitSourceKind,
   hasExpirableHlsTokens,
+  hasR2SignedQueryParams,
   isBlockedBlobUrl,
   isDirectMediaUrl,
   isGoogleVideoUrl,
@@ -270,10 +271,16 @@ function hasPotentiallyExpiringEpisodeSource(episode: PlayerEpisode): boolean {
   for (const rawUrl of urls) {
     const value = rawUrl?.trim();
     if (!value) continue;
-    if (hasExpirableHlsTokens(value)) return true;
+    // R2 sem assinatura na query é uma URL estável; somente URLs R2
+    // com credenciais temporárias devem impedir o cache.
+    if (isR2StorageUrl(value)) {
+      if (hasR2SignedQueryParams(value)) return true;
+    } else if (hasExpirableHlsTokens(value)) {
+      return true;
+    }
 
     try {
-      const parsed = new URL(value);
+      const parsed = new URL(value.split("|", 1)[0].trim());
       if ([...parsed.searchParams.keys()].some((key) => D1_CACHE_EXPIRING_QUERY_KEY.test(key))) {
         return true;
       }
