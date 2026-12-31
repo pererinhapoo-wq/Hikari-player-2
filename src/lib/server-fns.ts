@@ -337,7 +337,7 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
 async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
   if (!isSafeForPublicEpisodeD1Cache(episode)) return;
 
-  const database = getPlayerD1Database();
+  const database = await getPlayerD1Database();
   if (!database) return;
 
   try {
@@ -359,7 +359,7 @@ async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
 }
 
 async function invalidatePublicEpisodeD1Cache(id: string): Promise<void> {
-  const database = getPlayerD1Database();
+  const database = await getPlayerD1Database();
   if (!database) return;
 
   try {
