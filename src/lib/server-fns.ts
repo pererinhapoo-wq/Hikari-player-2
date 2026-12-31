@@ -243,7 +243,9 @@ type PlayerD1Database = {
   prepare(query: string): PlayerD1Statement;
 };
 
-const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 20;
+// Keep D1 entries available beyond the public CDN's 60-second freshness window.
+// Admin mutations invalidate this cache immediately; signed/expiring sources remain excluded.
+const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 120;
 
 const D1_CACHE_EXPIRING_QUERY_KEY =
   /^(?:token|access_token|auth|authorization|sig|signature|lsig|hdnts|st|exp|expire|expires|x-amz-(?:signature|credential|date|expires|security-token)|x-goog-(?:signature|credential|date|expires)|policy|key-pair-id)$/i;
