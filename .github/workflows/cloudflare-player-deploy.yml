@@ -53,6 +53,17 @@ jobs:
             fi
           done
 
+      - name: Verify Upstash REST connectivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --silent --show-error --fail --max-time 5 \
+            --request POST "$UPSTASH_REDIS_REST_URL" \
+            --header "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data '["PING"]')"
+          node -e 'const payload = JSON.parse(process.argv[1]); if (payload.result !== "PONG") process.exit(1); console.log("Upstash REST connection verified.");' "$response"
+
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
