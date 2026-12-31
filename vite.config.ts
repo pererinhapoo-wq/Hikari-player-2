@@ -18,6 +18,9 @@ export default defineConfig(({ command }) => {
         preset: 'cloudflare_module',
         compatibilityDate: '2025-07-15',
         inlineDynamicImports: true,
+        rolldownConfig: {
+          external: ['cloudflare:workers'],
+        },
         routeRules: {
           '/assets/**': {
             headers: {
