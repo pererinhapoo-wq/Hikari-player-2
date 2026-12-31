@@ -1169,6 +1169,7 @@ export async function processBatchItemServer(
     });
 
   const saveRes = await saver(input.episodeId, validation.normalizedUrl);
+  if (saveRes.saved) await invalidatePublicEpisodeD1Cache(input.episodeId);
 
   return {
     lineNumber: input.lineNumber,
@@ -1683,6 +1684,7 @@ export const adminPollEpisodeGumletStatusFn = createServerFn({ method: 'POST' })
 
       if (status === 'ready' && statusRes.playbackUrl) {
         await saveGumletMirrorToEpisodeDb(episode.id, statusRes.playbackUrl);
+        await invalidatePublicEpisodeD1Cache(episode.id);
       }
 
       return {
