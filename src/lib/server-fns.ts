@@ -299,17 +299,21 @@ function isSafeForPublicEpisodeD1Cache(episode: PlayerEpisode): boolean {
 }
 
 const getPlayerD1Database = createServerOnlyFn(async (): Promise<PlayerD1Database | null> => {
-  try {
-    // Nitro's Cloudflare runtime exposes bindings through cloudflare:workers.
-    // Keep this import server-only so it never enters the browser bundle.
-    const { env } = await import('cloudflare:workers');
-    if (env.PLAYER_DB) return env.PLAYER_DB as PlayerD1Database;
-  } catch {
-    // Non-Cloudflare runtimes (unit tests/local Node) use the request fallback below.
-  }
-
+  // Nitro attaches Cloudflare bindings to the active request. Resolve this first:
+  // it is request-scoped and works with TanStack Start's server request context.
   const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
-  return request?.runtime?.cloudflare?.env?.PLAYER_DB ?? null;
+  const requestDatabase = request?.runtime?.cloudflare?.env?.PLAYER_DB;
+  if (requestDatabase) return requestDatabase;
+
+  // Keep the Workers module fallback server-only for runtimes where the request
+  // adapter does not expose Nitro's runtime extension (and for local workerd).
+  try {
+    const { env } = await import('cloudflare:workers');
+    return (env.PLAYER_DB as PlayerD1Database | undefined) ?? null;
+  } catch {
+    // Non-Cloudflare runtimes (unit tests/local Node) have no Workers bindings.
+    return null;
+  }
 });
 
 async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null> {

@@ -7,3 +7,11 @@ binding = "PLAYER_DB"
 database_name = "hikari-player-data"
 database_id = "e0765493-4649-4ef1-a5fb-5fc824e10ed5"
 migrations_dir = "d1/migrations"
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
