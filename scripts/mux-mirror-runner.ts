@@ -14,6 +14,7 @@ import {
   isGoogleRedirectWrapperUrl,
   isHttpsRequiredForMuxHost,
   parseSanitizedXmlOriginError,
+  sanitizeOriginErrorText,
 } from '../src/lib/mux-source-url';
 import { assertSafeExternalUrl } from '../src/lib/ssrf';
 import {
@@ -566,16 +567,19 @@ export async function downloadToFile(
       );
     }
 
+    const safeErrorDetail = sanitizeOriginErrorText(errorSnippet, 240);
+    const isXmlResponse = Boolean(contentTypeHeader?.toLowerCase().includes('xml'));
     throw new Error(
       formatDownloadError({
-        stage: 'http_status',
+        stage: isXmlResponse ? 'http_status_xml' : 'http_status',
         sanitizedUrl,
         httpStatus: res.status,
         contentType: contentTypeHeader,
         expectedBytes: parsedExpected,
         receivedBytes: 0,
-        reason:
-          res.status === 403
+        reason: isXmlResponse
+          ? `Origem retornou HTTP ${res.status} com XML não reconhecido pelo parser.${safeErrorDetail ? ` Detalhe sanitizado: ${safeErrorDetail}` : ''}`
+          : res.status === 403
             ? 'Origem retornou HTTP 403 (acesso recusado ou URL temporária expirada). Forneça uma nova URL válida.'
             : `Origem retornou HTTP ${res.status}.`,
       })
