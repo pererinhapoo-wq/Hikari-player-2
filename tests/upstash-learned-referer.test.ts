@@ -30,7 +30,7 @@ describe('Upstash learned Referer store', () => {
     ]);
   });
 
-  it('armazena com TTL limitado e atualiza L1 sem nova leitura Redis', async () => {
+  it('armazena com TTL limitado, atualiza L1 e evita SET duplicado', async () => {
     const fetcher = vi.fn(async (_input: string | URL, init?: RequestInit) => {
       const command = JSON.parse(String(init?.body)) as string[];
       return new Response(JSON.stringify({ result: command[0] === 'GET' ? null : 'OK' }), {
@@ -47,6 +47,7 @@ describe('Upstash learned Referer store', () => {
     const key = 'production|cdn.example';
     await expect(store.get(key)).resolves.toBeNull();
     await store.set(key, 'https://cdn.example/', 15 * 60);
+    await store.set(key, 'https://cdn.example/', 15 * 60);
     await expect(store.get(key)).resolves.toBe('https://cdn.example/');
 
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -59,7 +60,7 @@ describe('Upstash learned Referer store', () => {
     ]);
   });
 
-  it('falha aberta e memoriza ausência por 5 minutos para não martelar Redis', async () => {
+  it('falha aberta e memoriza ausência por 15 minutos para não martelar Redis', async () => {
     const fetcher = vi.fn(async () => new Response('unavailable', { status: 503 }));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const store = createUpstashLearnedRefererStore({
