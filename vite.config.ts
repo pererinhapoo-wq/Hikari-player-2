@@ -15,6 +15,7 @@ export default defineConfig(({ command }) => {
       tailwindcss(),
       tanstackStart(),
       nitro({
+        preset: 'cloudflare_module',
         compatibilityDate: '2025-07-15',
         inlineDynamicImports: true,
         routeRules: {
