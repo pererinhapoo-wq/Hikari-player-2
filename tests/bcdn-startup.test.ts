@@ -21,10 +21,12 @@ import {
 import { buildSignedProxyPath, rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
 import { handleProxyStreamRequest } from '@/lib/stream-proxy';
-import { isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
+import { detectSourceKind, isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
 
 const BCDN_SAMPLE_URL =
   'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/a-3/id/73223/2/04-dub/cdn_stream.m3u8';
+const BCDN_CUSTOM_MANIFEST_URL =
+  'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/fast/da46fc1c-cd8a-4fac-a5ae-78ffdef43331/cdn_stream.m';
 const BCDN_SIGNED_URL =
   'https://vz-123.b-cdn.net/abc/playlist.m3u8?token=secret-bunny-token&expires=1999999999&bcdn_token=secret-bcdn-tok';
 const ANISTREAM_URL = 'https://app.anistream.biz/videos/ep01/master.m3u8?token=tok';
@@ -93,6 +95,14 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(direct?.provider).toBe('bcdn');
     expect(direct?.kind).toBe('hls');
     expect(direct?.needsProxy).toBe(false);
+
+    // Somente o endpoint .m confirmado deve ser tratado como manifesto HLS.
+    expect(detectSourceKind(BCDN_CUSTOM_MANIFEST_URL)).toBe('hls');
+    const customManifest = normalizeVideoSource(BCDN_CUSTOM_MANIFEST_URL, 1);
+    expect(customManifest?.provider).toBe('bcdn');
+    expect(customManifest?.kind).toBe('hls');
+    expect(customManifest?.needsProxy).toBe(false);
+    expect(detectSourceKind('https://other.example.test/cdn_stream.m')).toBe('iframe');
 
     // Sem source_referer e force_proxy padrão (true/null): começa direto e expõe proxyPlayUrl assinado para fallback único
     const epDefault = buildPublicEpisodeResult(makeEpisodeRow({ video_url: BCDN_SIGNED_URL }) as any);
