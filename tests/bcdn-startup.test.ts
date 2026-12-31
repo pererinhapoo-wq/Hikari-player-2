@@ -20,7 +20,7 @@ import {
 } from '@/lib/hls-playback';
 import { buildSignedProxyPath, rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
-import { handleProxyStreamRequest } from '@/lib/stream-proxy';
+import { handleProxyStreamRequest, shouldInspectForHlsManifest } from '@/lib/stream-proxy';
 import { detectSourceKind, isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
 
 const BCDN_SAMPLE_URL =
@@ -103,6 +103,9 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(customManifest?.kind).toBe('hls');
     expect(customManifest?.needsProxy).toBe(false);
     expect(detectSourceKind('https://other.example.test/cdn_stream.m')).toBe('iframe');
+    // O proxy inspeciona apenas este manifesto .m; outros endpoints .m continuam fora do fluxo HLS.
+    expect(shouldInspectForHlsManifest('application/octet-stream', new URL(BCDN_CUSTOM_MANIFEST_URL))).toBe(true);
+    expect(shouldInspectForHlsManifest('application/octet-stream', new URL('https://other.example.test/cdn_stream.m'))).toBe(false);
 
     // Sem source_referer e force_proxy padrão (true/null): começa direto e expõe proxyPlayUrl assinado para fallback único
     const epDefault = buildPublicEpisodeResult(makeEpisodeRow({ video_url: BCDN_SIGNED_URL }) as any);
