@@ -323,7 +323,14 @@ const getPlayerD1Database = createServerOnlyFn(async (): Promise<PlayerD1Databas
   }
 });
 
-async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null> {
+type PublicEpisodeD1CachePayload = {
+  episode: PlayerEpisode;
+  subtitles: PublicSubtitleTrack[];
+};
+
+async function readPublicEpisodeFromD1(
+  id: string
+): Promise<PublicEpisodeD1CachePayload | null> {
   const database = await getPlayerD1Database();
   if (!database) return null;
 
@@ -337,15 +344,25 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
       .first<{ payload_json: string }>();
 
     if (!row?.payload_json) return null;
-    const parsed = JSON.parse(row.payload_json) as PlayerEpisode;
-    return parsed && parsed.id === id && isSafeForPublicEpisodeD1Cache(parsed) ? parsed : null;
+    const parsed = JSON.parse(row.payload_json) as Partial<PublicEpisodeD1CachePayload>;
+    // Descarta entradas antigas (somente episódio) para preencher o novo formato com legendas.
+    if (
+      !parsed?.episode ||
+      parsed.episode.id !== id ||
+      !Array.isArray(parsed.subtitles) ||
+      !isSafeForPublicEpisodeD1Cache(parsed.episode)
+    ) return null;
+    return { episode: parsed.episode, subtitles: parsed.subtitles };
   } catch (error) {
     console.warn('[player-d1-cache] D1 read failed; falling back to Neon', error);
     return null;
   }
 }
 
-async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
+async function writePublicEpisodeToD1(
+  episode: PlayerEpisode,
+  subtitles: PublicSubtitleTrack[]
+): Promise<void> {
   const skipReason = getPotentiallyExpiringEpisodeSource(episode);
   if (skipReason) {
     // Log only the field and reason; never expose playback URLs or query values.
@@ -368,7 +385,7 @@ async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
       )
       .bind(
         episode.id,
-        JSON.stringify(episode),
+        JSON.stringify({ episode, subtitles }),
         now,
         now + PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS
       )
@@ -389,13 +406,31 @@ async function invalidatePublicEpisodeD1Cache(id: string): Promise<void> {
   }
 }
 
-async function getPublicEpisodeWithD1Cache(id: string): Promise<PlayerEpisode | null> {
+async function getPublicEpisodeWithD1Cache(
+  id: string
+): Promise<PublicEpisodeD1CachePayload | null> {
   const cached = await readPublicEpisodeFromD1(id);
   if (cached) return cached;
 
   const episode = await getEpisodeById(id);
-  if (episode) await writePublicEpisodeToD1(episode);
-  return episode;
+  if (!episode) return null;
+
+  let subtitles: PublicSubtitleTrack[] = [];
+  try {
+    const rows = await listEpisodeSubtitles(episode.id);
+    subtitles = rows.map((row) => ({
+      id: row.id,
+      lang: row.lang,
+      label: row.label,
+      isDefault: row.is_default,
+      sortOrder: row.sort_order,
+    }));
+  } catch {
+    // Mantém compatibilidade caso a tabela de legendas ainda não esteja disponível.
+  }
+
+  await writePublicEpisodeToD1(episode, subtitles);
+  return { episode, subtitles };
 }
 
 function toEpisodeDto(ep: PlayerEpisode): EpisodeDto {
@@ -478,27 +513,12 @@ export const getPublicEpisodeFn = createServerFn({ method: 'GET' })
       return { status: 'db_unconfigured' };
     }
 
-    const episode = await getPublicEpisodeWithD1Cache(data.id);
-    if (!episode) {
+    const cached = await getPublicEpisodeWithD1Cache(data.id);
+    if (!cached) {
       return { status: 'not_found' };
     }
 
-    let subtitles: PublicSubtitleTrack[] = [];
-    try {
-      const subtitleRows = await listEpisodeSubtitles(episode.id);
-      subtitles = subtitleRows.map((row) => ({
-        id: row.id,
-        lang: row.lang,
-        label: row.label,
-        isDefault: row.is_default,
-        sortOrder: row.sort_order,
-      }));
-    } catch {
-      // Compatibilidade: se a migration 0016 ainda não foi aplicada, mantém reprodução normal sem legendas.
-      subtitles = [];
-    }
-
-    return buildPublicEpisodeResult(episode, subtitles);
+    return buildPublicEpisodeResult(cached.episode, cached.subtitles);
   });
 
 const KNOWN_UPSTREAM_REFERER_HOSTS = [
