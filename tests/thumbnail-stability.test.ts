@@ -398,7 +398,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
         sleep: async () => {},
         runAttempt: async ({ sourceUrl, viaProxy }) => {
           corsCalls.push({ url: sourceUrl, viaProxy });
-          throw new CanvasTaintedError(false);
+          throw new CanvasTaintedError(true);
         },
       }
     );
