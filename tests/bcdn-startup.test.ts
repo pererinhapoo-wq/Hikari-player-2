@@ -27,6 +27,8 @@ const BCDN_SAMPLE_URL =
   'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/a-3/id/73223/2/04-dub/cdn_stream.m3u8';
 const BCDN_CUSTOM_MANIFEST_URL =
   'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/fast/da46fc1c-cd8a-4fac-a5ae-78ffdef43331/cdn_stream.m';
+const BCDN_PLAYREADY_DECODE_URL =
+  'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/a-3/id/283938/1/09/cdn_stream.m3u8?token=test-token';
 const BCDN_SIGNED_URL =
   'https://vz-123.b-cdn.net/abc/playlist.m3u8?token=secret-bunny-token&expires=1999999999&bcdn_token=secret-bcdn-tok';
 const ANISTREAM_URL = 'https://app.anistream.biz/videos/ep01/master.m3u8?token=tok';
@@ -102,6 +104,23 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(customManifest?.provider).toBe('bcdn');
     expect(customManifest?.kind).toBe('hls');
     expect(customManifest?.needsProxy).toBe(false);
+
+    // Somente o endpoint PlayReady que apresentou erro de decodificação é testado via proxy.
+    const playReadyDecode = normalizeVideoSource(BCDN_PLAYREADY_DECODE_URL, 1);
+    expect(playReadyDecode?.provider).toBe('bcdn');
+    expect(playReadyDecode?.kind).toBe('hls');
+    expect(playReadyDecode?.needsProxy).toBe(true);
+    const playReadyEpisode = buildPublicEpisodeResult(
+      makeEpisodeRow({ video_url: BCDN_PLAYREADY_DECODE_URL, force_proxy: true }) as any
+    );
+    expect(playReadyEpisode.status).toBe('ok');
+    if (playReadyEpisode.status === 'ok') {
+      expect(playReadyEpisode.episode.sources[0].needsProxy).toBe(true);
+      expect(playReadyEpisode.episode.sources[0].playUrl).toMatch(/^\\/api\\/proxy\\/stream\\?/);
+    }
+
+    // Outros caminhos B-CDN continuam diretos.
+    expect(normalizeVideoSource('https://doce-de-leite-vegano.b-cdn.net/sbt/other/playlist.m3u8', 1)?.needsProxy).toBe(false);
     expect(detectSourceKind('https://other.example.test/cdn_stream.m')).toBe('iframe');
     // O proxy inspeciona apenas este manifesto .m; outros endpoints .m continuam fora do fluxo HLS.
     expect(shouldInspectForHlsManifest('application/octet-stream', new URL(BCDN_CUSTOM_MANIFEST_URL))).toBe(true);
