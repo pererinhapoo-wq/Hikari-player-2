@@ -1,4 +1,5 @@
 import { DEFAULT_HLS_LOAD_POLICIES } from '@/lib/hls-playback';
+import { isMywallpaperUrl } from '@/lib/video-sources';
 import {
   buildThumbnailTimestamps,
   classifyHlsThumbnailError,
@@ -1312,6 +1313,48 @@ export async function extractVideoThumbnails(
 
   try {
     throwIfAborted(signal);
+
+    // MyWallpaper já possui suporte no proxy assinado de reprodução. Usá-lo
+    // também na captura evita depender de CORS da CDN no navegador.
+    if (plan.mode === 'hls' && isMywallpaperUrl(plan.directUrl)) {
+      const proxyResponse = await fetch('/api/thumbnail-proxy-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: plan.directUrl }),
+        signal,
+      });
+      const proxyPayload = (await proxyResponse.json().catch(() => null)) as
+        | { proxyUrl?: string; error?: string }
+        | null;
+      if (!proxyResponse.ok || !proxyPayload?.proxyUrl) {
+        throw new ThumbnailCaptureError(
+          proxyPayload?.error || 'Não foi possível preparar o proxy seguro para a playlist M3U8.',
+          {
+            stage: 'manifest',
+            viaProxy: true,
+            category: proxyResponse.status === 403 ? 'incompatible' : 'network',
+            httpCode: proxyResponse.status,
+            retryable: proxyResponse.status >= 500,
+          }
+        );
+      }
+
+      const candidates = await runAttempt({
+        sourceUrl: proxyPayload.proxyUrl,
+        mode: 'hls',
+        viaProxy: true,
+        count,
+        maxWidth,
+        signal,
+        onProgress,
+      });
+      return {
+        ok: true,
+        candidates,
+        usedProxy: true,
+      };
+    }
+
     const candidates = await runAttempt({
       sourceUrl: plan.directUrl,
       mode: plan.mode,
@@ -1336,16 +1379,17 @@ export async function extractVideoThumbnails(
       };
     }
 
+    const viaProxy = err instanceof ThumbnailCaptureError && err.viaProxy;
     const errMessage = err instanceof Error ? err.message : 'Falha ao extrair frames do vídeo.';
-    const diagnostic = toThumbnailDiagnostic(err, false, 'manifest');
+    const diagnostic = toThumbnailDiagnostic(err, viaProxy, 'manifest');
     return {
       ok: false,
       candidates: [],
-      usedProxy: false,
+      usedProxy: viaProxy,
       error: withManualThumbnailGuidance(errMessage),
       diagnostic: {
         ...diagnostic,
-        viaProxy: false,
+        viaProxy,
       },
     };
   }
