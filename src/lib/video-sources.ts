@@ -685,6 +685,14 @@ export function detectSourceKind(
 
     if (isGoogleVideoUrl(trimmed)) return 'mp4';
     if (isRemoteControlMp4Url(parsed)) return 'mp4';
+    // Exceção pontual: este endpoint B-CDN entrega manifesto HLS com extensão .m.
+    // Não generalizar para outros .m até validar a reprodução desta fonte.
+    if (
+      host === 'doce-de-leite-vegano.b-cdn.net' &&
+      path === '/sbt/f-cdn/google/node/playready/fast/da46fc1c-cd8a-4fac-a5ae-78ffdef43331/cdn_stream.m'
+    ) {
+      return 'hls';
+    }
     if (host.includes('player.mediadelivery.net') || host.includes('mediadelivery.net')) return 'bunny';
     if (
       isLatencywriterUplinkHost(host) &&
