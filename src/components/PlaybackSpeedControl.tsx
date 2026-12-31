@@ -1,11 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_PLAYBACK_RATE,
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
   PLAYBACK_RATE_STEP,
   clampPlaybackRate,
-  formatPlaybackRate,
   getPlaybackRatePercent,
 } from '@/lib/playback-speed';
 
@@ -21,21 +20,54 @@ export function PlaybackSpeedControl({
   onCommit,
 }: PlaybackSpeedControlProps) {
   const [draftRate, setDraftRate] = useState(value);
+  const pendingRateRef = useRef(value);
+  const frameRef = useRef<number | null>(null);
   const normalizedRate = clampPlaybackRate(draftRate);
-  const formattedSpeed = formatPlaybackRate(normalizedRate);
+  const formattedSpeed = `${normalizedRate.toFixed(2)}x`;
   const speedPercent = getPlaybackRatePercent(normalizedRate);
 
   useEffect(() => {
+    pendingRateRef.current = value;
     setDraftRate(value);
   }, [value]);
 
-  const updateDraft = (rate: number) => {
-    const nextRate = clampPlaybackRate(rate);
+  useEffect(() => () => {
+    if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+  }, []);
+
+  const flushPreview = useCallback(() => {
+    frameRef.current = null;
+    const nextRate = pendingRateRef.current;
     setDraftRate(nextRate);
     onPreview(nextRate);
-  };
+  }, [onPreview]);
 
-  const commitDraft = () => onCommit(normalizedRate);
+  const updateDraft = useCallback((rate: number) => {
+    pendingRateRef.current = clampPlaybackRate(rate);
+    // Coalesce rapid pointer events to one visual update per frame.
+    if (frameRef.current === null) {
+      frameRef.current = requestAnimationFrame(flushPreview);
+    }
+  }, [flushPreview]);
+
+  const commitDraft = useCallback(() => {
+    if (frameRef.current !== null) {
+      cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    const finalRate = clampPlaybackRate(pendingRateRef.current);
+    setDraftRate(finalRate);
+    onPreview(finalRate);
+    onCommit(finalRate);
+  }, [onCommit, onPreview]);
+
+  const selectRate = (rate: number) => {
+    const nextRate = clampPlaybackRate(rate);
+    pendingRateRef.current = nextRate;
+    setDraftRate(nextRate);
+    onPreview(nextRate);
+    onCommit(nextRate);
+  };
 
   return (
     <div className="rounded-lg sm:rounded-xl bg-white/[0.04] border border-white/10 px-2.5 py-1.5 sm:px-3.5 sm:py-2.5">
@@ -44,7 +76,7 @@ export function PlaybackSpeedControl({
         <output
           data-testid="speed-panel-value"
           aria-live="off"
-          className="inline-block min-w-[5ch] text-right whitespace-nowrap font-mono tabular-nums font-semibold text-white"
+          className="inline-block w-[6ch] shrink-0 text-right whitespace-nowrap font-mono tabular-nums [font-variant-numeric:tabular-nums] font-semibold text-white"
         >
           {formattedSpeed}
         </output>
@@ -81,21 +113,21 @@ export function PlaybackSpeedControl({
       <div className="grid grid-cols-3 items-center mt-0.5 sm:mt-1.5 text-[10px] sm:text-[11px] leading-tight">
         <button
           type="button"
-          onClick={() => { updateDraft(MIN_PLAYBACK_RATE); onCommit(MIN_PLAYBACK_RATE); }}
+          onClick={() => selectRate(MIN_PLAYBACK_RATE)}
           className={`text-left font-mono tabular-nums transition-colors cursor-pointer ${normalizedRate === MIN_PLAYBACK_RATE ? 'text-[#d8b4fe] font-semibold' : 'text-slate-400 hover:text-white'}`}
         >
           0.25x
         </button>
         <button
           type="button"
-          onClick={() => { updateDraft(DEFAULT_PLAYBACK_RATE); onCommit(DEFAULT_PLAYBACK_RATE); }}
+          onClick={() => selectRate(DEFAULT_PLAYBACK_RATE)}
           className={`text-center transition-colors cursor-pointer ${normalizedRate === DEFAULT_PLAYBACK_RATE ? 'text-[#d8b4fe] font-semibold' : 'text-slate-400 hover:text-white'}`}
         >
           Normal
         </button>
         <button
           type="button"
-          onClick={() => { updateDraft(MAX_PLAYBACK_RATE); onCommit(MAX_PLAYBACK_RATE); }}
+          onClick={() => selectRate(MAX_PLAYBACK_RATE)}
           className={`text-right font-mono tabular-nums transition-colors cursor-pointer ${normalizedRate === MAX_PLAYBACK_RATE ? 'text-[#d8b4fe] font-semibold' : 'text-slate-400 hover:text-white'}`}
         >
           2.25x
