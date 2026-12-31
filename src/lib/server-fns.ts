@@ -1,4 +1,4 @@
-import { createServerFn } from '@tanstack/react-start';
+import { createServerFn, createServerOnlyFn } from '@tanstack/react-start';
 import {
   deleteCookie,
   getCookie,
@@ -224,13 +224,13 @@ function trySetResponseStatus(status: number): void {
   }
 }
 
-function tryGetRequest(): Request | null {
+const tryGetRequest = createServerOnlyFn((): Request | null => {
   try {
     return getRequest();
   } catch {
     return null;
   }
-}
+});
 
 type PlayerD1Statement = {
   bind(...values: Array<string | number | null>): {
