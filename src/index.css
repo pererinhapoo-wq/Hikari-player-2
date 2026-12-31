@@ -196,11 +196,15 @@
 
 @keyframes hikari-reveal-veil {
   0% {
-    opacity: 0.78;
+    opacity: 1;
     visibility: visible;
   }
-  38% {
-    opacity: 0.62;
+  68% {
+    opacity: 1;
+    visibility: visible;
+  }
+  74% {
+    opacity: 0.96;
     visibility: visible;
   }
   100% {
@@ -212,41 +216,53 @@
 @keyframes hikari-reveal-aura {
   0% {
     opacity: 0;
-    transform: translate3d(0, 0, 0) scale(0.84);
+    transform: translate3d(0, 0, 0) scale(0.76);
   }
-  34% {
+  22% {
+    opacity: 0.45;
+    transform: translate3d(0, 0, 0) scale(0.92);
+  }
+  56% {
+    opacity: 0.85;
+    transform: translate3d(0, 0, 0) scale(1.1);
+  }
+  74% {
     opacity: 0.95;
-    transform: translate3d(0, 0, 0) scale(1.04);
+    transform: translate3d(0, 0, 0) scale(1.42);
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, 0, 0) scale(1.2);
+    transform: translate3d(0, 0, 0) scale(1.85);
   }
 }
 
 @keyframes hikari-reveal-emblem {
   0% {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.91);
+    transform: translate3d(0, 12px, 0) scale(0.9);
   }
-  26% {
+  16% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
   }
-  62% {
+  75% {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1.015);
+  }
+  82% {
+    opacity: 0.92;
+    transform: translate3d(0, -1px, 0) scale(1.03);
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(1.04);
+    transform: translate3d(0, -6px, 0) scale(1.07);
   }
 }
 
 @keyframes hikari-reveal-sheen {
   0% {
     opacity: 0;
-    transform: translate3d(-145%, 0, 0);
+    transform: translate3d(-155%, 0, 0);
   }
   18% {
     opacity: 1;
@@ -256,13 +272,17 @@
   }
   100% {
     opacity: 0;
-    transform: translate3d(145%, 0, 0);
+    transform: translate3d(155%, 0, 0);
   }
 }
 
 @keyframes hikari-player-content-in {
   0% {
-    opacity: 0.68;
+    opacity: 0.35;
+    transform: translate3d(0, 8px, 0);
+  }
+  62% {
+    opacity: 0.35;
     transform: translate3d(0, 8px, 0);
   }
   100% {
@@ -274,46 +294,48 @@
 .hikari-reveal-overlay {
   background: radial-gradient(
     circle at 50% 50%,
-    rgba(24, 16, 46, 0.76) 0%,
-    rgba(9, 11, 16, 0.82) 52%,
-    rgba(9, 11, 16, 0.68) 100%
+    rgba(16, 10, 32, 0.99) 0%,
+    rgba(5, 4, 10, 0.995) 50%,
+    #020205 100%
   );
-  animation: hikari-reveal-veil 940ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  animation: hikari-reveal-veil 1800ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
 }
 
 .hikari-reveal-aura {
   position: absolute;
-  width: 24rem;
-  height: 24rem;
+  width: 26rem;
+  height: 26rem;
   border-radius: 9999px;
   background: radial-gradient(
     circle,
-    rgba(139, 92, 246, 0.36) 0%,
-    rgba(168, 85, 247, 0.16) 38%,
-    rgba(217, 70, 239, 0.06) 58%,
+    rgba(139, 92, 246, 0.42) 0%,
+    rgba(168, 85, 247, 0.2) 36%,
+    rgba(217, 70, 239, 0.08) 58%,
     transparent 74%
   );
-  animation: hikari-reveal-aura 920ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  animation: hikari-reveal-aura 1760ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
 }
 
 .hikari-reveal-emblem {
-  animation: hikari-reveal-emblem 900ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+  animation: hikari-reveal-emblem 1700ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
 }
 
 .hikari-reveal-sheen {
   background: linear-gradient(
     112deg,
-    transparent 24%,
-    rgba(255, 255, 255, 0.08) 38%,
-    rgba(255, 255, 255, 0.5) 49%,
-    rgba(216, 180, 254, 0.36) 54%,
-    transparent 72%
+    transparent 18%,
+    rgba(167, 139, 250, 0.16) 34%,
+    rgba(233, 213, 255, 0.48) 47%,
+    rgba(255, 255, 255, 0.58) 51%,
+    rgba(192, 132, 252, 0.42) 56%,
+    rgba(139, 92, 246, 0.14) 68%,
+    transparent 82%
   );
-  animation: hikari-reveal-sheen 540ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 190ms 1 both;
+  animation: hikari-reveal-sheen 920ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 320ms 1 both;
 }
 
 .hikari-player-content-enter {
-  animation: hikari-player-content-in 700ms cubic-bezier(0.16, 1, 0.3, 1) 1 backwards;
+  animation: hikari-player-content-in 1800ms cubic-bezier(0.16, 1, 0.3, 1) 1 backwards;
 }
 
 @media (max-width: 640px), (pointer: coarse) {

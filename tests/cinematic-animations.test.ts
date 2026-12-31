@@ -92,8 +92,12 @@ describe('Hikari Player — Cinematic External Interface Animations', () => {
     expect(indexCss).toContain('@keyframes hikari-player-content-in');
     expect(indexCss).toContain('.hikari-reveal-overlay');
     expect(indexCss).toContain('.hikari-player-content-enter');
-    expect(indexCss).toMatch(/hikari-reveal-veil\s+940ms/);
-    expect(indexCss).toMatch(/hikari-player-content-in\s+700ms.*backwards/);
+    expect(indexCss).toMatch(/hikari-reveal-veil\s+1800ms/);
+    expect(indexCss).toMatch(/hikari-reveal-emblem\s+1700ms/);
+    expect(indexCss).toMatch(/hikari-reveal-aura\s+1760ms/);
+    expect(indexCss).toMatch(/hikari-reveal-sheen\s+920ms.*320ms/);
+    expect(indexCss).toMatch(/hikari-player-content-in\s+1800ms.*backwards/);
+    expect(indexCss).toMatch(/hikari-reveal-veil[\s\S]*?0%\s*\{\s*opacity:\s*1;/);
     expect(indexCss).not.toMatch(/backdrop-filter/i);
     expect(indexCss).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*\.hikari-reveal-overlay\s*\{[\s\S]*display:\s*none\s*!important/);
 
