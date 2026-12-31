@@ -50,6 +50,7 @@ export interface ExtractThumbnailsDeps {
 
 export const PROXY_TRANSIENT_RETRY_DELAY_MS = 600;
 export const HLS_NETWORK_RETRY_DELAYS_MS = [400, 900] as const;
+export const THUMBNAIL_MANIFEST_TIMEOUT_MS = 45_000;
 
 export interface ThumbnailCaptureErrorMeta {
   stage: ThumbnailDiagnosticStage;
@@ -1018,7 +1019,7 @@ async function runSingleCaptureAttempt(
                 retryable: true,
               })
             );
-          }, 20000);
+          }, THUMBNAIL_MANIFEST_TIMEOUT_MS);
 
           const onAttached = () => {
             hls.loadSource(sourceUrl);
