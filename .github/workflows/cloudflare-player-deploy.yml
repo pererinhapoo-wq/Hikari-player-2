@@ -30,6 +30,8 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       IMAGEKIT_PRIVATE_KEY: ${{ secrets.IMAGEKIT_PRIVATE_KEY }}
       IMAGEKIT_URL_ENDPOINT: ${{ secrets.IMAGEKIT_URL_ENDPOINT }}
+      UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+      UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,11 +42,11 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Verify Cloudflare and ImageKit credentials
+      - name: Verify Cloudflare, ImageKit and Upstash credentials
         shell: bash
         run: |
           set -euo pipefail
-          for name in CLOUDFLARE_API_TOKEN IMAGEKIT_PRIVATE_KEY IMAGEKIT_URL_ENDPOINT; do
+          for name in CLOUDFLARE_API_TOKEN IMAGEKIT_PRIVATE_KEY IMAGEKIT_URL_ENDPOINT UPSTASH_REDIS_REST_URL UPSTASH_REDIS_REST_TOKEN; do
             if [ -z "${!name:-}" ]; then
               echo "$name is missing. Add it in repository Settings > Secrets and variables > Actions."
               exit 1
@@ -74,12 +76,14 @@ jobs:
           console.log('Worker entrypoint and PLAYER_DB binding verified.');
           NODE
 
-      - name: Configure ImageKit secrets on Cloudflare Worker
+      - name: Configure ImageKit and Upstash secrets on Cloudflare Worker
         shell: bash
         run: |
           set -euo pipefail
           printf '%s' "$IMAGEKIT_PRIVATE_KEY" | npx --yes wrangler@4 secret put IMAGEKIT_PRIVATE_KEY --config dist/server/wrangler.json
           printf '%s' "$IMAGEKIT_URL_ENDPOINT" | npx --yes wrangler@4 secret put IMAGEKIT_URL_ENDPOINT --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_URL" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_URL --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_TOKEN" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_TOKEN --config dist/server/wrangler.json
 
       - name: Deploy to Cloudflare
         run: npx --yes wrangler@4 deploy --config dist/server/wrangler.json
