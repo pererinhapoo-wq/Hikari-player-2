@@ -298,13 +298,22 @@ function isSafeForPublicEpisodeD1Cache(episode: PlayerEpisode): boolean {
   return !hasPotentiallyExpiringEpisodeSource(episode);
 }
 
-function getPlayerD1Database(): PlayerD1Database | null {
+const getPlayerD1Database = createServerOnlyFn(async (): Promise<PlayerD1Database | null> => {
+  try {
+    // Nitro's Cloudflare runtime exposes bindings through cloudflare:workers.
+    // Keep this import server-only so it never enters the browser bundle.
+    const { env } = await import('cloudflare:workers');
+    if (env.PLAYER_DB) return env.PLAYER_DB as PlayerD1Database;
+  } catch {
+    // Non-Cloudflare runtimes (unit tests/local Node) use the request fallback below.
+  }
+
   const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
   return request?.runtime?.cloudflare?.env?.PLAYER_DB ?? null;
-}
+});
 
 async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null> {
-  const database = getPlayerD1Database();
+  const database = await getPlayerD1Database();
   if (!database) return null;
 
   try {
@@ -328,7 +337,7 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
 async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
   if (!isSafeForPublicEpisodeD1Cache(episode)) return;
 
-  const database = getPlayerD1Database();
+  const database = await getPlayerD1Database();
   if (!database) return;
 
   try {
@@ -350,7 +359,7 @@ async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
 }
 
 async function invalidatePublicEpisodeD1Cache(id: string): Promise<void> {
-  const database = getPlayerD1Database();
+  const database = await getPlayerD1Database();
   if (!database) return;
 
   try {
