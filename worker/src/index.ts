@@ -1225,6 +1225,9 @@ function resolveUpstreamRefererMatch(
   env: WorkerEnv
 ): { primary: string; matchedRule: boolean } {
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
+  if (hostname === 'doce-de-leite-vegano.b-cdn.net') {
+    return { primary: 'https://www.sbt.com.br/', matchedRule: true };
+  }
   const rules = new Map<string, string>([
     ['maximaimg.online', env.PLAYER_MAXIMAIMG_REFERER?.trim() || DEFAULT_MAXIMAIMG_REFERER],
     ['mywallpaper-4k-image.net', DEFAULT_MAXIMAIMG_REFERER],
@@ -1403,6 +1406,10 @@ export function getUpstreamHeaders(
     }
   } else if (isAnidriveHost(targetUrl.hostname)) {
     headers.set('Origin', ANIDRIVE_ORIGIN);
+  } else if (
+    targetUrl.hostname.toLowerCase().replace(/\.+$/, '') === 'doce-de-leite-vegano.b-cdn.net'
+  ) {
+    headers.set('Origin', 'https://www.sbt.com.br');
   }
 
   return headers;
@@ -1615,6 +1622,18 @@ function resolveWorkerHlsResourceUrl(trimmedUri: string, baseUrl: string): strin
     }
 
     return resolved.toString();
+  }
+
+  // B-CDN desta fonte usa token de query no manifesto e pode omiti-lo
+  // nas referências relativas. Só propaga credenciais dentro do mesmo host exato.
+  if (
+    baseObj.protocol === resolved.protocol &&
+    baseObj.port === resolved.port &&
+    normalizeWorkerAniStreamHostname(baseObj.hostname) === 'doce-de-leite-vegano.b-cdn.net' &&
+    normalizeWorkerAniStreamHostname(resolved.hostname) === 'doce-de-leite-vegano.b-cdn.net' &&
+    baseObj.pathname.toLowerCase().startsWith('/sbt/f-cdn/google/node/playready/')
+  ) {
+    return propagateWorkerMissingQueryParamsExact(baseObj, resolved);
   }
 
   if (isWorkerLatencywriterHost(baseObj.hostname)) {
@@ -2155,7 +2174,10 @@ async function fetchWith403RefererFallbackWorker(
     customReferer?.trim() || customOrigin?.trim() || customUserAgent?.trim()
   );
   const allowLearnedCache =
-    !isMaximaimgHost(hostname) && !hasExplicitSourceHeaders && Boolean(learnedStore);
+    !isMaximaimgHost(hostname) &&
+    hostname !== 'doce-de-leite-vegano.b-cdn.net' &&
+    !hasExplicitSourceHeaders &&
+    Boolean(learnedStore);
   const cacheKey = buildWorkerLearnedRefererKey(
     resolveWorkerRefererCacheEnvScope(incomingRequest, env),
     hostname
