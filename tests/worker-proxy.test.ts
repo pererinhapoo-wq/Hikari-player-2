@@ -121,7 +121,7 @@ describe('Cloudflare Worker Edge Proxy', () => {
     const sig = createProxySignature(manifestUrl, exp);
     const requestUrl = `https://hikari-media-proxy.workers.dev/api/proxy/stream?url=${encodeURIComponent(manifestUrl)}&exp=${exp}&sig=${sig}`;
     let capturedInit: CfRequestInit | undefined;
-    const fakePlaylist = '#EXTM3U\\n#EXTINF:4.0,\\nsegment-001.ts\\n#EXT-X-ENDLIST';
+    const fakePlaylist = '#EXTM3U\\n#EXTINF:4.0,\\nsegment-001.ts\\n#EXTINF:4.0,\\nhttps://segments.other-cdn.example/segment-002.ts\\n#EXT-X-ENDLIST';
     const fetcher = vi.fn(async (_input: string, init?: CfRequestInit) => {
       capturedInit = init;
       return new Response(fakePlaylist, {
@@ -150,9 +150,13 @@ describe('Cloudflare Worker Edge Proxy', () => {
     expect(new URL(signedSegmentTarget!).searchParams.get('token')).toBe('unit-test-token');
 
     // Um destino externo não recebe o token da origem B-CDN.
-    const external = new URL('https://segments.other-cdn.example/segment.ts');
-    const base = new URL(manifestUrl);
-    expect(base.hostname).not.toBe(external.hostname);
+    const externalProxyPath = rewritten.split('\\n').find((line) =>
+      line.includes('segments.other-cdn.example')
+    );
+    expect(externalProxyPath).toBeTruthy();
+    const externalProxyUrl = new URL(externalProxyPath!, 'https://hikari-media-proxy.workers.dev');
+    const externalTarget = externalProxyUrl.searchParams.get('url');
+    expect(externalTarget).toBe('https://segments.other-cdn.example/segment-002.ts');
   });
 
   it('remove header Origin, envia Referer do provedor + UA Chrome, usa cf.cacheEverything e reescreve M3U8 com assinatura estável', async () => {
