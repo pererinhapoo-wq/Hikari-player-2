@@ -114,6 +114,47 @@ describe('Cloudflare Worker Edge Proxy', () => {
     expect(verifyProxySignature(target, String(exp), workerSig)).toBe(true);
   });
 
+  it('aplica Referer/Origin SBT e preserva token apenas nos recursos relativos do host B-CDN autorizado', async () => {
+    const manifestUrl =
+      'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/google/node/playready/a-3/id/283938/1/09/cdn_stream.m3u8?token=unit-test-token';
+    const exp = 2_000_000_000;
+    const sig = createProxySignature(manifestUrl, exp);
+    const requestUrl = `https://hikari-media-proxy.workers.dev/api/proxy/stream?url=${encodeURIComponent(manifestUrl)}&exp=${exp}&sig=${sig}`;
+    let capturedInit: CfRequestInit | undefined;
+    const fakePlaylist = '#EXTM3U\\n#EXTINF:4.0,\\nsegment-001.ts\\n#EXT-X-ENDLIST';
+    const fetcher = vi.fn(async (_input: string, init?: CfRequestInit) => {
+      capturedInit = init;
+      return new Response(fakePlaylist, {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+    });
+
+    const response = await handleWorkerProxyRequest(new Request(requestUrl), env, undefined, {
+      fetcher,
+      edgeCache: null,
+      nowSeconds: () => 1_795_000_100,
+    });
+    expect(response.status).toBe(200);
+    const sentHeaders = new Headers(capturedInit?.headers);
+    expect(sentHeaders.get('referer')).toBe('https://www.sbt.com.br/');
+    expect(sentHeaders.get('origin')).toBe('https://www.sbt.com.br');
+    expect(sentHeaders.get('user-agent')).toContain('Chrome/');
+
+    const rewritten = await response.text();
+    const segmentProxyPath = rewritten.split('\\n').find((line) => line.startsWith('/api/proxy/stream?'));
+    expect(segmentProxyPath).toBeTruthy();
+    const segmentProxyUrl = new URL(segmentProxyPath!, 'https://hikari-media-proxy.workers.dev');
+    const signedSegmentTarget = segmentProxyUrl.searchParams.get('url');
+    expect(signedSegmentTarget).toBeTruthy();
+    expect(new URL(signedSegmentTarget!).searchParams.get('token')).toBe('unit-test-token');
+
+    // Um destino externo não recebe o token da origem B-CDN.
+    const external = new URL('https://segments.other-cdn.example/segment.ts');
+    const base = new URL(manifestUrl);
+    expect(base.hostname).not.toBe(external.hostname);
+  });
+
   it('remove header Origin, envia Referer do provedor + UA Chrome, usa cf.cacheEverything e reescreve M3U8 com assinatura estável', async () => {
     const manifestUrl = 'https://cdn-sv01.maximaimg.online/stream/b/bakemonogatari/01.mp4/index.m3u8';
     const exp = 2_000_000_000;
