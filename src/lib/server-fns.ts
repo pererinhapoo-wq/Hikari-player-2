@@ -243,16 +243,6 @@ type PlayerD1Database = {
   prepare(query: string): PlayerD1Statement;
 };
 
-type PlayerRequestWithCloudflareRuntime = Request & {
-  runtime?: {
-    cloudflare?: {
-      env?: {
-        PLAYER_DB?: PlayerD1Database;
-      };
-    };
-  };
-};
-
 const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 20;
 
 const D1_CACHE_EXPIRING_QUERY_KEY =
@@ -299,19 +289,13 @@ function isSafeForPublicEpisodeD1Cache(episode: PlayerEpisode): boolean {
 }
 
 const getPlayerD1Database = createServerOnlyFn(async (): Promise<PlayerD1Database | null> => {
-  // Nitro attaches Cloudflare bindings to the active request. Resolve this first:
-  // it is request-scoped and works with TanStack Start's server request context.
-  const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
-  const requestDatabase = request?.runtime?.cloudflare?.env?.PLAYER_DB;
-  if (requestDatabase) return requestDatabase;
-
-  // Keep the Workers module fallback server-only for runtimes where the request
-  // adapter does not expose Nitro's runtime extension (and for local workerd).
+  // TanStack Start on Cloudflare exposes bindings through the Workers env module.
+  // Keep this module dynamically loaded so Node-based unit tests can import this file.
   try {
-    const { env } = await import('cloudflare:workers');
-    return (env.PLAYER_DB as PlayerD1Database | undefined) ?? null;
-  } catch {
-    // Non-Cloudflare runtimes (unit tests/local Node) have no Workers bindings.
+    const { getPlayerD1Binding } = await import('./cloudflare-player-env.server');
+    return getPlayerD1Binding();
+  } catch (error) {
+    console.warn('[player-d1-cache] Cloudflare PLAYER_DB binding unavailable', error);
     return null;
   }
 });
@@ -332,14 +316,17 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
     if (!row?.payload_json) return null;
     const parsed = JSON.parse(row.payload_json) as PlayerEpisode;
     return parsed && parsed.id === id && isSafeForPublicEpisodeD1Cache(parsed) ? parsed : null;
-  } catch {
-    // D1 is an optional read cache. Neon remains the source of truth.
+  } catch (error) {
+    console.warn('[player-d1-cache] D1 read failed; falling back to Neon', error);
     return null;
   }
 }
 
 async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
-  if (!isSafeForPublicEpisodeD1Cache(episode)) return;
+  if (!isSafeForPublicEpisodeD1Cache(episode)) {
+    console.info('[player-d1-cache] episode skipped because a playback URL may expire');
+    return;
+  }
 
   const database = await getPlayerD1Database();
   if (!database) return;
@@ -357,8 +344,8 @@ async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
         now + PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS
       )
       .run();
-  } catch {
-    // A cache write failure must never interrupt episode playback.
+  } catch (error) {
+    console.warn('[player-d1-cache] D1 write failed; playback continues from Neon', error);
   }
 }
 
