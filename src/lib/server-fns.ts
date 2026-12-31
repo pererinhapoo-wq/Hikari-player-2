@@ -232,6 +232,98 @@ function tryGetRequest(): Request | null {
   }
 }
 
+type PlayerD1Statement = {
+  bind(...values: Array<string | number | null>): {
+    first<T>(): Promise<T | null>;
+    run(): Promise<unknown>;
+  };
+};
+
+type PlayerD1Database = {
+  prepare(query: string): PlayerD1Statement;
+};
+
+type PlayerRequestWithCloudflareRuntime = Request & {
+  runtime?: {
+    cloudflare?: {
+      env?: {
+        PLAYER_DB?: PlayerD1Database;
+      };
+    };
+  };
+};
+
+const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 20;
+
+function getPlayerD1Database(): PlayerD1Database | null {
+  const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
+  return request?.runtime?.cloudflare?.env?.PLAYER_DB ?? null;
+}
+
+async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null> {
+  const database = getPlayerD1Database();
+  if (!database) return null;
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const row = await database
+      .prepare(
+        'SELECT payload_json FROM episode_cache WHERE episode_id = ?1 AND expires_at > ?2 LIMIT 1'
+      )
+      .bind(id, now)
+      .first<{ payload_json: string }>();
+
+    if (!row?.payload_json) return null;
+    const parsed = JSON.parse(row.payload_json) as PlayerEpisode;
+    return parsed && parsed.id === id ? parsed : null;
+  } catch {
+    // D1 is an optional read cache. Neon remains the source of truth.
+    return null;
+  }
+}
+
+async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
+  const database = getPlayerD1Database();
+  if (!database) return;
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    await database
+      .prepare(
+        'INSERT INTO episode_cache (episode_id, payload_json, cached_at, expires_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(episode_id) DO UPDATE SET payload_json = excluded.payload_json, cached_at = excluded.cached_at, expires_at = excluded.expires_at'
+      )
+      .bind(
+        episode.id,
+        JSON.stringify(episode),
+        now,
+        now + PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS
+      )
+      .run();
+  } catch {
+    // A cache write failure must never interrupt episode playback.
+  }
+}
+
+async function invalidatePublicEpisodeD1Cache(id: string): Promise<void> {
+  const database = getPlayerD1Database();
+  if (!database) return;
+
+  try {
+    await database.prepare('DELETE FROM episode_cache WHERE episode_id = ?1').bind(id).run();
+  } catch {
+    // Cache invalidation is best-effort; the short TTL bounds stale entries.
+  }
+}
+
+async function getPublicEpisodeWithD1Cache(id: string): Promise<PlayerEpisode | null> {
+  const cached = await readPublicEpisodeFromD1(id);
+  if (cached) return cached;
+
+  const episode = await getEpisodeById(id);
+  if (episode) await writePublicEpisodeToD1(episode);
+  return episode;
+}
+
 function toEpisodeDto(ep: PlayerEpisode): EpisodeDto {
   return {
     ...ep,
