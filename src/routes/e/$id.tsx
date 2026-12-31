@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { AlertTriangle, Film } from 'lucide-react';
 import { EpisodePlayer } from '@/components/EpisodePlayer';
+import { HikariPurpleReveal } from '@/components/HikariPurpleReveal';
 import { getActiveSourcePreconnectLinks } from '@/lib/hls-playback';
 import { resolvePlayerPosterUrl } from '@/lib/image-optimization';
 import { getPublicEpisodeFn } from '@/lib/server-fns';
@@ -116,7 +117,8 @@ function PublicEpisodePage() {
 
   return (
     <main className="min-h-screen bg-transparent flex flex-col items-center justify-center px-4 sm:px-8 py-6 sm:py-10">
-      <div className="w-full max-w-5xl space-y-4">
+      <HikariPurpleReveal />
+      <div className="w-full max-w-5xl space-y-4 hikari-player-content-enter">
         <header className="hikari-header-enter flex items-center justify-between gap-3 sm:gap-4">
           <div className="min-w-0 flex-1">
             <h1 className="text-xs sm:text-sm md:text-base lg:text-xl font-semibold tracking-tight text-white whitespace-nowrap">

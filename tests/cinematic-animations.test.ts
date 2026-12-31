@@ -80,4 +80,39 @@ describe('Hikari Player — Cinematic External Interface Animations', () => {
     expect(playerTsx).not.toContain('hikari-ambient');
     expect(playerTsx).not.toContain('hikari-page');
   });
+
+  it('implements non-blocking Hikari Purple Reveal on /e/$id using GPU transforms only and respecting reduced motion', () => {
+    const revealTsx = readWorkspaceFile('src/components/HikariPurpleReveal.tsx');
+
+    // Pure CSS GPU choreography (~940ms), no blur/will-change/backdrop-filter
+    expect(indexCss).toContain('@keyframes hikari-reveal-veil');
+    expect(indexCss).toContain('@keyframes hikari-reveal-aura');
+    expect(indexCss).toContain('@keyframes hikari-reveal-emblem');
+    expect(indexCss).toContain('@keyframes hikari-reveal-sheen');
+    expect(indexCss).toContain('@keyframes hikari-player-content-in');
+    expect(indexCss).toContain('.hikari-reveal-overlay');
+    expect(indexCss).toContain('.hikari-player-content-enter');
+    expect(indexCss).toMatch(/hikari-reveal-veil\s+940ms/);
+    expect(indexCss).toMatch(/hikari-player-content-in\s+700ms.*backwards/);
+    expect(indexCss).not.toMatch(/backdrop-filter/i);
+    expect(indexCss).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*\.hikari-reveal-overlay\s*\{[\s\S]*display:\s*none\s*!important/);
+
+    // Reuses existing icon at low fetch priority, never blocks clicks, no timers/rAF, self-unmounts on animationEnd
+    expect(revealTsx).toContain('pointer-events-none');
+    expect(revealTsx).toContain('aria-hidden="true"');
+    expect(revealTsx).toContain('onAnimationEnd');
+    expect(revealTsx).toContain('event.target === event.currentTarget');
+    expect(revealTsx).toContain('src="/icon-192.png"');
+    expect(revealTsx).toContain('fetchPriority="low"');
+    expect(revealTsx).toContain('prefers-reduced-motion: reduce');
+    expect(revealTsx).not.toContain('setTimeout');
+    expect(revealTsx).not.toContain('setInterval');
+    expect(revealTsx).not.toContain('requestAnimationFrame');
+
+    // Mounted as a sibling to EpisodePlayer so video loading starts immediately at t=0
+    expect(episodeTsx).toContain('<HikariPurpleReveal />');
+    expect(episodeTsx).toContain('hikari-player-content-enter');
+    expect(episodeTsx).toContain('<EpisodePlayer');
+  });
 });
+

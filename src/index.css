@@ -194,6 +194,128 @@
   animation: hikari-divider-sweep 9s ease-in-out infinite alternate;
 }
 
+@keyframes hikari-reveal-veil {
+  0% {
+    opacity: 0.78;
+    visibility: visible;
+  }
+  38% {
+    opacity: 0.62;
+    visibility: visible;
+  }
+  100% {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+@keyframes hikari-reveal-aura {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(0.84);
+  }
+  34% {
+    opacity: 0.95;
+    transform: translate3d(0, 0, 0) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(1.2);
+  }
+}
+
+@keyframes hikari-reveal-emblem {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.91);
+  }
+  26% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  62% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(1.04);
+  }
+}
+
+@keyframes hikari-reveal-sheen {
+  0% {
+    opacity: 0;
+    transform: translate3d(-145%, 0, 0);
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(145%, 0, 0);
+  }
+}
+
+@keyframes hikari-player-content-in {
+  0% {
+    opacity: 0.68;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.hikari-reveal-overlay {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(24, 16, 46, 0.76) 0%,
+    rgba(9, 11, 16, 0.82) 52%,
+    rgba(9, 11, 16, 0.68) 100%
+  );
+  animation: hikari-reveal-veil 940ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.hikari-reveal-aura {
+  position: absolute;
+  width: 24rem;
+  height: 24rem;
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle,
+    rgba(139, 92, 246, 0.36) 0%,
+    rgba(168, 85, 247, 0.16) 38%,
+    rgba(217, 70, 239, 0.06) 58%,
+    transparent 74%
+  );
+  animation: hikari-reveal-aura 920ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.hikari-reveal-emblem {
+  animation: hikari-reveal-emblem 900ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+}
+
+.hikari-reveal-sheen {
+  background: linear-gradient(
+    112deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.08) 38%,
+    rgba(255, 255, 255, 0.5) 49%,
+    rgba(216, 180, 254, 0.36) 54%,
+    transparent 72%
+  );
+  animation: hikari-reveal-sheen 540ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 190ms 1 both;
+}
+
+.hikari-player-content-enter {
+  animation: hikari-player-content-in 700ms cubic-bezier(0.16, 1, 0.3, 1) 1 backwards;
+}
+
 @media (max-width: 640px), (pointer: coarse) {
   .hikari-ambient-orb-violet,
   .hikari-ambient-orb-magenta {
@@ -203,6 +325,11 @@
 
   .hikari-divider-glow::before {
     animation-duration: 12s;
+  }
+
+  .hikari-reveal-aura {
+    width: 18rem;
+    height: 18rem;
   }
 }
 
@@ -217,7 +344,16 @@
 
   .hikari-ambient-orb-violet,
   .hikari-ambient-orb-magenta,
-  .hikari-divider-glow::before {
+  .hikari-divider-glow::before,
+  .hikari-reveal-aura,
+  .hikari-reveal-emblem,
+  .hikari-reveal-sheen,
+  .hikari-player-content-enter {
+    animation: none !important;
+  }
+
+  .hikari-reveal-overlay {
+    display: none !important;
     animation: none !important;
   }
 }
@@ -229,4 +365,5 @@ video::cue {
   font-family: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   line-height: 1.35;
 }
+
 
