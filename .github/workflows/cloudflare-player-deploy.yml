@@ -62,8 +62,97 @@ jobs:
             --write-out $'\\n%{http_code}' \
             "$upstash_url/ping" \
             --header "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN")"
-          status="${raw##*$'\\n'}"
+          status="${raw##*}"
           body="${raw%$'\\n'*}"
+          if [ "$status" != "200" ]; then
+            echo "Upstash REST returned HTTP $status: $body"
+            exit 1
+          fi
+          node -e 'const payload = JSON.parse(process.argv[1]); if (payload.result !== "PONG") process.exit(1); console.log("Upstash REST connection verified.");' "$body"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build TanStack Start for Cloudflare
+        run: npm run build
+
+      - name: TypeScript validation
+        run: npm run lint
+
+      - name: Test Upstash L1 cache and fail-open behavior
+        run: npx vitest run tests/upstash-learned-referer.test.ts
+
+      - name: Verify generated Cloudflare config and D1 binding
+        run: |
+          test -f dist/server/wrangler.json
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('dist/server/wrangler.json', 'utf8'));
+          const d1 = (config.d1_databases ?? []).find((item) => item.binding === 'PLAYER_DB');
+          if (!config.main) throw new Error('Generated Wrangler config has no Worker entrypoint.');
+          if (!d1 || d1.database_id !== 'e0765493-4649-4ef1-a5fb-5fc824e10ed5') {
+            throw new Error('Generated config is missing the expected PLAYER_DB D1 binding.');
+          }
+          console.log('Worker entrypoint and PLAYER_DB binding verified.');
+          NODE
+
+      - name: Configure ImageKit and Upstash secrets on Cloudflare Worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$IMAGEKIT_PRIVATE_KEY" | npx --yes wrangler@4 secret put IMAGEKIT_PRIVATE_KEY --config dist/server/wrangler.json
+          printf '%s' "$IMAGEKIT_URL_ENDPOINT" | npx --yes wrangler@4 secret put IMAGEKIT_URL_ENDPOINT --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_URL" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_URL --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_TOKEN" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_TOKEN --config dist/server/wrangler.json
+
+      - name: Deploy to Cloudflare
+        run: npx --yes wrangler@4 deploy --config dist/server/wrangler.json
+\n'}"
+          body="${raw%*}"
+          if [ "$status" != "200" ]; then
+            echo "Upstash REST returned HTTP $status: $body"
+            exit 1
+          fi
+          node -e 'const payload = JSON.parse(process.argv[1]); if (payload.result !== "PONG") process.exit(1); console.log("Upstash REST connection verified.");' "$body"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build TanStack Start for Cloudflare
+        run: npm run build
+
+      - name: TypeScript validation
+        run: npm run lint
+
+      - name: Test Upstash L1 cache and fail-open behavior
+        run: npx vitest run tests/upstash-learned-referer.test.ts
+
+      - name: Verify generated Cloudflare config and D1 binding
+        run: |
+          test -f dist/server/wrangler.json
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('dist/server/wrangler.json', 'utf8'));
+          const d1 = (config.d1_databases ?? []).find((item) => item.binding === 'PLAYER_DB');
+          if (!config.main) throw new Error('Generated Wrangler config has no Worker entrypoint.');
+          if (!d1 || d1.database_id !== 'e0765493-4649-4ef1-a5fb-5fc824e10ed5') {
+            throw new Error('Generated config is missing the expected PLAYER_DB D1 binding.');
+          }
+          console.log('Worker entrypoint and PLAYER_DB binding verified.');
+          NODE
+
+      - name: Configure ImageKit and Upstash secrets on Cloudflare Worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$IMAGEKIT_PRIVATE_KEY" | npx --yes wrangler@4 secret put IMAGEKIT_PRIVATE_KEY --config dist/server/wrangler.json
+          printf '%s' "$IMAGEKIT_URL_ENDPOINT" | npx --yes wrangler@4 secret put IMAGEKIT_URL_ENDPOINT --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_URL" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_URL --config dist/server/wrangler.json
+          printf '%s' "$UPSTASH_REDIS_REST_TOKEN" | npx --yes wrangler@4 secret put UPSTASH_REDIS_REST_TOKEN --config dist/server/wrangler.json
+
+      - name: Deploy to Cloudflare
+        run: npx --yes wrangler@4 deploy --config dist/server/wrangler.json
+\n'*}"
           if [ "$status" != "200" ]; then
             echo "Upstash REST returned HTTP $status: $body"
             exit 1
