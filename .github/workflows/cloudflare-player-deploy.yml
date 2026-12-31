@@ -56,10 +56,10 @@ jobs:
 
       - name: Verify generated Cloudflare config and D1 binding
         run: |
-          test -f .output/server/wrangler.json
+          test -f dist/server/wrangler.json
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
-          const config = JSON.parse(fs.readFileSync('.output/server/wrangler.json', 'utf8'));
+          const config = JSON.parse(fs.readFileSync('dist/server/wrangler.json', 'utf8'));
           const d1 = (config.d1_databases ?? []).find((item) => item.binding === 'PLAYER_DB');
           if (!config.main) throw new Error('Generated Wrangler config has no Worker entrypoint.');
           if (!d1 || d1.database_id !== 'e0765493-4649-4ef1-a5fb-5fc824e10ed5') {
@@ -69,4 +69,4 @@ jobs:
           NODE
 
       - name: Deploy to Cloudflare
-        run: npx --yes wrangler@4 deploy --config .output/server/wrangler.json
+        run: npx --yes wrangler@4 deploy --config dist/server/wrangler.json

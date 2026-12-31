@@ -1,6 +1,7 @@
 name = "hikari-player-2"
 main = "@tanstack/react-start/server-entry"
 compatibility_date = "2025-07-15"
+compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
 [[d1_databases]]
