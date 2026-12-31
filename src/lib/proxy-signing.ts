@@ -441,6 +441,17 @@ function resolveHlsResourceUrl(rawUri: string, baseUrl: string): string {
     return propagateMissingQueryParamsExact(baseObj, resolved);
   }
 
+  if (normalizeAniStreamHostname(baseObj.hostname) === 'doce-de-leite-vegano.b-cdn.net') {
+    const sameAuthorizedBcdnHost =
+      baseObj.protocol === resolved.protocol &&
+      baseObj.port === resolved.port &&
+      normalizeAniStreamHostname(resolved.hostname) === 'doce-de-leite-vegano.b-cdn.net' &&
+      baseObj.pathname.toLowerCase().startsWith('/sbt/f-cdn/google/node/playready/');
+    return sameAuthorizedBcdnHost
+      ? propagateMissingQueryParamsExact(baseObj, resolved)
+      : resolved.toString();
+  }
+
   for (const [key, value] of baseObj.searchParams.entries()) {
     const lowerKey = key.toLowerCase();
     const isGenericAuthParam =
