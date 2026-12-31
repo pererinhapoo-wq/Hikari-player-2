@@ -115,9 +115,9 @@ function makeFakePngBytes(size = 1024): Uint8Array<ArrayBuffer> {
 }
 
 describe('buildThumbnailTimestamps', () => {
-  it('returns 6 distinct spread timestamps avoiding frame 0 and final credits', () => {
-    const times = buildThumbnailTimestamps(1440, 6); // 24 min episode
-    expect(times).toHaveLength(6);
+  it('returns 12 distinct spread timestamps avoiding frame 0 and final credits', () => {
+    const times = buildThumbnailTimestamps(1440, 12); // 24 min episode
+    expect(times).toHaveLength(12);
     expect(times[0]).toBeGreaterThan(10);
     expect(times[times.length - 1]).toBeLessThan(1440);
     for (let i = 1; i < times.length; i++) {
@@ -125,10 +125,11 @@ describe('buildThumbnailTimestamps', () => {
     }
   });
 
-  it('handles 5-frame request and short clips safely', () => {
+  it('respects smaller requests and handles short clips safely', () => {
     expect(buildThumbnailTimestamps(600, 5)).toHaveLength(5);
-    const shortTimes = buildThumbnailTimestamps(3, 6);
+    const shortTimes = buildThumbnailTimestamps(3, 12);
     expect(shortTimes.length).toBeGreaterThanOrEqual(5);
+    expect(shortTimes.length).toBeLessThanOrEqual(12);
     expect(shortTimes[0]).toBeGreaterThan(0);
     expect(shortTimes[shortTimes.length - 1]).toBeLessThan(3);
   });
