@@ -35,6 +35,17 @@ const EXTERNAL_SRT_MAX_REDIRECTS = 3;
 
 const recentSubtitleRequests = new Map<string, { count: number; firstAt: number }>();
 
+async function invalidatePublicEpisodeCache(episodeId: string): Promise<void> {
+  try {
+    const { getPlayerD1Binding } = await import('./cloudflare-player-env.server');
+    const database = getPlayerD1Binding();
+    if (!database) return;
+    await database.prepare('DELETE FROM episode_cache WHERE episode_id = ?1').bind(episodeId).run();
+  } catch {
+    // A expiração curta do cache limita dados antigos quando o D1 estiver indisponível.
+  }
+}
+
 export function resetSubtitleRateLimitForTests(): void {
   recentSubtitleRequests.clear();
 }
@@ -452,6 +463,8 @@ export async function handleAdminSubtitlesRequest(
           { status: 404, headers: { 'Cache-Control': 'no-store' } }
         );
       }
+      await invalidatePublicEpisodeCache(updated.episode_id);
+      await invalidatePublicEpisodeCache(updated.episode_id);
       return Response.json(
         {
           ok: true,
@@ -489,6 +502,8 @@ export async function handleAdminSubtitlesRequest(
       is_default: isDefault,
     });
 
+    await invalidatePublicEpisodeCache(created.episode_id);
+    await invalidatePublicEpisodeCache(created.episode_id);
     return Response.json(
       {
         ok: true,
@@ -767,6 +782,7 @@ export async function handleAdminSubtitlesRequest(
         { status: 404, headers: { 'Cache-Control': 'no-store' } }
       );
     }
+    await invalidatePublicEpisodeCache(updated.episode_id);
     return Response.json(
       { ok: true, subtitle: toAdminSubtitleTrack(updated) },
       { status: 200, headers: { 'Cache-Control': 'no-store' } }
@@ -787,6 +803,7 @@ export async function handleAdminSubtitlesRequest(
         { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
+    const existingMeta = await getMetaFn(subtitleId);
     const deleted = await deleteFn(subtitleId);
     if (!deleted) {
       return Response.json(
@@ -794,6 +811,7 @@ export async function handleAdminSubtitlesRequest(
         { status: 404, headers: { 'Cache-Control': 'no-store' } }
       );
     }
+    if (existingMeta) await invalidatePublicEpisodeCache(existingMeta.episode_id);
     return Response.json(
       { ok: true },
       { status: 200, headers: { 'Cache-Control': 'no-store' } }
