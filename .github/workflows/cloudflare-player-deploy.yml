@@ -1,0 +1,65 @@
+name: Deploy Hikari Player to Cloudflare
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cloudflare-player-deploy.yml'
+      - 'src/**'
+      - 'public/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'vite.config.ts'
+      - 'wrangler.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-player-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy Player Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 105c2c40e2350d9a17ed0f40215f904e
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build TanStack Start for Cloudflare
+        run: npm run build
+
+      - name: TypeScript validation
+        run: npm run lint
+
+      - name: Verify generated Cloudflare config and D1 binding
+        run: |
+          test -f .output/server/wrangler.json
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('.output/server/wrangler.json', 'utf8'));
+          const d1 = (config.d1_databases ?? []).find((item) => item.binding === 'PLAYER_DB');
+          if (!config.main) throw new Error('Generated Wrangler config has no Worker entrypoint.');
+          if (!d1 || d1.database_id !== 'e0765493-4649-4ef1-a5fb-5fc824e10ed5') {
+            throw new Error('Generated config is missing the expected PLAYER_DB D1 binding.');
+          }
+          console.log('Worker entrypoint and PLAYER_DB binding verified.');
+          NODE
+
+      - name: Deploy to Cloudflare
+        run: npx --yes wrangler@4 deploy --config .output/server/wrangler.json
