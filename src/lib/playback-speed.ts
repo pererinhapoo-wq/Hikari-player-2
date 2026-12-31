@@ -8,7 +8,9 @@ export function clampPlaybackRate(rate: number): number {
     return DEFAULT_PLAYBACK_RATE;
   }
   const clamped = Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
-  return Math.round(clamped * 100) / 100;
+  const steps = Math.round((clamped - MIN_PLAYBACK_RATE) / PLAYBACK_RATE_STEP);
+  const stepped = MIN_PLAYBACK_RATE + steps * PLAYBACK_RATE_STEP;
+  return Math.round(stepped * 100) / 100;
 }
 
 export function formatPlaybackRate(rate: number): string {
