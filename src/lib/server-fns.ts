@@ -255,6 +255,49 @@ type PlayerRequestWithCloudflareRuntime = Request & {
 
 const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 20;
 
+const D1_CACHE_EXPIRING_QUERY_KEY =
+  /^(?:token|access_token|auth|authorization|sig|signature|lsig|hdnts|st|exp|expire|expires|x-amz-(?:signature|credential|date|expires|security-token)|x-goog-(?:signature|credential|date|expires)|policy|key-pair-id)$/i;
+
+function hasPotentiallyExpiringEpisodeSource(episode: PlayerEpisode): boolean {
+  const urls = [
+    episode.video_url,
+    episode.video_url_2,
+    episode.video_url_3,
+    episode.video_url_4,
+    episode.video_url_5,
+    episode.video_url_480p,
+    episode.video_url_720p,
+    episode.video_url_1080p,
+    episode.audio_url,
+    episode.audio_url_2,
+    episode.audio_url_3,
+    episode.audio_url_4,
+    episode.audio_url_5,
+  ];
+
+  for (const rawUrl of urls) {
+    const value = rawUrl?.trim();
+    if (!value) continue;
+    if (hasExpirableHlsTokens(value)) return true;
+
+    try {
+      const parsed = new URL(value);
+      if ([...parsed.searchParams.keys()].some((key) => D1_CACHE_EXPIRING_QUERY_KEY.test(key))) {
+        return true;
+      }
+    } catch {
+      // URLs que não podem ser classificadas não entram no cache.
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isSafeForPublicEpisodeD1Cache(episode: PlayerEpisode): boolean {
+  return !hasPotentiallyExpiringEpisodeSource(episode);
+}
+
 function getPlayerD1Database(): PlayerD1Database | null {
   const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
   return request?.runtime?.cloudflare?.env?.PLAYER_DB ?? null;
@@ -275,7 +318,7 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
 
     if (!row?.payload_json) return null;
     const parsed = JSON.parse(row.payload_json) as PlayerEpisode;
-    return parsed && parsed.id === id ? parsed : null;
+    return parsed && parsed.id === id && isSafeForPublicEpisodeD1Cache(parsed) ? parsed : null;
   } catch {
     // D1 is an optional read cache. Neon remains the source of truth.
     return null;
@@ -283,6 +326,8 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
 }
 
 async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
+  if (!isSafeForPublicEpisodeD1Cache(episode)) return;
+
   const database = getPlayerD1Database();
   if (!database) return;
 
