@@ -16,8 +16,8 @@ interface LocalEntry {
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
-const LOCAL_POSITIVE_TTL_MS = 5 * 60 * 1000;
-const LOCAL_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const LOCAL_POSITIVE_TTL_MS = 15 * 60 * 1000;
+const LOCAL_NEGATIVE_TTL_MS = 15 * 60 * 1000;
 const MAX_LOCAL_ENTRIES = 256;
 const REQUEST_TIMEOUT_MS = 500;
 // PING fica restrito ao CI/deploy; o Worker nunca envia PING por requisição. O L1 reduz chamadas REST por host e evita GETs repetidos durante o HLS. TTLs locais também limitam misses consecutivos.
@@ -129,7 +129,11 @@ export function createUpstashLearnedRefererStore(options: {
       const cacheKey = redisKey(key);
       const ttl = Math.max(1, Math.min(3600, Math.floor(ttlSeconds)));
       if (!value || value.length > 2048 || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
-      rememberLocal(cache, cacheKey, value, nowMs(), Math.min(ttl * 1000, LOCAL_POSITIVE_TTL_MS));
+      const current = cache.get(cacheKey);
+      const now = nowMs();
+      // Se esta instância já tem exatamente o mesmo Referer válido, não repete SET no Redis.
+      if (current && current.expiresAt > now && current.value === value) return;
+      rememberLocal(cache, cacheKey, value, now, Math.min(ttl * 1000, LOCAL_POSITIVE_TTL_MS));
       try {
         await command(['SET', cacheKey, value, 'EX', String(ttl)]);
       } catch (error) {
