@@ -302,8 +302,7 @@ const getPlayerD1Database = createServerOnlyFn(async (): Promise<PlayerD1Databas
   try {
     // Nitro's Cloudflare runtime exposes bindings through cloudflare:workers.
     // Keep this import server-only so it never enters the browser bundle.
-    const cloudflareWorkersModule = 'cloudflare:workers';
-    const { env } = await import(cloudflareWorkersModule);
+    const { env } = await import('cloudflare:workers');
     if (env.PLAYER_DB) return env.PLAYER_DB as PlayerD1Database;
   } catch {
     // Non-Cloudflare runtimes (unit tests/local Node) use the request fallback below.
