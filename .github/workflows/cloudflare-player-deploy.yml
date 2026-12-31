@@ -57,12 +57,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          response="$(curl --silent --show-error --fail --max-time 5 \
-            --request POST "$UPSTASH_REDIS_REST_URL" \
-            --header "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN" \
-            --header "Content-Type: application/json" \
-            --data '["PING"]')"
-          node -e 'const payload = JSON.parse(process.argv[1]); if (payload.result !== "PONG") process.exit(1); console.log("Upstash REST connection verified.");' "$response"
+          upstash_url="${UPSTASH_REDIS_REST_URL%/}"
+          raw="$(curl --silent --show-error --max-time 5 \
+            --write-out $'\\n%{http_code}' \
+            "$upstash_url/ping" \
+            --header "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN")"
+          status="${raw##*$'\\n'}"
+          body="${raw%$'\\n'*}"
+          if [ "$status" != "200" ]; then
+            echo "Upstash REST returned HTTP $status: $body"
+            exit 1
+          fi
+          node -e 'const payload = JSON.parse(process.argv[1]); if (payload.result !== "PONG") process.exit(1); console.log("Upstash REST connection verified.");' "$body"
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
