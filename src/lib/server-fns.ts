@@ -251,46 +251,60 @@ const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 120;
 const D1_CACHE_EXPIRING_QUERY_KEY =
   /^(?:token|access_token|auth|authorization|sig|signature|lsig|hdnts|st|exp|expire|expires|x-amz-(?:signature|credential|date|expires|security-token)|x-goog-(?:signature|credential|date|expires)|policy|key-pair-id)$/i;
 
-function hasPotentiallyExpiringEpisodeSource(episode: PlayerEpisode): boolean {
-  const urls = [
-    episode.video_url,
-    episode.video_url_2,
-    episode.video_url_3,
-    episode.video_url_4,
-    episode.video_url_5,
-    episode.video_url_480p,
-    episode.video_url_720p,
-    episode.video_url_1080p,
-    episode.audio_url,
-    episode.audio_url_2,
-    episode.audio_url_3,
-    episode.audio_url_4,
-    episode.audio_url_5,
+type D1CacheSkipReason =
+  | 'r2_signed_url'
+  | 'expiring_hls_token'
+  | 'expiring_query_parameter'
+  | 'unparseable_source_url';
+
+function getPotentiallyExpiringEpisodeSource(
+  episode: PlayerEpisode
+): { sourceField: string; reason: D1CacheSkipReason } | null {
+  const sources: Array<{ sourceField: string; rawUrl: string | null | undefined }> = [
+    { sourceField: 'video_url', rawUrl: episode.video_url },
+    { sourceField: 'video_url_2', rawUrl: episode.video_url_2 },
+    { sourceField: 'video_url_3', rawUrl: episode.video_url_3 },
+    { sourceField: 'video_url_4', rawUrl: episode.video_url_4 },
+    { sourceField: 'video_url_5', rawUrl: episode.video_url_5 },
+    { sourceField: 'video_url_480p', rawUrl: episode.video_url_480p },
+    { sourceField: 'video_url_720p', rawUrl: episode.video_url_720p },
+    { sourceField: 'video_url_1080p', rawUrl: episode.video_url_1080p },
+    { sourceField: 'audio_url', rawUrl: episode.audio_url },
+    { sourceField: 'audio_url_2', rawUrl: episode.audio_url_2 },
+    { sourceField: 'audio_url_3', rawUrl: episode.audio_url_3 },
+    { sourceField: 'audio_url_4', rawUrl: episode.audio_url_4 },
+    { sourceField: 'audio_url_5', rawUrl: episode.audio_url_5 },
   ];
 
-  for (const rawUrl of urls) {
+  for (const { sourceField, rawUrl } of sources) {
     const value = rawUrl?.trim();
     if (!value) continue;
-    // R2 sem assinatura na query é uma URL estável; somente URLs R2
-    // com credenciais temporárias devem impedir o cache.
+
+    // Nunca registrar a URL: ela pode conter tokens ou credenciais.
     if (isR2StorageUrl(value)) {
-      if (hasR2SignedQueryParams(value)) return true;
+      if (hasR2SignedQueryParams(value)) {
+        return { sourceField, reason: 'r2_signed_url' };
+      }
     } else if (hasExpirableHlsTokens(value)) {
-      return true;
+      return { sourceField, reason: 'expiring_hls_token' };
     }
 
     try {
       const parsed = new URL(value.split("|", 1)[0].trim());
       if ([...parsed.searchParams.keys()].some((key) => D1_CACHE_EXPIRING_QUERY_KEY.test(key))) {
-        return true;
+        return { sourceField, reason: 'expiring_query_parameter' };
       }
     } catch {
       // URLs que não podem ser classificadas não entram no cache.
-      return true;
+      return { sourceField, reason: 'unparseable_source_url' };
     }
   }
 
-  return false;
+  return null;
+}
+
+function hasPotentiallyExpiringEpisodeSource(episode: PlayerEpisode): boolean {
+  return getPotentiallyExpiringEpisodeSource(episode) !== null;
 }
 
 function isSafeForPublicEpisodeD1Cache(episode: PlayerEpisode): boolean {
@@ -332,8 +346,14 @@ async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null
 }
 
 async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
-  if (!isSafeForPublicEpisodeD1Cache(episode)) {
-    console.info('[player-d1-cache] episode skipped because a playback URL may expire');
+  const skipReason = getPotentiallyExpiringEpisodeSource(episode);
+  if (skipReason) {
+    // Log only the field and reason; never expose playback URLs or query values.
+    console.info('[player-d1-cache] episode skipped because a playback URL may expire', {
+      episodeId: episode.id,
+      sourceField: skipReason.sourceField,
+      reason: skipReason.reason,
+    });
     return;
   }
 
