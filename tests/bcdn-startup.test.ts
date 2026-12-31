@@ -20,7 +20,7 @@ import {
 } from '@/lib/hls-playback';
 import { buildSignedProxyPath, rewriteM3u8Playlist, verifyProxySignature } from '@/lib/proxy-signing';
 import { buildPublicEpisodeResult } from '@/lib/server-fns';
-import { handleProxyStreamRequest, shouldInspectForHlsManifest } from '@/lib/stream-proxy';
+import { getUpstreamHeaders, handleProxyStreamRequest, resolveUpstreamReferer, shouldInspectForHlsManifest } from '@/lib/stream-proxy';
 import { detectSourceKind, isBCdnHost, isBCdnUrl, normalizeVideoSource } from '@/lib/video-sources';
 
 const BCDN_SAMPLE_URL =
@@ -84,6 +84,20 @@ function makeEpisodeRow(overrides: Record<string, unknown> = {}) {
 }
 
 describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fallback controlado e otimizações', () => {
+  it('usa Referer e Origin SBT apenas para o pull zone específico', () => {
+    const target = new URL(BCDN_PLAYREADY_DECODE_URL);
+    expect(resolveUpstreamReferer(target)).toBe('https://www.sbt.com.br/');
+    const headers = getUpstreamHeaders(target, new Request('https://player.example/'));
+    expect(headers.Referer).toBe('https://www.sbt.com.br/');
+    expect(headers.Origin).toBe('https://www.sbt.com.br');
+
+    const other = new URL('https://vz-123.b-cdn.net/abc/playlist.m3u8?token=keep');
+    expect(resolveUpstreamReferer(other)).not.toBe('https://www.sbt.com.br/');
+    const otherHeaders = getUpstreamHeaders(other, new Request('https://player.example/'));
+    expect(otherHeaders.Origin).toBeUndefined();
+  });
+
+
   it('1. reproduz *.b-cdn.net HLS direto sem headers customizados e gera proxyPlayUrl assinado quando force_proxy !== false', () => {
     expect(isBCdnHost('doce-de-leite-vegano.b-cdn.net')).toBe(true);
     expect(isBCdnHost('VZ-123.B-CDN.NET.')).toBe(true);
