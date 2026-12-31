@@ -64,7 +64,7 @@ export function createUpstashLearnedRefererStore(options: {
     return url && token ? { url, token } : null;
   };
 
-  const command = async (key: string, args: Array<string>): Promise<unknown> => {
+  const command = async (args: Array<string>): Promise<unknown> => {
     const auth = credentials();
     if (!auth) return null;
     const response = await fetcher(auth.url, {
@@ -106,7 +106,7 @@ export function createUpstashLearnedRefererStore(options: {
       if (cached) cache.delete(cacheKey);
 
       try {
-        const result = await command(cacheKey, ['GET', cacheKey]);
+        const result = await command(['GET', cacheKey]);
         const value = typeof result === 'string' && result.length <= 2048 ? result : null;
         rememberLocal(
           cache,
@@ -130,7 +130,7 @@ export function createUpstashLearnedRefererStore(options: {
       if (!value || value.length > 2048 || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
       rememberLocal(cache, cacheKey, value, nowMs(), Math.min(ttl * 1000, LOCAL_POSITIVE_TTL_MS));
       try {
-        await command(cacheKey, ['SET', cacheKey, value, 'EX', String(ttl)]);
+        await command(['SET', cacheKey, value, 'EX', String(ttl)]);
       } catch (error) {
         reportFailureOnce(error);
         // O cache local mantém a reprodução mesmo se o Redis falhar.
@@ -141,7 +141,7 @@ export function createUpstashLearnedRefererStore(options: {
       const cacheKey = redisKey(key);
       rememberLocal(cache, cacheKey, null, nowMs(), LOCAL_NEGATIVE_TTL_MS);
       try {
-        await command(cacheKey, ['DEL', cacheKey]);
+        await command(['DEL', cacheKey]);
       } catch (error) {
         reportFailureOnce(error);
       }
