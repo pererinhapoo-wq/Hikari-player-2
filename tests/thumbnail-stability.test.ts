@@ -338,8 +338,8 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     expect(signSpy).not.toHaveBeenCalled();
   });
 
-  // 4. Nunca usa proxy mesmo quando proxyUrl e preferDirect=false estão presentes no plano
-  it('4. executes only direct capture and never invokes proxy even if proxyUrl is provided in a plan', async () => {
+  // 4. MyWallpaper HLS usa o endpoint para obter uma URL assinada do proxy.
+  it('4. captures MyWallpaper HLS through the signed proxy URL', async () => {
     const plan: ThumbnailSourcePlan = {
       ok: true,
       mode: 'hls',
@@ -352,6 +352,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       preferDirect: false,
     };
 
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ proxyUrl: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc' })));
     const calls: Array<{ url: string; viaProxy: boolean }> = [];
     const sleeps: number[] = [];
 
@@ -369,14 +370,14 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     );
 
     expect(result.ok).toBe(true);
-    expect(result.usedProxy).toBe(false);
+    expect(result.usedProxy).toBe(true);
     expect(result.candidates).toHaveLength(1);
-    expect(calls).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(calls).toEqual([{ url: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc', viaProxy: true }]);
     expect(sleeps).toEqual([]);
   });
 
-  // 5. Falha direta (CORS ou 403) nunca recorre ao proxy e orienta cadastro manual
-  it('5. does not fall back to proxy on CORS or HTTP 403 and instructs manual thumbnail entry', async () => {
+  // 5. Falhas durante captura via proxy não fazem fallback inseguro para a CDN direta.
+  it('5. reports proxy capture failures and instructs manual thumbnail entry', async () => {
     const plan: ThumbnailSourcePlan = {
       ok: true,
       mode: 'hls',
@@ -389,6 +390,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
       preferDirect: false,
     };
 
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ proxyUrl: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc' })));
     const corsCalls: Array<{ url: string; viaProxy: boolean }> = [];
     const resCors = await extractVideoThumbnails(
       { plan },
@@ -402,10 +404,10 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     );
 
     expect(resCors.ok).toBe(false);
-    expect(resCors.usedProxy).toBe(false);
-    expect(corsCalls).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(resCors.usedProxy).toBe(true);
+    expect(corsCalls).toEqual([{ url: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc', viaProxy: true }]);
     expect(resCors.error).toMatch(/manualmente/i);
-    expect(resCors.diagnostic?.viaProxy).toBe(false);
+    expect(resCors.diagnostic?.viaProxy).toBe(true);
     expect(resCors.diagnostic?.category).toBe('cors');
 
     const calls403: Array<{ url: string; viaProxy: boolean }> = [];
@@ -417,7 +419,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
           calls403.push({ url: sourceUrl, viaProxy });
           throw new ThumbnailCaptureError('Acesso negado (HTTP 403).', {
             stage: 'manifest',
-            viaProxy: false,
+            viaProxy: true,
             category: 'http',
             httpCode: 403,
             retryable: false,
@@ -427,11 +429,11 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
     );
 
     expect(res403.ok).toBe(false);
-    expect(res403.usedProxy).toBe(false);
-    expect(calls403).toEqual([{ url: plan.directUrl, viaProxy: false }]);
+    expect(res403.usedProxy).toBe(true);
+    expect(calls403).toEqual([{ url: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc', viaProxy: true }]);
     expect(res403.error).toMatch(/403/);
     expect(res403.error).toMatch(/manualmente/i);
-    expect(res403.diagnostic?.viaProxy).toBe(false);
+    expect(res403.diagnostic?.viaProxy).toBe(true);
     expect(res403.diagnostic?.httpCode).toBe(403);
   });
 
@@ -729,6 +731,7 @@ describe('thumbnail stability — HLS config, proxy signing & resilience', () =>
         preferDirect: false,
       };
 
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ proxyUrl: 'https://hikariplayer.cc.cd/api/proxy/stream?url=mock&sig=abc' })));
       const res = await isolatedExtract({ plan, count: 6 });
       expect(res.ok).toBe(true);
       expect(res.candidates).toHaveLength(6);
