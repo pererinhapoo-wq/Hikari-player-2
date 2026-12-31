@@ -232,6 +232,98 @@ function tryGetRequest(): Request | null {
   }
 }
 
+type PlayerD1Statement = {
+  bind(...values: Array<string | number | null>): {
+    first<T>(): Promise<T | null>;
+    run(): Promise<unknown>;
+  };
+};
+
+type PlayerD1Database = {
+  prepare(query: string): PlayerD1Statement;
+};
+
+type PlayerRequestWithCloudflareRuntime = Request & {
+  runtime?: {
+    cloudflare?: {
+      env?: {
+        PLAYER_DB?: PlayerD1Database;
+      };
+    };
+  };
+};
+
+const PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS = 20;
+
+function getPlayerD1Database(): PlayerD1Database | null {
+  const request = tryGetRequest() as PlayerRequestWithCloudflareRuntime | null;
+  return request?.runtime?.cloudflare?.env?.PLAYER_DB ?? null;
+}
+
+async function readPublicEpisodeFromD1(id: string): Promise<PlayerEpisode | null> {
+  const database = getPlayerD1Database();
+  if (!database) return null;
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const row = await database
+      .prepare(
+        'SELECT payload_json FROM episode_cache WHERE episode_id = ?1 AND expires_at > ?2 LIMIT 1'
+      )
+      .bind(id, now)
+      .first<{ payload_json: string }>();
+
+    if (!row?.payload_json) return null;
+    const parsed = JSON.parse(row.payload_json) as PlayerEpisode;
+    return parsed && parsed.id === id ? parsed : null;
+  } catch {
+    // D1 is an optional read cache. Neon remains the source of truth.
+    return null;
+  }
+}
+
+async function writePublicEpisodeToD1(episode: PlayerEpisode): Promise<void> {
+  const database = getPlayerD1Database();
+  if (!database) return;
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    await database
+      .prepare(
+        'INSERT INTO episode_cache (episode_id, payload_json, cached_at, expires_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(episode_id) DO UPDATE SET payload_json = excluded.payload_json, cached_at = excluded.cached_at, expires_at = excluded.expires_at'
+      )
+      .bind(
+        episode.id,
+        JSON.stringify(episode),
+        now,
+        now + PUBLIC_EPISODE_D1_CACHE_TTL_SECONDS
+      )
+      .run();
+  } catch {
+    // A cache write failure must never interrupt episode playback.
+  }
+}
+
+async function invalidatePublicEpisodeD1Cache(id: string): Promise<void> {
+  const database = getPlayerD1Database();
+  if (!database) return;
+
+  try {
+    await database.prepare('DELETE FROM episode_cache WHERE episode_id = ?1').bind(id).run();
+  } catch {
+    // Cache invalidation is best-effort; the short TTL bounds stale entries.
+  }
+}
+
+async function getPublicEpisodeWithD1Cache(id: string): Promise<PlayerEpisode | null> {
+  const cached = await readPublicEpisodeFromD1(id);
+  if (cached) return cached;
+
+  const episode = await getEpisodeById(id);
+  if (episode) await writePublicEpisodeToD1(episode);
+  return episode;
+}
+
 function toEpisodeDto(ep: PlayerEpisode): EpisodeDto {
   return {
     ...ep,
@@ -312,7 +404,7 @@ export const getPublicEpisodeFn = createServerFn({ method: 'GET' })
       return { status: 'db_unconfigured' };
     }
 
-    const episode = await getEpisodeById(data.id);
+    const episode = await getPublicEpisodeWithD1Cache(data.id);
     if (!episode) {
       return { status: 'not_found' };
     }
@@ -806,6 +898,7 @@ export async function executeReservedEpisodeCreation(
   const runCreate = deps.createEp ?? createEpisode;
   try {
     const created = await runCreate(data, undefined, { reservedId });
+    await writePublicEpisodeToD1(created);
     return { ok: true, episode: toEpisodeDto(created) };
   } catch (err) {
     if (err instanceof EpisodeConflictError) {
@@ -852,6 +945,7 @@ export const adminUpdateEpisodeFn = createServerFn({ method: 'POST' })
       requireAdminSession();
       const { id, ...payload } = data;
       const updated = await updateEpisode(id, payload);
+      if (updated) await writePublicEpisodeToD1(updated);
       if (!updated) {
         return { ok: false, error: 'Episódio não encontrado.' };
       }
@@ -873,6 +967,7 @@ export const adminDeleteEpisodeFn = createServerFn({ method: 'POST' })
     try {
       requireAdminSession();
       const deleted = await deleteEpisode(data.id);
+      if (deleted) await invalidatePublicEpisodeD1Cache(data.id);
       if (!deleted) {
         return { ok: false, error: 'Episódio não encontrado.' };
       }
@@ -899,6 +994,7 @@ export const adminDuplicateEpisodeFn = createServerFn({ method: 'POST' })
       try {
         requireAdminSession();
         const duplicated = await duplicateEpisodeToDubbed(data.sourceId);
+        await writePublicEpisodeToD1(duplicated);
         return { ok: true, episode: toEpisodeDto(duplicated) };
       } catch (err) {
         if (err instanceof ServerAuthError) {
@@ -1073,6 +1169,7 @@ export async function processBatchItemServer(
     });
 
   const saveRes = await saver(input.episodeId, validation.normalizedUrl);
+  if (saveRes.saved) await invalidatePublicEpisodeD1Cache(input.episodeId);
 
   return {
     lineNumber: input.lineNumber,
@@ -1587,6 +1684,7 @@ export const adminPollEpisodeGumletStatusFn = createServerFn({ method: 'POST' })
 
       if (status === 'ready' && statusRes.playbackUrl) {
         await saveGumletMirrorToEpisodeDb(episode.id, statusRes.playbackUrl);
+        await invalidatePublicEpisodeD1Cache(episode.id);
       }
 
       return {
