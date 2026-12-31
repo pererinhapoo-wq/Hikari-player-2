@@ -280,6 +280,9 @@ function resolveUpstreamRefererMatch(
   maximaimgReferer = process.env.PLAYER_MAXIMAIMG_REFERER
 ): { primary: string; matchedRule: boolean } {
   const hostname = targetUrl.hostname.toLowerCase().replace(/\.+$/, '');
+  if (hostname === 'doce-de-leite-vegano.b-cdn.net') {
+    return { primary: 'https://www.sbt.com.br/', matchedRule: true };
+  }
 
   const rules = new Map<string, string>([
     ['animeflix.blog', 'https://animeflix.blog/'],
@@ -464,6 +467,10 @@ export function getUpstreamHeaders(
     }
   } else if (isAnidriveHost(targetUrl.hostname)) {
     headers['Origin'] = ANIDRIVE_ORIGIN;
+  } else if (
+    targetUrl.hostname.toLowerCase().replace(/\.+$/, '') === 'doce-de-leite-vegano.b-cdn.net'
+  ) {
+    headers['Origin'] = 'https://www.sbt.com.br';
   }
 
   // Encaminhar apenas Range do cliente para seeking; nunca enviar Host/Accept-Encoding manuais nem Referer/Origin do cliente.
