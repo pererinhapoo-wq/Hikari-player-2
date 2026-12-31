@@ -4504,7 +4504,7 @@ function AdminPage() {
                               : hasBlobThumbnailSource
                                 ? 'Prioridade automática: usando o vídeo armazenado no Vercel Blob.'
                                 : hasAnyThumbnailSource
-                                  ? 'Captura ~6 momentos do vídeo para você escolher a capa manualmente.'
+                                  ? 'Captura 12 momentos do vídeo para você escolher a capa manualmente.'
                                   : 'Informe a URL do vídeo (ou gere a cópia no Vercel Blob) para extrair opções de capa.'}
                           </p>
                         </div>
