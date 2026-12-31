@@ -4257,7 +4257,7 @@ export function EpisodePlayer({
                         max={MAX_PLAYBACK_RATE}
                         step={PLAYBACK_RATE_STEP}
                         value={playbackRate}
-                        onChange={(e) => changePlaybackRate(Number(e.target.value))}
+                        onInput={(e) => changePlaybackRate(e.currentTarget.valueAsNumber)}
                         className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none m-0"
                       />
                     </div>
