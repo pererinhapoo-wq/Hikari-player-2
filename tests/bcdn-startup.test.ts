@@ -116,7 +116,7 @@ describe('B-CDN (*.b-cdn.net) restauração de reprodução, headers/proxy, fall
     expect(playReadyEpisode.status).toBe('ok');
     if (playReadyEpisode.status === 'ok') {
       expect(playReadyEpisode.episode.sources[0].needsProxy).toBe(true);
-      expect(playReadyEpisode.episode.sources[0].playUrl).toMatch(/^\\/api\\/proxy\\/stream\\?/);
+      expect(playReadyEpisode.episode.sources[0].playUrl).toMatch(/^\/api\/proxy\/stream\?/);
     }
 
     // Outros caminhos B-CDN continuam diretos.
