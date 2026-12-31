@@ -2067,7 +2067,7 @@ function AdminPage() {
 
       const extraction = await extractVideoThumbnails({
         plan: planRes.plan,
-        count: 6,
+        count: 12,
         signal: controller.signal,
         onProgress: ({ completed, total }) => {
           if (!controller.signal.aborted) {
