@@ -62,6 +62,9 @@ jobs:
       - name: TypeScript validation
         run: npm run lint
 
+      - name: Test Upstash L1 cache and fail-open behavior
+        run: npx vitest run tests/upstash-learned-referer.test.ts
+
       - name: Verify generated Cloudflare config and D1 binding
         run: |
           test -f dist/server/wrangler.json
